@@ -234,14 +234,30 @@ impl P {
             self.eat_op(";")?;
             return Ok(Stmt::Let(name, None, e));
         }
-        // C++ declaration with a user-defined / class type: `Box b = expr;`  (Id Id = ...)
+        // `struct P p;` / `class P p;` — optional struct/class keyword, then `Type name`.
+        if self.at_kw("struct") || self.at_kw("class") {
+            self.i += 1;
+            let ty = self.ident()?;
+            let varname = self.ident()?;
+            let e = if self.at_op("=") { self.i += 1; self.expr()? }
+                    else { Expr::Call(alloc::format!("__new_{}", ty), Vec::new()) };
+            self.eat_op(";")?;
+            return Ok(Stmt::Let(varname, None, e));
+        }
+        // C++ declaration with a user-defined / class type: `Box b = expr;` or `Box b;`  (Id Id)
         if let (Tk::Id(tyname), Tk::Id(varname)) = (self.peek().clone(), self.peek_n(1).clone()) {
-            if !is_builtin_kw(&tyname) && matches!(self.peek_n(2), Tk::Op("=")) {
-                self.i += 3;
-                let e = self.expr()?;
-                self.eat_op(";")?;
-                let _ = varname;
-                return Ok(Stmt::Let(varname, None, e));
+            if !is_builtin_kw(&tyname) {
+                if matches!(self.peek_n(2), Tk::Op("=")) {
+                    self.i += 3;
+                    let e = self.expr()?;
+                    self.eat_op(";")?;
+                    return Ok(Stmt::Let(varname, None, e));
+                }
+                if matches!(self.peek_n(2), Tk::Op(";")) {
+                    let ty = tyname.clone();
+                    self.i += 3; // Type name ;
+                    return Ok(Stmt::Let(varname, None, Expr::Call(alloc::format!("__new_{}", ty), Vec::new())));
+                }
             }
         }
         if self.at_kw("if") {
