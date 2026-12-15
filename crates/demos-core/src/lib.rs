@@ -134,6 +134,8 @@ struct Emitter {
     funcs: Vec<Func>,          // flattened: non-template + instantiated template instances
     fns: BTreeMap<String, u16>,
     structs: BTreeMap<String, StructDecl>,
+    /// method name -> owning struct name (for `recv.method(...)` desugaring to `Struct__method`).
+    methods: BTreeMap<String, String>,
     memory: MemoryModel,
 }
 
@@ -148,9 +150,13 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         funcs: Vec::new(),
         fns: BTreeMap::new(),
         structs: BTreeMap::new(),
+        methods: BTreeMap::new(),
         memory: ast.memory,
     };
-    for s in &ast.structs { em.structs.insert(s.name.clone(), s.clone()); }
+    for s in &ast.structs {
+        em.structs.insert(s.name.clone(), s.clone());
+        for m in &s.methods { em.methods.insert(m.name.clone(), s.name.clone()); }
+    }
 
     // Seed: non-template functions keep their names; template declarations are recorded for later.
     let mut templates: BTreeMap<String, Func> = BTreeMap::new();
@@ -159,11 +165,17 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         if f.tparams.is_empty() { ordered.push(f.clone()); }
         else { templates.insert(f.name.clone(), f.clone()); }
     }
-    // Struct methods: non-template methods become free functions under `Struct__method`.
+    // Struct methods: become free functions `Struct__method` whose FIRST parameter is the
+    // receiver, bound as `this` (methods are just functions with a receiver param — the IR needs
+    // no special notion; this is exactly how Kael lowers `fun Recv.name`).
     for s in &ast.structs {
         for m in &s.methods {
             let mut m2 = m.clone();
             m2.name = alloc::format!("{}__{}", s.name, m.name);
+            // Prepend the receiver as `this`, typed as an opaque i64 handle (record base address).
+            if !m2.params.iter().any(|(n, _)| n == "this") {
+                m2.params.insert(0, (String::from("this"), Ty::I64));
+            }
             if m2.tparams.is_empty() { ordered.push(m2); } else { templates.insert(m2.name.clone(), m2); }
         }
     }
@@ -347,6 +359,24 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
         Expr::Neg(x) => { let v = emit_expr(em, b, x)?; b.neg(v) }
         Expr::Not(x) => { let v = emit_expr(em, b, x)?; b.not(v) }
         Expr::Call(name, args) => {
+            // `new Type()` -> a default record of that struct's fields (0-initialised).
+            if let Some(tyname) = name.strip_prefix("__new_") {
+                if let Some(sd) = em.structs.get(tyname) {
+                    let mut refs: Vec<(&str, u32)> = Vec::new();
+                    let mut zero_regs = Vec::new();
+                    let zero = b.const_i64(0);
+                    for (fnm, _) in &sd.fields { let _ = fnm; zero_regs.push(zero); }
+                    let _ = &mut refs;
+                    // build NewRec with all-zero fields
+                    let field_refs: Vec<(&str, u32)> = sd.fields.iter().map(|(n, _)| (n.as_str(), zero)).collect();
+                    for (n, _) in &sd.fields { let _ = n; }
+                    return Ok(match em.memory {
+                        MemoryModel::Arc => { let ns: Vec<&str> = sd.fields.iter().map(|(n,_)| n.as_str()).collect(); let o = b.new_obj(&ns); for (n,_) in &sd.fields { b.obj_set(o, n, zero); } o }
+                        _ => b.new_rec(&field_refs),
+                    });
+                }
+                return Err(alloc::format!("demo: unknown type `{}`", tyname));
+            }
             // resolve template instance name
             let target = if let Some((base, targs)) = demangle_call(name) {
                 if em.fns.contains_key(&mangle(&base, &targs)) { mangle(&base, &targs) } else { name.clone() }
@@ -358,6 +388,14 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 b.const_i64(0)
             } else if let Some(&fi) = em.fns.get(&target) {
                 b.call(fi, &av, Ty::I64)
+            } else if let Some(owner) = em.methods.get(&target) {
+                // `recv.m(args)` desugars to the free function `Owner__m(recv, args)`.
+                let mangled = alloc::format!("{}__{}", owner, target);
+                if let Some(&fi) = em.fns.get(&mangled) {
+                    b.call(fi, &av, Ty::I64)
+                } else {
+                    return Err(alloc::format!("demo: unknown method `{}.{}`", owner, target));
+                }
             } else {
                 return Err(alloc::format!("demo: unknown function `{}`", target));
             }

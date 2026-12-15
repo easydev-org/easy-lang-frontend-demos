@@ -98,6 +98,10 @@ fn tokenize(src: &str) -> Result<Vec<Tk>, String> {
 
 // ---------------- parser ----------------
 
+fn is_builtin_kw(w: &str) -> bool {
+    matches!(w, "int"|"let"|"const"|"auto"|"var"|"float"|"double"|"bool"|"void"|"if"|"else"|"while"|"return"|"print"|"new"|"this"|"true"|"false"|"struct"|"class"|"template")
+}
+
 struct P { t: Vec<Tk>, i: usize }
 
 impl P {
@@ -230,6 +234,16 @@ impl P {
             self.eat_op(";")?;
             return Ok(Stmt::Let(name, e));
         }
+        // C++ declaration with a user-defined / class type: `Box b = expr;`  (Id Id = ...)
+        if let (Tk::Id(tyname), Tk::Id(varname)) = (self.peek().clone(), self.peek_n(1).clone()) {
+            if !is_builtin_kw(&tyname) && matches!(self.peek_n(2), Tk::Op("=")) {
+                self.i += 3;
+                let e = self.expr()?;
+                self.eat_op(";")?;
+                let _ = varname;
+                return Ok(Stmt::Let(varname, e));
+            }
+        }
         if self.at_kw("if") {
             self.i += 1;
             self.eat_op("(")?;
@@ -323,7 +337,18 @@ impl P {
             if self.at_op(".") || self.at_op("->") {
                 self.i += 1;
                 let f = self.ident()?;
-                e = Expr::Field(alloc::boxed::Box::new(e), f);
+                if self.at_op("(") {
+                    // method call `recv.m(args)` -> Call("m", [recv, args...])
+                    self.i += 1;
+                    let mut args = alloc::vec![e];
+                    if !self.at_op(")") {
+                        loop { args.push(self.expr()?); if self.at_op(",") { self.i += 1; } else { break; } }
+                    }
+                    self.eat_op(")")?;
+                    e = Expr::Call(f, args);
+                } else {
+                    e = Expr::Field(alloc::boxed::Box::new(e), f);
+                }
             } else if self.at_op("[") {
                 self.i += 1;
                 let idx = self.expr()?;
