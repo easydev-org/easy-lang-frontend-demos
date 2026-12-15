@@ -16,6 +16,7 @@
 extern crate alloc;
 
 pub mod brace;
+pub mod ownership;
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -298,8 +299,54 @@ fn emit_func(em: &Emitter, f: &Func) -> Result<easy_lang_ir::Func, String> {
 }
 
 fn emit_block(em: &Emitter, b: &mut FnBuilder, body: &[Stmt]) -> Result<(), String> {
-    for s in body { emit_stmt(em, b, s)?; }
-    Ok(())
+    if em.memory == MemoryModel::Arc {
+        // ARC insertion: a variable that holds a freshly-owned object (+1 from NewObj or a +1
+        // retain) is released once when its scope ends. Copies retain. This is real refcount
+        // management lowered to the backend's ObjRetain/ObjRelease instructions.
+        let mut owned: Vec<String> = Vec::new();
+        for s in body { emit_stmt_arc(em, b, s, &mut owned)?; }
+        for n in owned.iter().rev() {
+            if let Ok(r) = b.load(n) { b.obj_release(r); }
+        }
+        Ok(())
+    } else {
+        for s in body { emit_stmt(em, b, s)?; }
+        Ok(())
+    }
+}
+
+/// Emit one statement in ARC mode, tracking which variables own a reference (for release at scope
+/// end) and inserting `retain` when an owning variable is copied into another.
+fn emit_stmt_arc(em: &Emitter, b: &mut FnBuilder, s: &Stmt, owned: &mut Vec<String>) -> Result<(), String> {
+    match s {
+        Stmt::Let(n, e) => {
+            let v = emit_expr(em, b, e)?;
+            // Copying from an owning variable into a new one needs +1 (two owners now).
+            if let Expr::Var(src) = e {
+                if owned.iter().any(|x| x == src) { b.obj_retain(v); }
+            }
+            b.define(n, v);
+            owned.push(n.clone());
+            Ok(())
+        }
+        Stmt::Assign(n, e) => {
+            let v = emit_expr(em, b, e)?;
+            if let Expr::Var(src) = e { if owned.iter().any(|x| x == src) { b.obj_retain(v); } }
+            // Reassigning an owned var drops the old value.
+            if owned.iter().any(|x| x == n) { if let Ok(old) = b.load(n) { b.obj_release(old); } }
+            b.define(n, v);
+            if !owned.iter().any(|x| x == n) { owned.push(n.clone()); }
+            Ok(())
+        }
+        Stmt::Return(e) => {
+            // Returning transfers ownership to the caller: don't release the returned var.
+            let v = emit_expr(em, b, e)?;
+            if let Expr::Var(n) = e { owned.retain(|x| x != n); }
+            b.ret(v);
+            Ok(())
+        }
+        _ => emit_stmt(em, b, s),
+    }
 }
 
 fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
@@ -473,5 +520,20 @@ mod brace_tests {
     fn while_loop() {
         let ast = parse("int main() { var s = 0; var i = 1; while (i <= 5) { s += i; i = i + 1; } print(s); return s; }", &SYN).expect("parse");
         crate::emit_program(&ast).expect("emit");
+    }
+}
+
+#[cfg(test)]
+mod own_tests {
+    use super::*;
+    use crate::brace::{parse, Syntax};
+    const R: Syntax = Syntax { decl_keywords: &["let","var"], func_keyword: "fn", class_keyword: "struct", semicolon_optional: true, print_builtin: "println", memory: MemoryModel::Ownership };
+    #[test]
+    fn rejects_use_after_move() {
+        let ast = parse("fn main() { let a = 1; let b = a; println(a) }", &R).expect("parse");
+        eprintln!("funcs={} stmts={}", ast.funcs.len(), ast.funcs[0].body.len());
+        for st in &ast.funcs[0].body { eprintln!("stmt={:?}", st); }
+        let r = crate::ownership::check(&ast);
+        assert!(r.is_err(), "should reject use-after-move, got {:?}", r);
     }
 }

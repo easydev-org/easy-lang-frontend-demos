@@ -1,14 +1,15 @@
-//! `rumo` — a **Rust-like** demo frontend (mock). Core subset only; edge features and the
-//! standard library are intentionally dropped. Built on the shared configurable brace parser.
+//! `rumo` — a **Rust-like** demo frontend (mock). Ownership/move checking is a real frontend pass
+//! (use-after-move is a compile error) that runs before lowering. Edge features dropped: NLL,
+//! reborrows, lifetimes, `impl` blocks.
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
 use alloc::vec::Vec;
-use demos_core::{brace, MemoryModel};
+use demos_core::{brace, ownership, MemoryModel};
 use demos_core::brace::Syntax;
 use easy_lang_sdk::{easy_lang_plugin, Plugin};
 
 const SYN: Syntax = Syntax {
-    decl_keywords: &["let", "let_mut", "var"],
+    decl_keywords: &["let", "var"],
     func_keyword: "fn",
     class_keyword: "struct",
     semicolon_optional: true,
@@ -16,15 +17,19 @@ const SYN: Syntax = Syntax {
     memory: MemoryModel::Ownership,
 };
 
+/// Parse + ownership check (single source of truth for both `check` and `lower_program`).
+fn compile(src: &str) -> Result<demos_core::Ast, &'static str> {
+    let ast = brace::parse(src, &SYN).map_err(|_| "rumo: parse")?;
+    ownership::check(&ast).map_err(|_| "rumo: ownership (use-after-move)")?;
+    Ok(ast)
+}
+
 struct Rumo;
 impl Plugin for Rumo {
-    fn check(&self, src: &str) -> Result<(), &'static str> {
-        brace::parse(src, &SYN).map(|_| ()).map_err(|_| "rumo: rejected")
-    }
+    fn check(&self, src: &str) -> Result<(), &'static str> { compile(src).map(|_| ()) }
     fn lower(&self, _s: &str) -> Result<&'static str, &'static str> { Err("rumo: use lower_program") }
     fn lower_program(&self, src: &str) -> Option<Vec<u8>> {
-        let ast = brace::parse(src, &SYN).ok()?;
-        demos_core::emit_program(&ast).ok().and_then(|p| p.encode().ok())
+        demos_core::emit_program(&compile(src).ok()?).ok().and_then(|p| p.encode().ok())
     }
 }
 easy_lang_plugin!(Rumo);
