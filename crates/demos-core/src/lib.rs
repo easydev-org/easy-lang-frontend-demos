@@ -652,15 +652,19 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
             // Primitive/object exception types (Int, Integer, String, Exception, Error, Throwable…)
             // are treated as catch-all in this subset — the demo cannot model the full class
             // hierarchy of exceptions. A user-named type acts as a tag and matches a `throw "Tag"`.
-            let tag = match &cty {
+            // A base exception type catches itself and all its (user-defined) subtypes: match a
+            // SET of tags. Primitive/standard names stay catch-all (subset limit).
+            let tags: Vec<u32> = match &cty {
                 Some(t) if !matches!(t.as_str(),
-                    "Int"|"Integer"|"int"|"Long"|"String"|"string"|"Exception"|"Throwable"|"Error"|"RuntimeException"|"ValueError"|"TypeError") => Some(b.const_str(t)),
-                _ => None,
+                    "Int"|"Integer"|"int"|"Long"|"String"|"string"|"Exception"|"Throwable"|"Error"|"RuntimeException"|"ValueError"|"TypeError") => {
+                    subtype_closure(em, t).iter().map(|n| b.const_str(n)).collect()
+                }
+                _ => Vec::new(),
             };
             let has_catch = !handler.is_empty();
             b.try_catch_finally(
                 |bb| emit_block(em, bb, &tb).map_err(SsaError::Msg),
-                tag,
+                &tags,
                 has_catch,
                 |bb, exc| {
                     if let Some(n) = &cvar { bb.define(n, exc); }
@@ -673,7 +677,15 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
             // Attach a tag so `catch (T e)` matches: a string value is its own tag; otherwise a
             // generic "Exception" tag (so a catch-all handler matches).
             let v = emit_expr(em, b, e)?;
-            let tag = match e { Expr::Str(t) => b.const_str(t), _ => b.const_str("Exception") };
+            // The tag names the thrown exception's type: a string value, a `new Type()` /
+            // `Type(...)` construction, or a bare class name; else a generic "Exception".
+            let tag_name: String = match e {
+                Expr::Str(t) => t.clone(),
+                Expr::Call(n, _) if n.starts_with("__new_") => n["__new_".len()..].to_string(),
+                Expr::Call(n, _) if em.structs.contains_key(n) => n.clone(),
+                _ => String::from("Exception"),
+            };
+            let tag = b.const_str(&tag_name);
             b.throw_tagged(v, tag).map_err(|er| alloc::format!("{}", er))?;
         }
         Stmt::ForEach(var, coll, body) => emit_foreach(em, b, var, coll, body)?,
@@ -685,6 +697,23 @@ fn clone_stmts(s: &[Stmt]) -> Vec<Stmt> { s.to_vec() }
 
 /// Lower `for (x : coll) body` to an index loop `i = 0; while i < len(coll) { x = coll[i]; body; i++ }`
 /// using only `while_loop` (i and the element are ordinary variables threaded through the loop).
+/// All class names that are `ty` itself or transitively derive from it (for exception-subtype
+/// matching: a base-typed catch also catches its subtypes).
+fn subtype_closure(em: &Emitter, ty: &str) -> alloc::vec::Vec<String> {
+    let mut out = alloc::vec![ty.to_string()];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (name, sd) in em.structs.iter() {
+            if out.iter().any(|x| x == name) { continue; }
+            if let Some(b) = &sd.base {
+                if out.iter().any(|x| x == b) { out.push(name.clone()); changed = true; }
+            }
+        }
+    }
+    out
+}
+
 fn emit_foreach(em: &Emitter, b: &mut FnBuilder, var: &str, coll: &Expr, body: &[Stmt]) -> Result<(), String> {
     let list = emit_expr(em, b, coll)?;
     let n = b.coll_op(easy_lang_ir::CollOp::Len, &[list]);
