@@ -134,7 +134,7 @@ fn tokenize(src: &str) -> Result<Vec<Tk>, String> {
 /// Parse `src` with the given surface `Syntax` into a `demos_core::Ast`.
 pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
     let toks = tokenize(src)?;
-    let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false };
+    let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false, no_brace_lit: false };
     let mut ast = Ast::new().with_memory(syn.memory).with_types(syn.types).with_generics(syn.generics);
     while !matches!(p.peek(), Tk::Eof) {
         // Go: `type X struct { f T; ... }`
@@ -172,7 +172,7 @@ fn expr_path(e: &Expr) -> alloc::string::String {
     }
 }
 
-struct P { t: Vec<Tk>, i: usize, syn: Syntax, in_method: bool }
+struct P { t: Vec<Tk>, i: usize, syn: Syntax, in_method: bool, no_brace_lit: bool }
 
 impl P {
     fn peek(&self) -> &Tk { self.t.get(self.i).unwrap_or(&Tk::Eof) }
@@ -503,7 +503,12 @@ impl P {
         self.i += 1; // consume when/match/switch
         let paren = self.at_op("(");
         if paren { self.i += 1; }
-        let scrut = self.expr()?;
+        // Parse the scrutinee with the composite-literal `{` disabled, so the arm brace that follows
+        // is not mistaken for a Go `P{...}` literal.
+        self.no_brace_lit = true;
+        let scrut = self.expr();
+        self.no_brace_lit = false;
+        let scrut = scrut?;
         if paren { self.eat_op(")")?; }
         self.eat_op("{")?;
         let mut arms: Vec<(Option<Expr>, Vec<Stmt>)> = Vec::new();
@@ -781,6 +786,16 @@ impl P {
             } else if self.at_op("[") {
                 self.i += 1; let idx = self.expr()?; self.eat_op("]")?;
                 e = Expr::Index(Box::new(e), Box::new(idx));
+            } else if self.at_op("{") && !self.no_brace_lit {
+                // Go composite literal `P{3, 4}` — only when `e` is a bare type name (Var).
+                if let Expr::Var(name) = &e {
+                    let nm = name.clone();
+                    self.i += 1;
+                    let mut args = Vec::new();
+                    if !self.at_op("}") { loop { args.push(self.expr()?); if self.at_op(",") { self.i += 1; } else { break; } } }
+                    self.eat_op("}")?;
+                    e = Expr::Call(nm, args);
+                } else { break; }
             } else if self.at_op("(") {
                 // call on a bare name: primary already returned Var -> convert
                 self.i += 1;

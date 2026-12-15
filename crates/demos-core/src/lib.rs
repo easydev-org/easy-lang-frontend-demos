@@ -577,8 +577,8 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     if i >= fnames.len() { break; }
                     let v = emit_expr(em, b, arg)?;
                     r = match em.memory {
-                        MemoryModel::Arc => { b.obj_set(rec, &fnames[i], v); rec }
-                        _ => b.field_set(rec, &fnames[i], v),
+                        MemoryModel::Arc => { b.obj_set(r, &fnames[i], v); r }
+                        _ => b.field_set(r, &fnames[i], v),
                     };
                 }
                 r
