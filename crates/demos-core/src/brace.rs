@@ -13,7 +13,19 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use easy_lang_ir::{BinOp, Ty};
 
-use crate::{Ast, Expr, Func, MemoryModel, Stmt, StructDecl};
+use crate::{Ast, Expr, Func, GenericsStrategy, MemoryModel, Stmt, StructDecl, TypeStrategy};
+
+/// Map a surface type keyword to an IR `Ty`, or `None` if it is not a recognized scalar type
+/// (user class name / type parameter / a generic `let`/`var`/`val`).
+fn type_of_keyword(w: &str) -> Option<Ty> {
+    Some(match w {
+        "int"|"i64"|"long"|"i32"|"uint"|"byte"|"short"|"Integer"|"Int"|"isize"|"usize"|"num"|"number" => Ty::I64,
+        "float"|"double"|"f32"|"f64"|"real"|"Float"|"Double" => Ty::F64,
+        "bool"|"boolean"|"Bool" => Ty::Bool,
+        "str"|"string"|"String"|"char" => Ty::Str,
+        _ => return None,
+    })
+}
 
 /// Per-language surface configuration for the brace parser.
 #[derive(Clone)]
@@ -32,6 +44,10 @@ pub struct Syntax {
     pub print_builtin: &'static str,
     /// The memory model this language models.
     pub memory: MemoryModel,
+    /// The type system this language models (static/strong vs dynamic vs weak).
+    pub types: TypeStrategy,
+    /// How generics are handled (mono/erasure/dictionary/dynamic).
+    pub generics: GenericsStrategy,
 }
 
 impl Syntax {
@@ -115,7 +131,7 @@ fn tokenize(src: &str) -> Result<Vec<Tk>, String> {
 pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
     let toks = tokenize(src)?;
     let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false };
-    let mut ast = Ast::new().with_memory(syn.memory);
+    let mut ast = Ast::new().with_memory(syn.memory).with_types(syn.types).with_generics(syn.generics);
     while !matches!(p.peek(), Tk::Eof) {
         if syn.class_keyword != "" && p.at_kw(syn.class_keyword) { ast.structs.push(p.parse_class()?); }
         else { ast.funcs.push(p.parse_func()?); }
@@ -244,22 +260,29 @@ impl P {
         let w0 = if let Tk::Id(w) = self.peek().clone() { Some(w) } else { None };
         if let Some(w) = &w0 {
             if self.syn.is_decl_kw(w) {
+                // Is the keyword a TYPE keyword (int/bool/...) or a generic one (let/var/val)? For a
+                // type keyword, granularly record the declared type; otherwise it is inferred.
+                let decl_ty = type_of_keyword(w);
                 self.i += 1;
+                // `let x: int = ...` optional type annotation
                 let name = self.ident()?;
-                if self.at_op("=") { self.i += 1; let e = self.expr()?; self.end_stmt()?; return Ok(Stmt::Let(name, e)); }
+                let ann = if self.at_op(":") { self.i += 1; Some(self.ty()?) } else { None };
+                let dt = ann.or(decl_ty);
+                if self.at_op("=") { self.i += 1; let e = self.expr()?; self.end_stmt()?; return Ok(Stmt::Let(name, dt, e)); }
                 self.end_stmt()?;
-                return Ok(Stmt::Let(name, Expr::Int(0)));
+                return Ok(Stmt::Let(name, dt, Expr::Int(0)));
             }
         }
         // `Type name = expr` (user/class type declaration): two identifiers then `=`
-        if let (Tk::Id(_), Tk::Id(_)) = (self.peek().clone(), self.peek_n(1).clone()) {
+        if let (Tk::Id(tn), Tk::Id(_)) = (self.peek().clone(), self.peek_n(1).clone()) {
             if matches!(self.peek_n(2), Tk::Op("=")) {
+                let dt = type_of_keyword(&tn); // user class name -> None (i64 handle)
                 self.i += 1; // skip type
                 let name = self.ident()?;
                 self.eat_op("=")?;
                 let e = self.expr()?;
                 self.end_stmt()?;
-                return Ok(Stmt::Let(name, e));
+                return Ok(Stmt::Let(name, dt, e));
             }
         }
         if self.at_kw("if") {
@@ -399,7 +422,13 @@ impl P {
                 let mut args = Vec::new();
                 if !self.at_op(")") { loop { args.push(self.expr()?); if self.at_op(",") { self.i += 1; } else { break; } } }
                 self.eat_op(")")?;
-                e = match e { Expr::Var(n) => Expr::Call(n, args), other => return Err(alloc::format!("demo: cannot call {:?}", other)) };
+                e = match e {
+                    Expr::Var(n) => {
+                        let n = if n == self.syn.print_builtin { alloc::string::String::from("print") } else { n };
+                        Expr::Call(n, args)
+                    }
+                    other => return Err(alloc::format!("demo: cannot call {:?}", other)),
+                };
             } else { break; }
         }
         Ok(e)

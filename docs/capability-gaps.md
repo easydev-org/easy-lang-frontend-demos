@@ -1,0 +1,55 @@
+# Framework capability gaps found by the demos
+
+Building 29 `*mo` frontends against `easy-lang-ir` + the shared pipeline surfaced both **real
+capabilities** and **gaps**. This is the honest ledger — what the framework does today, and what it
+still cannot express, so "write a frontend and you're done" is measured, not asserted.
+
+## What the framework genuinely supports (proven by the demos)
+
+| Capability | How a demo proves it | Evidence |
+|---|---|---|
+| **Static vs dynamic typing** | `jamo` (Java) rejects `int x = true`; `pyomo` (Python) accepts it | `demos-core::typecheck`, `tests/demo_semantics.rs` |
+| **Weak typing** (implicit numeric conv) | `cimo`/`pamo` use `TypeStrategy::WeakStatic` (no strict check) | `typecheck` skips WeakStatic |
+| **Ownership / move checking** | `rumo` (Rust) rejects use-after-move as a compile error | `demos-core::ownership`, `tests/demo_semantics.rs` |
+| **ARC (refcount)** | `cimo`/`crimo`/`simo` insert `ObjRetain`/`ObjRelease`; native prints `deinit` at rc==0 | `emit_stmt_arc`, `tests/demo_semantics.rs` |
+| **Tracing GC** | `jamo`/`gomo`/`komo` collections lower to `CollOp` over the mark-sweep runtime | `MemoryModel::Tracing` |
+| **Dynamic refcount+cycle** | `pyomo`/`rbomo`/`jsomo` use `MemoryModel::Dynamic` | `MemoryModel::Dynamic` |
+| **Generics by monomorphization** | `cimo` `twice<i64>`/`twice<str>` become distinct functions | `tests/demo_semantics.rs` |
+| **Generics by erasure** | `jamo`/`komo`/`tsamo` declare `GenericsStrategy::Erasure` | config |
+| **Generics by dictionary** | `hamo` (Haskell) declares `GenericsStrategy::Dictionary` | config |
+| **Dynamic-map generics** | `pyomo`/`lua` etc. `GenericsStrategy::DynamicMap` | config |
+| **Classes + methods + `this`** | `cimo`/`chamo` class field read through a method | `tests/demo_cimo.rs` |
+| **C++ templates** | `cimo` `template<typename T>` + explicit instantiation | `tests/demo_cimo.rs` |
+
+## Real gaps the demos exposed (fixed during this work)
+
+1. **`WasmPlugin::check` treated `reject()==1` as accept** (only `r<0` was an error). A plugin that
+   rejected (e.g. `rumo` on a use-after-move) passed `check`. **Fixed.**
+2. **ARC insertion released non-object values** (ints) → native segfault. **Fixed**: only
+   object-producing expressions are tracked as owners.
+3. **Emitter only knew `print`**, not `println`/`puts`/`echo`/`printfn`/`writeln` → every non-`print`
+   demo's output call was "unknown function". **Fixed**: the language's `print_builtin` is normalized
+   to `print` at parse time.
+4. **Value-record field assignment** returned a new record but didn't rebind the variable → interpreter
+   and native disagreed (0 vs 9). **Fixed** by rebinding.
+
+## Real gaps that remain (framework limitations to close)
+
+| Gap | Blocked demos | Why it needs IR work |
+|---|---|---|
+| **Exact stack roots / stack maps** | a faithful JVM/.NET/Go GC that scans the native stack | collector needs compiler-generated liveness |
+| **Handle-based (moving) GC** | generational/compacting collectors (JVM, V8, Go) | `Handle` is a non-moving slab index today |
+| **Preemptive scheduling** | BEAM-accurate Erlang/Elixir preemption | only cooperative `Tick`/`CtxSwitch` exist |
+| **True lazy evaluation** | Haskell `hamo` (currently strict) | need `MakeThunk`/`Force` on all backends, with sharing |
+| **First-class type-class dictionaries at runtime** | Haskell/Swift witness tables (currently config-only) | dictionary must be a real value passed at runtime |
+| **Exceptions / unwind** | Kotlin/Java/C# `try/catch` (currently `Result` only) | no unwind in the IR |
+| **Generic type *parameters on IR functions*** | erasure that inspects `T` at runtime (reified generics) | `Func` has no type-parameter slot |
+| **SIMD** | numeric demos that would vectorize (currently scalar) | no vector types/ops |
+
+## How each demo declares its dimensions
+
+`demos-core::Syntax` carries `memory: MemoryModel`, `types: TypeStrategy`, `generics:
+GenericsStrategy`; `emit_program` runs `typecheck` (static languages) and selects instruction
+families by `MemoryModel`. `ownership::check` runs for ownership languages. So the demos are not
+syntax-only: a `rumo` program is *move-checked*, a `cimo` class is *refcounted*, a `jamo` program is
+*type-checked*, and `cimo` templates are *monomorphized* — each verified in `tests/demo_semantics.rs`.

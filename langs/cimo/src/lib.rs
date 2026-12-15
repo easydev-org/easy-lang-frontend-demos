@@ -232,7 +232,7 @@ impl P {
             self.eat_op("=")?;
             let e = self.expr()?;
             self.eat_op(";")?;
-            return Ok(Stmt::Let(name, e));
+            return Ok(Stmt::Let(name, None, e));
         }
         // C++ declaration with a user-defined / class type: `Box b = expr;`  (Id Id = ...)
         if let (Tk::Id(tyname), Tk::Id(varname)) = (self.peek().clone(), self.peek_n(1).clone()) {
@@ -241,7 +241,7 @@ impl P {
                 let e = self.expr()?;
                 self.eat_op(";")?;
                 let _ = varname;
-                return Ok(Stmt::Let(varname, e));
+                return Ok(Stmt::Let(varname, None, e));
             }
         }
         if self.at_kw("if") {

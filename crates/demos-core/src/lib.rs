@@ -17,6 +17,7 @@ extern crate alloc;
 
 pub mod brace;
 pub mod ownership;
+pub mod typecheck;
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -53,7 +54,9 @@ pub enum Expr {
 #[derive(Clone, Debug)]
 pub enum Stmt {
     /// `int x = e` / `let x = e` / `var x = e`
-    Let(String, Expr),
+    /// `let`/`int`/`var` declaration; the `Option<Ty>` is the declared type when the surface
+    /// wrote one (e.g. `int x = …`), else None (inferred).
+    Let(String, Option<Ty>, Expr),
     Assign(String, Expr),
     /// Index assignment `a[i] = e`.
     IndexAssign(Expr, Expr, Expr),
@@ -111,22 +114,63 @@ pub enum MemoryModel {
 
 impl Default for MemoryModel { fn default() -> Self { MemoryModel::Tracing } }
 
+/// The **type system** a demo models. Drives how values are represented/checked in the frontend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypeStrategy {
+    /// Static + strong, monomorphic scalars (C, Go, Rust, Swift): every value has a known `Ty`;
+    /// the frontend rejects type mismatches (e.g. `int x = true`).
+    StaticStrong,
+    /// Static but with subtyping / generics (Java, C#, Kotlin, C++): static checks, but user types
+    /// erase to a uniform handle at the machine level.
+    StaticGeneric,
+    /// Dynamic (Python, Ruby, JS, PHP, Lua): no static types; everything is a tagged value at
+    /// runtime. The frontend does not reject `int x = true`.
+    Dynamic,
+    /// Weakly typed (C): static-ish but implicit conversions between arithmetic types are allowed.
+    WeakStatic,
+}
+
+impl Default for TypeStrategy { fn default() -> Self { TypeStrategy::StaticStrong } }
+
+/// How generic type parameters are handled — the key semantic difference between languages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GenericsStrategy {
+    /// **Monomorphization**: each instantiation produces a specialized copy (`f<i64>`, `f<str>` are
+    /// distinct functions). C++ templates, Rust generics, Swift, C#, Kotlin (on JVM via boxing).
+    Mono,
+    /// **Type erasure**: one implementation; type parameters vanish (or become a uniform handle) at
+    /// runtime. Java, Scala (default), TypeScript, Dart (2), C# reified is a variant.
+    Erasure,
+    /// **Dictionary / vtable passing**: one generic impl plus a runtime dictionary of operations.
+    /// Haskell type classes, Rust `dyn Trait`, Swift witness tables.
+    Dictionary,
+    /// **Dynamic / map**: no generics at all; heterogeneous containers are just dynamic maps/lists
+    /// (Python, Ruby, PHP, Lua, JS) — a `List<T>` is a `List` holding any values.
+    DynamicMap,
+}
+
+impl Default for GenericsStrategy { fn default() -> Self { GenericsStrategy::Mono } }
+
 /// A whole demo program: functions (+ structs with methods) and the entry name (`main`).
 #[derive(Clone, Debug)]
 pub struct Ast {
     pub funcs: Vec<Func>,
     pub structs: Vec<StructDecl>,
     pub memory: MemoryModel,
+    pub types: TypeStrategy,
+    pub generics: GenericsStrategy,
 }
 
 impl Default for Ast {
-    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing } }
+    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono } }
 }
 
 impl Ast {
-    pub fn new() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing } }
+    pub fn new() -> Self { Ast::default() }
     /// Declare the memory model this language models (affects the emitted instruction family).
     pub fn with_memory(mut self, m: MemoryModel) -> Self { self.memory = m; self }
+    pub fn with_types(mut self, t: TypeStrategy) -> Self { self.types = t; self }
+    pub fn with_generics(mut self, g: GenericsStrategy) -> Self { self.generics = g; self }
     pub fn func(mut self, f: Func) -> Self { self.funcs.push(f); self }
     pub fn struct_(mut self, s: StructDecl) -> Self { self.structs.push(s); self }
 }
@@ -151,6 +195,9 @@ struct Emitter {
 /// register a concrete function `f__T1_T2`. This is **compile-time monomorphization** — the same
 /// technique Kael uses for generics, and exactly what C++ template instantiation is, semantically.
 pub fn emit_program(ast: &Ast) -> Result<Program, String> {
+    // Static-type check first (no-op for dynamic/weak languages). e.g. `int x = true` is rejected
+    // by a statically-typed demo, accepted by a dynamic one.
+    crate::typecheck::check(ast)?;
     let mut em = Emitter {
         funcs: Vec::new(),
         fns: BTreeMap::new(),
@@ -262,7 +309,7 @@ fn instantiate(tmpl: &Func, targs: &[String], mangled: &str) -> Result<Func, Str
 
 fn walk_stmts_for_calls(s: &Stmt, f: &mut impl FnMut(&str, &[Expr])) {
     match s {
-        Stmt::Let(_, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) => walk_expr_for_calls(e, f),
+        Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) => walk_expr_for_calls(e, f),
         Stmt::IndexAssign(a, i, v) => { walk_expr_for_calls(a, f); walk_expr_for_calls(i, f); walk_expr_for_calls(v, f); }
         Stmt::FieldAssign(a, _, v) => { walk_expr_for_calls(a, f); walk_expr_for_calls(v, f); }
         Stmt::If(c, t, e) => { walk_expr_for_calls(c, f); for s in t { walk_stmts_for_calls(s, f); } for s in e { walk_stmts_for_calls(s, f); } }
@@ -315,27 +362,38 @@ fn emit_block(em: &Emitter, b: &mut FnBuilder, body: &[Stmt]) -> Result<(), Stri
     }
 }
 
+/// Does `e` produce a heap OBJECT (so its variable owns a refcount)? `new T(...)` does; scalars and
+/// plain arithmetic do not. (Records/lists are values, not Arc objects in this model.)
+fn is_object_expr(e: &Expr) -> bool {
+    matches!(e, Expr::Call(n, _) if n.starts_with("__new_"))
+}
+
 /// Emit one statement in ARC mode, tracking which variables own a reference (for release at scope
 /// end) and inserting `retain` when an owning variable is copied into another.
 fn emit_stmt_arc(em: &Emitter, b: &mut FnBuilder, s: &Stmt, owned: &mut Vec<String>) -> Result<(), String> {
     match s {
-        Stmt::Let(n, e) => {
+        Stmt::Let(n, _ty, e) => {
             let v = emit_expr(em, b, e)?;
             // Copying from an owning variable into a new one needs +1 (two owners now).
             if let Expr::Var(src) = e {
                 if owned.iter().any(|x| x == src) { b.obj_retain(v); }
             }
             b.define(n, v);
-            owned.push(n.clone());
+            // Own a reference only if the value is a freshly-allocated / borrowed OBJECT.
+            if is_object_expr(e) || matches!(e, Expr::Var(src) if owned.iter().any(|x| x == src)) {
+                owned.push(n.clone());
+            }
             Ok(())
         }
         Stmt::Assign(n, e) => {
             let v = emit_expr(em, b, e)?;
+            let rhs_obj = is_object_expr(e) || matches!(e, Expr::Var(src) if owned.iter().any(|x| x == src));
             if let Expr::Var(src) = e { if owned.iter().any(|x| x == src) { b.obj_retain(v); } }
             // Reassigning an owned var drops the old value.
             if owned.iter().any(|x| x == n) { if let Ok(old) = b.load(n) { b.obj_release(old); } }
             b.define(n, v);
-            if !owned.iter().any(|x| x == n) { owned.push(n.clone()); }
+            if rhs_obj { if !owned.iter().any(|x| x == n) { owned.push(n.clone()); } }
+            else { owned.retain(|x| x != n); }
             Ok(())
         }
         Stmt::Return(e) => {
@@ -351,7 +409,7 @@ fn emit_stmt_arc(em: &Emitter, b: &mut FnBuilder, s: &Stmt, owned: &mut Vec<Stri
 
 fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
     match s {
-        Stmt::Let(n, e) => { let v = emit_expr(em, b, e)?; b.define(n, v); }
+        Stmt::Let(n, _ty, e) => { let v = emit_expr(em, b, e)?; b.define(n, v); }
         Stmt::Assign(n, e) => { let v = emit_expr(em, b, e)?; b.define(n, v); }
         Stmt::ExprStmt(e) => { let _ = emit_expr(em, b, e)?; }
         Stmt::Return(e) => { let v = emit_expr(em, b, e)?; b.ret(v); }
@@ -501,11 +559,11 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
 #[cfg(test)]
 mod brace_tests {
     use crate::brace::{parse, Syntax};
-    use crate::MemoryModel;
+    use crate::{MemoryModel, TypeStrategy, GenericsStrategy};
     const SYN: Syntax = Syntax {
         decl_keywords: &["var","int","let","const"],
         func_keyword: "", class_keyword: "class", semicolon_optional: false,
-        print_builtin: "print", memory: MemoryModel::Tracing,
+        print_builtin: "print", memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono,
     };
     #[test]
     fn class_with_this() {
@@ -527,7 +585,8 @@ mod brace_tests {
 mod own_tests {
     use super::*;
     use crate::brace::{parse, Syntax};
-    const R: Syntax = Syntax { decl_keywords: &["let","var"], func_keyword: "fn", class_keyword: "struct", semicolon_optional: true, print_builtin: "println", memory: MemoryModel::Ownership };
+    use crate::{TypeStrategy, GenericsStrategy};
+    const R: Syntax = Syntax { decl_keywords: &["let","var"], func_keyword: "fn", class_keyword: "struct", semicolon_optional: true, print_builtin: "println", memory: MemoryModel::Ownership, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono };
     #[test]
     fn rejects_use_after_move() {
         let ast = parse("fn main() { let a = 1; let b = a; println(a) }", &R).expect("parse");
@@ -537,3 +596,27 @@ mod own_tests {
         assert!(r.is_err(), "should reject use-after-move, got {:?}", r);
     }
 }
+
+#[cfg(test)]
+mod type_tests {
+    use super::*;
+    use crate::brace::{parse, Syntax};
+    const STATIC_L: Syntax = Syntax { decl_keywords: &["int","let","bool"], func_keyword: "", class_keyword: "class", semicolon_optional: true, print_builtin: "print", memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono };
+    const DYN_L: Syntax = Syntax { decl_keywords: &["let","var"], func_keyword: "def", class_keyword: "class", semicolon_optional: true, print_builtin: "print", memory: MemoryModel::Dynamic, types: TypeStrategy::Dynamic, generics: GenericsStrategy::DynamicMap };
+    #[test]
+    fn static_rejects_int_equals_bool() {
+        let ast = parse("int main() { int x = true; print(x); return 0 }", &STATIC_L).expect("parse");
+        assert!(crate::emit_program(&ast).is_err(), "static lang must reject `int x = true`");
+    }
+    #[test]
+    fn static_accepts_int_equals_int() {
+        let ast = parse("int main() { int x = 5; print(x); return 0 }", &STATIC_L).expect("parse");
+        assert!(crate::emit_program(&ast).is_ok());
+    }
+    #[test]
+    fn dynamic_accepts_int_equals_bool() {
+        let ast = parse("def main() { let x = true; print(x) }", &DYN_L).expect("parse");
+        assert!(crate::emit_program(&ast).is_ok(), "dynamic lang accepts any value");
+    }
+}
+

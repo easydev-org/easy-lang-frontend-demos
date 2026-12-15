@@ -13,6 +13,8 @@ const SYN: Syntax = Syntax {
     class_keyword: "type",
     semicolon_optional: true,
     print_builtin: "writeln",
+    types: demos_core::TypeStrategy::WeakStatic,
+    generics: demos_core::GenericsStrategy::Mono,
     memory: MemoryModel::Manual,
 };
 

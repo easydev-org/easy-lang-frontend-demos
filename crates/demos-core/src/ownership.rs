@@ -67,7 +67,7 @@ fn use_value(e: &Expr, env: &mut BTreeMap<String, State>) -> Result<(), String> 
 
 fn check_stmt(s: &Stmt, env: &mut BTreeMap<String, State>) -> Result<(), String> {
     match s {
-        Stmt::Let(n, e) => {
+        Stmt::Let(n, _ty, e) => {
             // RHS is evaluated (using its variables), then the new var is Alive.
             let mut tmp = env.clone();
             use_value(e, &mut tmp)?;
