@@ -616,15 +616,11 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
         Stmt::FieldAssign(a, fname, v) => {
             let base = emit_expr(em, b, a)?;
             let val = emit_expr(em, b, v)?;
-            match em.memory {
-                MemoryModel::Arc => b.obj_set(base, fname, val),
-                _ => {
-                    // Value records: field_set returns the UPDATED record; if the target is a
-                    // plain variable, rebind it to the result (value semantics, matching the
-                    // interpreter and native).
-                    let updated = b.field_set(base, fname, val);
-                    if let Expr::Var(n) = a { b.define(n, updated); }
-                }
+            if ref_objects(em.memory) {
+                b.obj_set(base, fname, val);
+            } else {
+                let updated = b.field_set(base, fname, val);
+                if let Expr::Var(n) = a { b.define(n, updated); }
             }
         }
         Stmt::If(c, t, e) => {
@@ -695,6 +691,14 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
 }
 
 fn clone_stmts(s: &[Stmt]) -> Vec<Stmt> { s.to_vec() }
+
+/// True when the memory model represents class/struct instances as reference (heap) objects that
+/// are mutated in place — so a method assigning `this.f` is visible to the caller. Includes Arc
+/// (refcounted) and the tracing/dynamic GC languages (Java/C#/Kotlin/Go/Dart/Scala/Python/JS/…);
+/// Manual/Ownership stay value records.
+fn ref_objects(m: MemoryModel) -> bool {
+    matches!(m, MemoryModel::Arc | MemoryModel::Tracing | MemoryModel::Dynamic)
+}
 
 /// Lower `for (x : coll) body` to an index loop `i = 0; while i < len(coll) { x = coll[i]; body; i++ }`
 /// using only `while_loop` (i and the element are ordinary variables threaded through the loop).
@@ -804,7 +808,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     let field_refs: Vec<(&str, u32)> = sd.fields.iter().map(|(n, _)| (n.as_str(), zero)).collect();
                     for (n, _) in &sd.fields { let _ = n; }
                     return Ok(match em.memory {
-                        MemoryModel::Arc => { let ns: Vec<&str> = sd.fields.iter().map(|(n,_)| n.as_str()).collect(); let o = b.new_obj(&ns); for (n,_) in &sd.fields { b.obj_set(o, n, zero); } o }
+                        _ if ref_objects(em.memory) => { let ns: Vec<&str> = sd.fields.iter().map(|(n,_)| n.as_str()).collect(); let o = b.new_obj(&ns); for (n,_) in &sd.fields { b.obj_set(o, n, zero); } o }
                         _ => b.new_rec(&field_refs),
                     });
                 }
@@ -882,7 +886,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let zero = b.const_i64(0);
                 let struct_fields: alloc::vec::Vec<(&str, u32)> = fnames.iter().map(|n| (n.as_str(), zero)).collect();
                 let rec = match em.memory {
-                    MemoryModel::Arc => { let ns: alloc::vec::Vec<&str> = fnames.iter().map(|n| n.as_str()).collect(); let o = b.new_obj(&ns); for n in &fnames { let z = b.const_i64(0); b.obj_set(o, n, z); } o }
+                    _ if ref_objects(em.memory) => { let ns: alloc::vec::Vec<&str> = fnames.iter().map(|n| n.as_str()).collect(); let o = b.new_obj(&ns); for n in &fnames { let z = b.const_i64(0); b.obj_set(o, n, z); } o }
                     _ => b.new_rec(&struct_fields),
                 };
                 // set the positional args into the fields in order
@@ -891,7 +895,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     if i >= fnames.len() { break; }
                     let v = emit_expr(em, b, arg)?;
                     r = match em.memory {
-                        MemoryModel::Arc => { b.obj_set(r, &fnames[i], v); r }
+                        _ if ref_objects(em.memory) => { b.obj_set(r, &fnames[i], v); r }
                         _ => b.field_set(r, &fnames[i], v),
                     };
                 }
@@ -938,7 +942,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
         Expr::Field(a, fname) => {
             let av = emit_expr(em, b, a)?;
             match em.memory {
-                MemoryModel::Arc => b.obj_get(av, fname),
+                m if ref_objects(m) => b.obj_get(av, fname),
                 _ => b.field_get(av, fname),
             }
         }
