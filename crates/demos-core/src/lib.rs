@@ -57,6 +57,8 @@ pub enum Expr {
     List(Vec<Expr>),
     /// `s.f` / `p->f` field access.
     Field(Box<Expr>, String),
+    /// A first-class reference to a named function (`apply(sq, x)`), lowered to a closure value.
+    FnRef(String),
 }
 
 #[derive(Clone, Debug)]
@@ -415,6 +417,7 @@ fn walk_expr_for_calls(e: &Expr, f: &mut impl FnMut(&str, &[Expr])) {
         Expr::Dict(kvs) => for (k, v) in kvs { walk_expr_for_calls(k, f); walk_expr_for_calls(v, f); },
         Expr::List(xs) => for x in xs { walk_expr_for_calls(x, f); },
         Expr::Field(a, _) => walk_expr_for_calls(a, f),
+        Expr::FnRef(_) => {}
         _ => {}
     }
 }
@@ -746,13 +749,27 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
         Expr::Float(x) => b.const_f64(*x),
         Expr::Bool(v) => b.const_bool(*v),
         Expr::Str(s) => b.const_str(s),
-        Expr::Var(n) => b.load(n).map_err(|e| alloc::format!("{}", e))?,
+        Expr::Var(n) => {
+            // A bare name that is not a local variable but IS a known function is a first-class
+            // function value (e.g. passing `sq` to `apply`): make a closure.
+            match b.load(n) {
+                Ok(r) => r,
+                Err(_) => match em.fns.get(n) {
+                    Some(&fi) => b.make_closure(fi, &[]),
+                    None => return Err(alloc::format!("demo: undefined var `{}`", n)),
+                },
+            }
+        }
         Expr::Bin(op, l, r) => {
             let lv = emit_expr(em, b, l)?; let rv = emit_expr(em, b, r)?;
             b.bin(*op, lv, rv)
         }
         Expr::Neg(x) => { let v = emit_expr(em, b, x)?; b.neg(v) }
         Expr::Not(x) => { let v = emit_expr(em, b, x)?; b.not(v) }
+        Expr::FnRef(name) => match em.fns.get(name) {
+            Some(&fi) => b.make_closure(fi, &[]),
+            None => return Err(alloc::format!("demo: unknown function ref `{}`", name)),
+        },
         Expr::Call(name, args) => {
             // `str(x)` — stringify a value (template-string interpolation).
             if name == "str" && args.len() == 1 {
@@ -845,6 +862,17 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         }
                     }
                     None => return Err(alloc::format!("demo: unknown function `{}`", target)),
+                }
+            } else if !em.fns.contains_key(&target) && !em.methods.contains_key(&target)
+                && !em.structs.contains_key(&target) && args.len() == 1 {
+                // Indirect call through a first-class function value: `f(x)` -> CallInd.
+                if let Ok(fv) = b.load(&target) {
+                    let av1 = emit_expr(em, b, &args[0])?;
+                    b.call_ind(fv, av1)
+                } else if let Some(&fi) = em.fns.get(&target) {
+                    b.call(fi, &av, Ty::I64)
+                } else {
+                    return Err(alloc::format!("demo: unknown function `{}`", target));
                 }
             } else if let Some(sd) = em.structs.get(&target).cloned() {
                 // Struct/class constructor call `P(args)`: build a record and set fields in order.

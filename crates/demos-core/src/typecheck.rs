@@ -45,6 +45,7 @@ fn infer(e: &Expr, env: &BTreeMap<String, CT>) -> CT {
         Expr::Float(_) => CT::Float,
         Expr::Bool(_) => CT::Bool,
         Expr::Str(_) => CT::Str,
+        Expr::FnRef(_) => CT::Any,
         Expr::Var(n) => env.get(n).copied().unwrap_or(CT::Any),
         Expr::Bin(_, a, b) => {
             let ta = infer(a, env); let tb = infer(b, env);
