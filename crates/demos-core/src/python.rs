@@ -69,7 +69,7 @@ fn tokenize_line(text: &str) -> Result<Vec<Tok>, String> {
             i += 2;
             continue;
         }
-        if "+-*/%<>=(),:[]".contains(c) {
+        if "+-*/%<>=(),:[]{}".contains(c) {
             out.push(Tok::Op(c.to_string()));
             i += 1;
             continue;
@@ -348,6 +348,26 @@ impl<'a> EP<'a> {
                 let e = self.expr()?;
                 if matches!(self.peek(), Some(Tok::Op(p)) if p == ")") { self.i += 1; }
                 Ok(e)
+            }
+            Some(Tok::Op(o)) if o == "{" => {
+                // dict literal `{k: v, ...}` — keys are identifiers or strings; lower to a Record.
+                let mut fields: Vec<(String, Expr)> = Vec::new();
+                if !matches!(self.peek(), Some(Tok::Op(p)) if p == "}") {
+                    loop {
+                        let key = match self.bump() {
+                            Some(Tok::Id(k)) => k.clone(),
+                            Some(Tok::Str(k)) => k.clone(),
+                            Some(Tok::Num(n)) => alloc::format!("{}", n),
+                            _ => return Err("py: dict key".to_string()),
+                        };
+                        if matches!(self.peek(), Some(Tok::Op(c)) if c == ":") { self.i += 1; }
+                        let v = self.expr()?;
+                        fields.push((key, v));
+                        if matches!(self.peek(), Some(Tok::Op(c)) if c == ",") { self.i += 1; } else { break; }
+                    }
+                }
+                if matches!(self.peek(), Some(Tok::Op(p)) if p == "}") { self.i += 1; }
+                Ok(Expr::Record(fields))
             }
             Some(Tok::Op(o)) if o == "[" => {
                 let mut items = Vec::new();
