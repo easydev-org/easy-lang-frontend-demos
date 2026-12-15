@@ -12,10 +12,11 @@ const SYN: Syntax = Syntax {
     func_keyword: "",
     class_keyword: "class",
     semicolon_optional: true,
-    print_builtin: "print",
+    print_builtin: "System.out.println",
     types: demos_core::TypeStrategy::StaticGeneric,
     generics: demos_core::GenericsStrategy::Erasure,
     memory: MemoryModel::Tracing,
+    implicit_return: false,
 };
 
 struct Jamo;

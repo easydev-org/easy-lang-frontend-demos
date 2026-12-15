@@ -48,6 +48,9 @@ pub struct Syntax {
     pub types: TypeStrategy,
     /// How generics are handled (mono/erasure/dictionary/dynamic).
     pub generics: GenericsStrategy,
+    /// If true, the last expression of a function body is its implicit return value
+    /// (Groovy / Scala / Ruby style). Off for C-family languages that require `return`.
+    pub implicit_return: bool,
 }
 
 impl Syntax {
@@ -109,6 +112,7 @@ fn tokenize(src: &str) -> Result<Vec<Tk>, String> {
                 b"==" => Some("=="), b"!=" => Some("!="), b"<=" => Some("<="), b">=" => Some(">="),
                 b"&&" => Some("&&"), b"||" => Some("||"), b"+=" => Some("+="), b"-=" => Some("-="),
                 b"->" => Some("->"), b"=>" => Some("=>"), b"::" => Some("::"), b".." => Some(".."),
+                b":=" => Some(":="),
                 _ => None,
             }
         } else { None };
@@ -137,6 +141,25 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
         else { ast.funcs.push(p.parse_func()?); }
     }
     Ok(ast)
+}
+
+/// Reconstruct the textual path of a receiver expression (for matching dotted print builtins).
+/// Is this identifier a type keyword/name (so `A b` means "type A, name b" rather than Go's
+/// "name A, type b")? Covers the scalar type names the demos use plus common user type shapes.
+fn is_type_keyword(w: &str) -> bool {
+    matches!(w,
+        "int" | "long" | "short" | "byte" | "char" | "i8" | "i16" | "i32" | "i64" | "u8" | "u16"
+        | "u32" | "u64" | "uint" | "usize" | "isize" | "float" | "double" | "f32" | "f64"
+        | "bool" | "boolean" | "Boolean" | "real" | "number" | "num" | "Integer" | "Int"
+        | "String" | "string" | "str" | "void" | "unit" | "any" | "number")
+}
+
+fn expr_path(e: &Expr) -> alloc::string::String {
+    match e {
+        Expr::Var(n) => n.clone(),
+        Expr::Field(b, f) => alloc::format!("{}.{}", expr_path(b), f),
+        _ => alloc::string::String::new(),
+    }
 }
 
 struct P { t: Vec<Tk>, i: usize, syn: Syntax, in_method: bool }
@@ -168,6 +191,14 @@ impl P {
     }
 
     fn parse_func(&mut self) -> Result<Func, String> {
+        // Skip visibility/modifier keywords (Rust `pub fn`, Zig `export fn`, `async` etc.).
+        let mut skipped = true;
+        while skipped {
+            skipped = false;
+            for m in ["pub", "export", "extern", "static", "inline", "const", "async", "unsafe", "public", "private"] {
+                if m != self.syn.func_keyword && self.at_kw(m) { self.i += 1; skipped = true; }
+            }
+        }
         // Forms:  `func name(params) {..}`  (func_keyword set)   or   `Type name(params) {..}`
         let (name, ret, params);
         if self.syn.func_keyword != "" && self.at_kw(self.syn.func_keyword) {
@@ -182,8 +213,16 @@ impl P {
             let (p, r) = self.parse_sig()?;
             params = p; ret = rt.unwrap_or(r);
         }
+        // Scala allows `def f(x): T = { body }` — an `=` before the block.
+        if self.at_op("=") { self.i += 1; }
         self.eat_op("{")?;
-        let body = self.parse_block_body()?;
+        let mut body = self.parse_block_body()?;
+        if self.syn.implicit_return {
+            // Groovy/Scala style: the last expression is the function's value.
+            if let Some(Stmt::ExprStmt(last)) = body.pop() {
+                body.push(Stmt::Return(last));
+            }
+        }
         Ok(Func { name, tparams: Vec::new(), params, ret, body })
     }
 
@@ -198,17 +237,31 @@ impl P {
                 let save = self.i;
                 let first = self.ident()?;
                 let (pn, pt) = if self.at_op(":") {
+                    // `name: Type`
                     self.i += 1; let t = self.ty()?; (first, t)
                 } else if matches!(self.peek(), Tk::Id(_)) {
-                    // `Type name`
-                    self.i -= 1; let t = self.ty()?; let n = self.ident()?; (n, t)
+                    // Two identifiers with no colon: could be `Type name` (C/Java) or `name Type`
+                    // (Go). Disambiguate by whether the FIRST token is a known type keyword.
+                    let first_is_type = is_type_keyword(&first);
+                    if first_is_type {
+                        // `Type name`
+                        self.i -= 1; let t = self.ty()?; let n = self.ident()?; (n, t)
+                    } else {
+                        // `name Type` (Go): consume the type, name stays.
+                        let t = self.ty()?; (first, t)
+                    }
                 } else { let _ = save; (first, Ty::I64) };
                 ps.push((pn, pt));
                 if self.at_op(",") { self.i += 1; } else { break; }
             }
         }
         self.eat_op(")")?;
-        let ret = if self.at_op("->") || self.at_op(":") { self.i += 1; self.ty()? } else { Ty::Unit };
+        let ret = if self.at_op("->") || self.at_op(":") {
+            self.i += 1; self.ty()?
+        } else if matches!(self.peek(), Tk::Id(w) if is_type_keyword(w)) {
+            // Go-style trailing return type: `func f(a int) int {`
+            self.ty()?
+        } else { Ty::Unit };
         Ok((ps, ret))
     }
 
@@ -219,8 +272,17 @@ impl P {
         let mut fields = Vec::new();
         let mut methods = Vec::new();
         while !self.at_op("}") {
-            if self.at_kw("public") || self.at_kw("private") || self.at_kw("protected") { self.i += 1; if self.at_op(":") { self.i += 1; } continue; }
+            // Skip access/qualifier modifiers (public static final ...), then parse the member.
+            let mut skipped = true;
+            while skipped {
+                skipped = false;
+                for m in ["public", "private", "protected", "static", "final", "abstract", "override", "internal", "sealed", "open"] {
+                    if self.at_kw(m) { self.i += 1; skipped = true; }
+                }
+                if self.at_op(":") { self.i += 1; skipped = true; }
+            }
             if self.at_op(";") { self.i += 1; continue; }
+            if self.at_op("}") { break; }
             // member: Type name ( `(` => method, else field )
             let save = self.i;
             let mt = self.ty()?;
@@ -287,18 +349,18 @@ impl P {
         }
         if self.at_kw("if") {
             self.i += 1;
-            self.eat_op("(")?;
-            let c = self.expr()?;
-            self.eat_op(")")?;
+            let c = if self.at_op("(") {
+                self.i += 1; let c = self.expr()?; self.eat_op(")")?; c
+            } else { self.expr()? };
             let then = self.parse_block_as_stmts()?;
             let els = if self.at_kw("else") { self.i += 1; if self.at_kw("if") { alloc::vec![self.parse_stmt()?] } else { self.parse_block_as_stmts()? } } else { Vec::new() };
             return Ok(Stmt::If(c, then, els));
         }
         if self.at_kw("while") {
             self.i += 1;
-            self.eat_op("(")?;
-            let c = self.expr()?;
-            self.eat_op(")")?;
+            let c = if self.at_op("(") {
+                self.i += 1; let c = self.expr()?; self.eat_op(")")?; c
+            } else { self.expr()? };
             let body = self.parse_block_as_stmts()?;
             return Ok(Stmt::While(c, body));
         }
@@ -311,6 +373,26 @@ impl P {
         }
         if self.at_kw("break") { self.i += 1; self.end_stmt()?; return Ok(Stmt::Break); }
         if self.at_kw("continue") { self.i += 1; self.end_stmt()?; return Ok(Stmt::Continue); }
+        // Go short declaration: `name := expr` (type inferred) — treat as a `let`.
+        if let (Tk::Id(name), Tk::Op(op)) = (self.peek().clone(), self.peek_n(1).clone()) {
+            if op == ":=" {
+                self.i += 2;
+                let e = self.expr()?;
+                self.end_stmt()?;
+                return Ok(Stmt::Let(name, None, e));
+            }
+        }
+        // Bare print statement in paren-less dialects: `echo e`, `puts e`, `println e`. If the
+        // statement begins with the print builtin name and is NOT followed by `(`, treat the
+        // following expression as its argument.
+        if let Tk::Id(w) = self.peek().clone() {
+            if w == self.syn.print_builtin && !matches!(self.peek_n(1), Tk::Op("(")) {
+                self.i += 1; // consume the print name
+                let e = self.expr()?;
+                self.end_stmt()?;
+                return Ok(Stmt::ExprStmt(Expr::Call(alloc::string::String::from("print"), alloc::vec![e])));
+            }
+        }
         // expression / assignment
         let e = self.expr()?;
         let compound = if self.at_op("+=") { Some(BinOp::Add) } else if self.at_op("-=") { Some(BinOp::Sub) } else { None };
@@ -337,6 +419,10 @@ impl P {
 
     fn parse_for(&mut self) -> Result<Stmt, String> {
         self.i += 1; // for
+        // Go-style `for` has NO parentheses: `for cond { }` or `for init; cond; post { }`.
+        if !self.at_op("(") {
+            return self.parse_for_go();
+        }
         self.eat_op("(")?;
         let init = self.parse_stmt()?;
         let cond = self.expr()?;
@@ -347,6 +433,76 @@ impl P {
         if let Some(p) = post { body.push(Stmt::ExprStmt(p)); }
         // for (init; cond; post) body  ==  { init; while (cond) body }
         Ok(Stmt::Block(alloc::vec![init, Stmt::While(cond, body)]))
+    }
+
+    /// Go `for`: either `for cond { }` (a while), `for { }` (infinite), or
+    /// `for init; cond; post { }` (three-clause).
+    fn parse_for_go(&mut self) -> Result<Stmt, String> {
+        // `for { }` — infinite loop: while true
+        if self.at_op("{") {
+            let body = self.parse_block_as_stmts()?;
+            let t = Expr::Bool(true);
+            return Ok(Stmt::While(t, body));
+        }
+        // Parse the header up to `{`. Forms: `cond`, or `init; cond; post`.
+        // Try three-clause: an init statement followed by ';'.
+        // We peek by attempting an init statement if the header has a top-level ';'.
+        // Simplest: parse a statement-like init, then if ';' present it's three-clause.
+        // Detect: scan tokens for a ';' before the matching '{'.
+        let has_semi = {
+            let mut j = self.i;
+            let mut depth = 0i32;
+            let mut found = false;
+            while j < self.t.len() {
+                match &self.t[j] {
+                    Tk::Op("(") | Tk::Op("[") => depth += 1,
+                    Tk::Op(")") | Tk::Op("]") => depth -= 1,
+                    Tk::Op(";") if depth == 0 => { found = true; break; }
+                    Tk::Op("{") if depth == 0 => break,
+                    _ => {}
+                }
+                j += 1;
+            }
+            found
+        };
+        if has_semi {
+            // init; cond; post
+            // init: `i := 0` or `i = 0` or `var i = 0`
+            let init = self.parse_go_for_init()?;
+            self.eat_op(";")?;
+            let cond = if self.at_op(";") { Expr::Bool(true) } else { self.expr()? };
+            self.eat_op(";")?;
+            let post = if self.at_op("{") { None } else { Some(self.expr()?) };
+            let mut body = self.parse_block_as_stmts()?;
+            if let Some(p) = post { body.push(Stmt::ExprStmt(p)); }
+            return Ok(Stmt::Block(alloc::vec![init, Stmt::While(cond, body)]));
+        }
+        // just `for cond { }`
+        let cond = self.expr()?;
+        let body = self.parse_block_as_stmts()?;
+        Ok(Stmt::While(cond, body))
+    }
+
+    /// Go for-init: `i := 0`, `i = 0`, or `var i = 0`.
+    fn parse_go_for_init(&mut self) -> Result<Stmt, String> {
+        if let Tk::Id(w) = self.peek().clone() {
+            if self.syn.is_decl_kw(&w) { return self.parse_stmt(); }
+        }
+        if let (Tk::Id(name), Tk::Op(op)) = (self.peek().clone(), self.peek_n(1).clone()) {
+            if op == ":=" {
+                self.i += 2;
+                let e = self.expr()?;
+                return Ok(Stmt::Let(name, None, e));
+            }
+        }
+        // `i = e`
+        let e = self.expr()?;
+        if self.at_op("=") {
+            self.i += 1;
+            let rhs = self.expr()?;
+            if let Expr::Var(n) = e { return Ok(Stmt::Assign(n, rhs)); }
+        }
+        Ok(Stmt::ExprStmt(e))
     }
 
     // expression precedence
@@ -404,7 +560,23 @@ impl P {
             if self.at_op(".") || self.at_op("->") || self.at_op("::") {
                 self.i += 1;
                 let f = self.ident()?;
+                // Detect a print builtin written as a dotted path, e.g. `console.log`,
+                // `System.out.println`, `System.Console.WriteLine`, `io.println`. We rebuild the
+                // path seen so far (receiver expression as text) and match it against the syntax's
+                // print spelling.
+                let recv_path = expr_path(&e);
                 if self.at_op("(") {
+                    // A dotted print builtin, e.g. `console.log` or `System.out.println`: the
+                    // receiver path joined with this method name matches the syntax's print name.
+                    let dotted = alloc::format!("{}.{}", recv_path, f);
+                    if !recv_path.is_empty() && dotted == self.syn.print_builtin {
+                        self.i += 1; // consume '('
+                        let mut args = Vec::new();
+                        if !self.at_op(")") { loop { args.push(self.expr()?); if self.at_op(",") { self.i += 1; } else { break; } } }
+                        self.eat_op(")")?;
+                        e = Expr::Call(alloc::string::String::from("print"), args);
+                        continue;
+                    }
                     self.i += 1;
                     let mut args = alloc::vec![e];
                     if !self.at_op(")") { loop { args.push(self.expr()?); if self.at_op(",") { self.i += 1; } else { break; } } }
@@ -486,6 +658,7 @@ mod parser_tests {
         types: crate::TypeStrategy::Dynamic,
         generics: crate::GenericsStrategy::DynamicMap,
         memory: crate::MemoryModel::Dynamic,
+        implicit_return: false,
     };
 
     #[test]

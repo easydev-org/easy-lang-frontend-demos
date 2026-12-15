@@ -13,6 +13,9 @@ use alloc::vec::Vec;
 
 use crate::{Ast, BinOp, Expr, Func, Stmt, Ty};
 
+/// Print builtin names across the ML family (Haskell/F#/OCaml); all map to the IR `print`.
+const ALL_PRINTS: &[&str] = &["print", "putStrLn", "printfn", "printf", "print_int", "print_string", "print_endline"];
+
 #[derive(Clone, Debug, PartialEq)]
 enum Tok {
     Id(String),      // identifiers & operator symbols that start lower
@@ -110,13 +113,13 @@ impl P {
 
     /// parse an expression from a token slice (no layout needed inside one line).
     fn expr_slice(&self, t: &[Tok]) -> Result<Expr, String> {
-        let mut e = Ex { t, i: 0 };
+        let mut e = Ex { t, i: 0, prints: ALL_PRINTS };
         let r = e.expr()?;
         Ok(r)
     }
 }
 
-struct Ex<'a> { t: &'a [Tok], i: usize }
+struct Ex<'a> { t: &'a [Tok], i: usize, prints: &'static [&'static str] }
 impl<'a> Ex<'a> {
     fn peek(&self) -> Option<&Tok> { self.t.get(self.i) }
     fn at_op(&self, s: &str) -> bool { matches!(self.peek(), Some(Tok::Op(o)) if o == s) }
@@ -156,9 +159,18 @@ impl<'a> Ex<'a> {
         if args.is_empty() {
             return Ok(head);
         }
-        // head must be a Var/Con name to call
         match head {
-            Expr::Var(f) => Ok(Expr::Call(f, args)),
+            Expr::Var(f) => {
+                // `printfn "fmt" x` / `printf "%d" x`: drop the leading string-literal format arg.
+                if f == "print" && args.len() >= 2 {
+                    if let Expr::Str(_) = &args[0] {
+                        let mut rest = args;
+                        rest.remove(0);
+                        return Ok(Expr::Call(f, rest));
+                    }
+                }
+                Ok(Expr::Call(f, args))
+            }
             other => Err(alloc::format!("hs: application of non-function {:?}", other)),
         }
     }
@@ -176,8 +188,7 @@ impl<'a> Ex<'a> {
             Some(Tok::Num(n)) => Ok(Expr::Int(n)),
             Some(Tok::Str(s)) => Ok(Expr::Str(s)),
             Some(Tok::Id(name)) => {
-                if name == "print" || name == "putStrLn" {
-                    // `putStrLn x` handled via application; bare `print` stays a var
+                if self.prints.contains(&name.as_str()) {
                     return Ok(Expr::Var("print".to_string()));
                 }
                 if name == "True" { return Ok(Expr::Bool(true)); }
@@ -230,18 +241,55 @@ fn bin_from_op(op: &str, l: Expr, r: Expr) -> Expr {
     }
 }
 
-/// Parse a Haskell module: top-level function equations `name arg1 arg2 = expr`, with optional
-/// `where`/guards on following indented lines.
+/// Surface knobs for an ML-family dialect (Haskell / F# / OCaml).
+pub struct MlDialect {
+    /// A leading keyword before a definition (`let` for F#/OCaml, `` for Haskell).
+    pub def_leading: &'static str,
+    /// Print builtin names (e.g. `printfn`, `print_int`, `print`).
+    pub prints: &'static [&'static str],
+    pub memory: crate::MemoryModel,
+    pub types: crate::TypeStrategy,
+    pub generics: crate::GenericsStrategy,
+}
+
+pub static HASKELL: MlDialect = MlDialect {
+    def_leading: "", prints: &["print", "putStrLn"],
+    memory: crate::MemoryModel::Manual, types: crate::TypeStrategy::StaticStrong,
+    generics: crate::GenericsStrategy::Dictionary,
+};
+pub static FSHARP: MlDialect = MlDialect {
+    def_leading: "let", prints: &["printfn", "printf", "print"],
+    memory: crate::MemoryModel::Tracing, types: crate::TypeStrategy::StaticStrong,
+    generics: crate::GenericsStrategy::Mono,
+};
+pub static OCAML: MlDialect = MlDialect {
+    def_leading: "let", prints: &["print_int", "print_string", "print", "print_endline"],
+    memory: crate::MemoryModel::Tracing, types: crate::TypeStrategy::StaticStrong,
+    generics: crate::GenericsStrategy::Mono,
+};
+
 pub fn parse(src: &str) -> Result<Ast, String> {
+    parse_dialect(src, &HASKELL)
+}
+
+pub fn parse_dialect(src: &str, d: &'static MlDialect) -> Result<Ast, String> {
     let lines = lines_of(src)?;
     let mut funcs: Vec<Func> = Vec::new();
     let mut pos = 0usize;
     while pos < lines.len() {
-        let line = &lines[pos];
-        let indent = line.indent;
+        let mut line_toks = lines[pos].toks.clone();
+        let indent = lines[pos].indent;
         if indent != 0 {
             return Err("hs: top-level definition must start at column 0".into());
         }
+        // Strip a leading definition keyword (`let` for F#/OCaml).
+        if !d.def_leading.is_empty() {
+            if let Some(Tok::Id(w)) = line_toks.first() {
+                if w == d.def_leading { line_toks.remove(0); }
+            }
+        }
+        // A `let () = ...` / `let main () = ...` OCaml entry: drop the `()` unit param pattern.
+        let line = &Line { indent, toks: line_toks };
         // `name args = rhs` — split at the `=` token.
         let eq = line.toks.iter().position(|t| matches!(t, Tok::Eq));
         let Some(eq) = eq else {
@@ -249,18 +297,17 @@ pub fn parse(src: &str) -> Result<Ast, String> {
         };
         let head = &line.toks[..eq];
         let rhs_toks = &line.toks[eq + 1..];
-        // head: name then argument names
+        // head: name then argument names. OCaml entry points use `let () = ...` (unit pattern) and
+        // `let main () = ...`; the leading `()` names the function `main` implicitly.
         let name = match head.first() {
             Some(Tok::Id(n)) => n.clone(),
+            Some(Tok::LParen) => "main".to_string(), // `let () = ...`  => entry `main`
             _ => return Err("hs: definition must start with a lowercase name".into()),
         };
         let mut params = Vec::new();
         for t in &head[1..] {
-            match t {
-                Tok::Id(a) => params.push((a.clone(), Ty::I64)),
-                Tok::LParen => { /* tuple/pattern param — treat subsequent ids */ }
-                _ => {}
-            }
+            // skip `()` unit-pattern params; take plain parameter names
+            if let Tok::Id(a) = t { params.push((a.clone(), Ty::I64)); }
         }
         pos += 1;
         // body: this line's RHS, plus any following lines MORE indented (where-block, guards).
@@ -330,13 +377,13 @@ pub fn parse(src: &str) -> Result<Ast, String> {
     Ok(Ast {
         funcs,
         structs: Vec::new(),
-        memory: crate::MemoryModel::Manual,
-        types: crate::TypeStrategy::StaticStrong,
-        generics: crate::GenericsStrategy::Dictionary,
+        memory: d.memory,
+        types: d.types,
+        generics: d.generics,
     })
 }
 
 fn parse_expr(t: &[Tok]) -> Result<Expr, String> {
-    let mut e = Ex { t, i: 0 };
+    let mut e = Ex { t, i: 0, prints: ALL_PRINTS };
     e.expr()
 }

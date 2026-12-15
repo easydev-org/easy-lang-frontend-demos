@@ -8,14 +8,15 @@ use demos_core::brace::Syntax;
 use easy_lang_sdk::{easy_lang_plugin, Plugin};
 
 const SYN: Syntax = Syntax {
-    decl_keywords: &["$x", "let", "var"],
+    decl_keywords: &["let", "var"],
     func_keyword: "function",
     class_keyword: "class",
     semicolon_optional: true,
-    print_builtin: "print",
+    print_builtin: "echo",
     types: demos_core::TypeStrategy::Dynamic,
     generics: demos_core::GenericsStrategy::DynamicMap,
     memory: MemoryModel::Dynamic,
+    implicit_return: false,
 };
 
 struct Phamo;

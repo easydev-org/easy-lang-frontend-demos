@@ -12,10 +12,11 @@ const SYN: Syntax = Syntax {
     func_keyword: "",
     class_keyword: "class",
     semicolon_optional: false,
-    print_builtin: "print",
+    print_builtin: "System.Console.WriteLine",
     types: demos_core::TypeStrategy::StaticGeneric,
     generics: demos_core::GenericsStrategy::Mono,
     memory: MemoryModel::Tracing,
+    implicit_return: false,
 };
 
 struct Chamo;

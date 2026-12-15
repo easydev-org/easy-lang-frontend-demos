@@ -403,6 +403,10 @@ pub static JULIA: Dialect = Dialect {
     fn_kw: "function", if_kw: "if", elif_kw: "elseif", else_kw: "else", end_kw: "end",
     while_kw: "while", for_kw: "for", for_in: "in", ret_kw: "return", print: "println", pipe: false,
 };
+pub static CRYSTAL: Dialect = Dialect {
+    fn_kw: "def", if_kw: "if", elif_kw: "elsif", else_kw: "else", end_kw: "end",
+    while_kw: "while", for_kw: "for", for_in: "in", ret_kw: "return", print: "puts", pipe: false,
+};
 pub static ELIXIR: Dialect = Dialect {
     fn_kw: "def", if_kw: "if", elif_kw: "elseif", else_kw: "else", end_kw: "end",
     while_kw: "while", for_kw: "for", for_in: "in", ret_kw: "return", print: "IO.puts", pipe: true,

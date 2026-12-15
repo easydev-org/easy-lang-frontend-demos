@@ -597,6 +597,7 @@ mod brace_tests {
         decl_keywords: &["var","int","let","const"],
         func_keyword: "", class_keyword: "class", semicolon_optional: false,
         print_builtin: "print", memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono,
+        implicit_return: false,
     };
     #[test]
     fn class_with_this() {
@@ -619,7 +620,7 @@ mod own_tests {
     use super::*;
     use crate::brace::{parse, Syntax};
     use crate::{TypeStrategy, GenericsStrategy};
-    const R: Syntax = Syntax { decl_keywords: &["let","var"], func_keyword: "fn", class_keyword: "struct", semicolon_optional: true, print_builtin: "println", memory: MemoryModel::Ownership, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono };
+    const R: Syntax = Syntax { decl_keywords: &["let","var"], func_keyword: "fn", class_keyword: "struct", semicolon_optional: true, print_builtin: "println", memory: MemoryModel::Ownership, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono, implicit_return: false };
     #[test]
     fn rejects_use_after_move() {
         let ast = parse("fn main() { let a = 1; let b = a; println(a) }", &R).expect("parse");
@@ -634,8 +635,8 @@ mod own_tests {
 mod type_tests {
     use super::*;
     use crate::brace::{parse, Syntax};
-    const STATIC_L: Syntax = Syntax { decl_keywords: &["int","let","bool"], func_keyword: "", class_keyword: "class", semicolon_optional: true, print_builtin: "print", memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono };
-    const DYN_L: Syntax = Syntax { decl_keywords: &["let","var"], func_keyword: "def", class_keyword: "class", semicolon_optional: true, print_builtin: "print", memory: MemoryModel::Dynamic, types: TypeStrategy::Dynamic, generics: GenericsStrategy::DynamicMap };
+    const STATIC_L: Syntax = Syntax { decl_keywords: &["int","let","bool"], func_keyword: "", class_keyword: "class", semicolon_optional: true, print_builtin: "print", memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono, implicit_return: false };
+    const DYN_L: Syntax = Syntax { decl_keywords: &["let","var"], func_keyword: "def", class_keyword: "class", semicolon_optional: true, print_builtin: "print", memory: MemoryModel::Dynamic, types: TypeStrategy::Dynamic, generics: GenericsStrategy::DynamicMap, implicit_return: false };
     #[test]
     fn static_rejects_int_equals_bool() {
         let ast = parse("int main() { int x = true; print(x); return 0 }", &STATIC_L).expect("parse");

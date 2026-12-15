@@ -17,6 +17,7 @@ const SYN: Syntax = Syntax {
     types: demos_core::TypeStrategy::StaticStrong,
     generics: demos_core::GenericsStrategy::Mono,
     memory: MemoryModel::Ownership,
+    implicit_return: false,
 };
 
 /// Parse + ownership check (single source of truth for both `check` and `lower_program`).

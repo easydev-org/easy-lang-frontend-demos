@@ -36,60 +36,63 @@ fn check_block(body: &[Stmt], env: &mut BTreeMap<String, State>) -> Result<(), S
     Ok(())
 }
 
-/// A value is "moved" when a move-type variable is used as a value (assigned into another var,
-/// passed as an argument, returned). Re-using a moved/dropped variable is the error.
-fn use_value(e: &Expr, env: &mut BTreeMap<String, State>) -> Result<(), String> {
+/// **Read** an expression: check no variable was already moved/dropped, but do NOT change state.
+/// Reading a scalar (arithmetic, comparison, a print argument) does not move — matching Rust's
+/// `Copy` semantics for primitives, which is what the demo models. Moves are handled explicitly by
+/// [`consumes_move`] in the few places a value is transferred (binding one variable to another).
+fn read_value(e: &Expr, env: &mut BTreeMap<String, State>) -> Result<(), String> {
     match e {
-        Expr::Var(n) => {
-            match env.get(n) {
-                Some(State::Moved) => return Err(format!("use of moved value `{}`", n)),
-                Some(State::Dropped) => return Err(format!("use of dropped value `{}`", n)),
-                _ => {}
-            }
-            // using a move-type variable as a value moves it (mock rule: all user vars move)
-            env.insert(n.clone(), State::Moved);
-            Ok(())
-        }
-        Expr::Bin(_, a, b) => { use_value(a, env)?; use_value(b, env)?; Ok(()) }
-        Expr::Neg(a) | Expr::Not(a) => use_value(a, env),
-        Expr::Call(_, args) => {
-            // `print(x)` borrows rather than moves (like Rust's Display), other calls move args.
-            for a in args { use_value(a, env)?; }
-            Ok(())
-        }
-        Expr::Index(a, i) => { use_value(a, env)?; use_value(i, env) }
-        Expr::Record(fs) => { for (_, v) in fs { use_value(v, env)?; } Ok(()) }
-        Expr::List(xs) => { for x in xs { use_value(x, env)?; } Ok(()) }
-        Expr::Field(a, _) => use_value(a, env),
+        Expr::Var(n) => match env.get(n) {
+            Some(State::Moved) => Err(format!("use of moved value `{}`", n)),
+            Some(State::Dropped) => Err(format!("use of dropped value `{}`", n)),
+            _ => Ok(()),
+        },
+        Expr::Bin(_, a, b) => { read_value(a, env)?; read_value(b, env) }
+        Expr::Neg(a) | Expr::Not(a) => read_value(a, env),
+        Expr::Call(_, args) => { for a in args { read_value(a, env)?; } Ok(()) }
+        Expr::Index(a, i) => { read_value(a, env)?; read_value(i, env) }
+        Expr::Record(fs) => { for (_, v) in fs { read_value(v, env)?; } Ok(()) }
+        Expr::List(xs) => { for x in xs { read_value(x, env)?; } Ok(()) }
+        Expr::Field(a, _) => read_value(a, env),
         _ => Ok(()),
     }
+}
+
+/// Does this expression **move** its value (transfer ownership out of a variable)? In this demo a
+/// move happens only when a bare variable is bound into ANOTHER variable or returned — i.e. the
+/// value "leaves" its current owner. Arithmetic/print/field reads borrow.
+fn consumes_move(e: &Expr, env: &mut BTreeMap<String, State>) -> Result<(), String> {
+    read_value(e, env)?;
+    if let Expr::Var(n) = e {
+        env.insert(n.clone(), State::Moved);
+    }
+    Ok(())
 }
 
 fn check_stmt(s: &Stmt, env: &mut BTreeMap<String, State>) -> Result<(), String> {
     match s {
         Stmt::Let(n, _ty, e) => {
-            // RHS is evaluated (using its variables), then the new var is Alive.
-            let mut tmp = env.clone();
-            use_value(e, &mut tmp)?;
-            *env = tmp;
+            // Binding `let y = x` MOVES a bare variable; `let y = x + 1` only reads.
+            if matches!(e, Expr::Var(_)) { consumes_move(e, env)?; } else { read_value(e, env)?; }
             env.insert(n.clone(), State::Alive);
             Ok(())
         }
         Stmt::Assign(n, e) => {
             if let Some(State::Moved) = env.get(n) { return Err(format!("assign to moved value `{}`", n)); }
-            use_value(e, env)?;
+            // RHS read; `x = y` also moves y into x.
+            if matches!(e, Expr::Var(_)) { consumes_move(e, env)?; } else { read_value(e, env)?; }
             env.insert(n.clone(), State::Alive);
             Ok(())
         }
         Stmt::ExprStmt(e) => {
             // `print(x)` borrows; a bare move-type expr as a statement moves.
-            use_value(e, env)
+            read_value(e, env)
         }
-        Stmt::Return(e) => use_value(e, env),
-        Stmt::FieldAssign(a, _, v) => { use_value(a, env)?; use_value(v, env) }
-        Stmt::IndexAssign(a, i, v) => { use_value(a, env)?; use_value(i, env)?; use_value(v, env) }
+        Stmt::Return(e) => consumes_move(e, env),
+        Stmt::FieldAssign(a, _, v) => { read_value(a, env)?; read_value(v, env) }
+        Stmt::IndexAssign(a, i, v) => { read_value(a, env)?; read_value(i, env)?; read_value(v, env) }
         Stmt::If(c, t, e) => {
-            use_value(c, env)?;
+            read_value(c, env)?;
             // conservative: a var moved in either branch is Moved after (join)
             let mut te = env.clone(); check_block(t, &mut te)?;
             let mut ee = env.clone(); check_block(e, &mut ee)?;
@@ -101,7 +104,7 @@ fn check_stmt(s: &Stmt, env: &mut BTreeMap<String, State>) -> Result<(), String>
             Ok(())
         }
         Stmt::While(c, b) => {
-            use_value(c, env)?;
+            read_value(c, env)?;
             let mut be = env.clone(); check_block(b, &mut be)?;
             *env = be;
             Ok(())

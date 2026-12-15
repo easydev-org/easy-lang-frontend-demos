@@ -16,6 +16,7 @@ const SYN: Syntax = Syntax {
     types: demos_core::TypeStrategy::StaticStrong,
     generics: demos_core::GenericsStrategy::Mono,
     memory: MemoryModel::Arc,
+    implicit_return: false,
 };
 
 struct Simo;

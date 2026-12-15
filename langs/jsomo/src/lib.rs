@@ -12,10 +12,11 @@ const SYN: Syntax = Syntax {
     func_keyword: "function",
     class_keyword: "class",
     semicolon_optional: true,
-    print_builtin: "print",
+    print_builtin: "console.log",
     types: demos_core::TypeStrategy::Dynamic,
     generics: demos_core::GenericsStrategy::DynamicMap,
     memory: MemoryModel::Dynamic,
+    implicit_return: false,
 };
 
 struct Jsomo;

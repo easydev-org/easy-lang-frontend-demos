@@ -12,10 +12,11 @@ const SYN: Syntax = Syntax {
     func_keyword: "func",
     class_keyword: "struct",
     semicolon_optional: true,
-    print_builtin: "print",
+    print_builtin: "fmt.Println",
     types: demos_core::TypeStrategy::StaticStrong,
     generics: demos_core::GenericsStrategy::Mono,
     memory: MemoryModel::Tracing,
+    implicit_return: false,
 };
 
 struct Gomo;

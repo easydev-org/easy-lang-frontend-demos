@@ -16,6 +16,7 @@ const SYN: Syntax = Syntax {
     types: demos_core::TypeStrategy::Dynamic,
     generics: demos_core::GenericsStrategy::DynamicMap,
     memory: MemoryModel::Dynamic,
+    implicit_return: true,
 };
 
 struct Gromo;

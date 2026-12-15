@@ -16,6 +16,7 @@ const SYN: Syntax = Syntax {
     types: demos_core::TypeStrategy::StaticGeneric,
     generics: demos_core::GenericsStrategy::Mono,
     memory: MemoryModel::Tracing,
+    implicit_return: false,
 };
 
 struct Damo;
