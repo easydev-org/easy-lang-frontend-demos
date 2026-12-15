@@ -472,15 +472,28 @@ impl P {
             self.eat_op(";")?;
             let cond = if self.at_op(";") { Expr::Bool(true) } else { self.expr()? };
             self.eat_op(";")?;
-            let post = if self.at_op("{") { None } else { Some(self.expr()?) };
+            // post may be an assignment (`i = i + 1`) rather than a plain expression.
+            let post_stmt = if self.at_op("{") { None } else { Some(self.parse_go_for_post()?) };
             let mut body = self.parse_block_as_stmts()?;
-            if let Some(p) = post { body.push(Stmt::ExprStmt(p)); }
+            if let Some(p) = post_stmt { body.push(p); }
             return Ok(Stmt::Block(alloc::vec![init, Stmt::While(cond, body)]));
         }
         // just `for cond { }`
         let cond = self.expr()?;
         let body = self.parse_block_as_stmts()?;
         Ok(Stmt::While(cond, body))
+    }
+
+    /// Go for-post: `i = i + 1` (assignment) or `i++`-like expression.
+    fn parse_go_for_post(&mut self) -> Result<Stmt, String> {
+        let e = self.expr()?;
+        if self.at_op("=") {
+            self.i += 1;
+            let rhs = self.expr()?;
+            if let Expr::Var(n) = e { return Ok(Stmt::Assign(n, rhs)); }
+            return Ok(Stmt::ExprStmt(rhs));
+        }
+        Ok(Stmt::ExprStmt(e))
     }
 
     /// Go for-init: `i := 0`, `i = 0`, or `var i = 0`.
