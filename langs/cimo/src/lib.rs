@@ -99,6 +99,7 @@ fn tokenize(src: &str) -> Result<Vec<Tk>, String> {
             b'<' => "<", b'>' => ">", b'=' => "=", b'(' => "(", b')' => ")",
             b'{' => "{", b'}' => "}", b';' => ";", b',' => ",", b'!' => "!",
             b'.' => ".", b'&' => "&", b'*' => "*", b':' => ":", b'?' => "?",
+            b'[' => "[", b']' => "]",
             _ => return Err("cimo: unexpected char".to_string()),
         };
         out.push(Tk::Op(one));
@@ -273,6 +274,23 @@ impl P {
             || self.at_kw("String") || self.at_kw("string") {
             self.i += 1;
             let name = self.ident()?;
+            // Array declaration: `int a[N];` or `int a[N] = [..];`
+            if self.at_op("[") {
+                self.i += 1;
+                // skip the size expression up to `]`
+                while !self.at_op("]") && !matches!(self.peek(), Tk::Eof) { self.i += 1; }
+                self.eat_op("]")?;
+                let e = if self.at_op("=") {
+                    self.i += 1;
+                    let e = self.expr()?;
+                    self.eat_op(";")?;
+                    e
+                } else {
+                    self.eat_op(";")?;
+                    Expr::List(Vec::new())
+                };
+                return Ok(Stmt::Let(name, None, e));
+            }
             self.eat_op("=")?;
             let e = self.expr()?;
             self.eat_op(";")?;
@@ -312,6 +330,24 @@ impl P {
             let then = self.parse_block_as_stmts()?;
             let els = if self.at_kw("else") { self.i += 1; if self.at_kw("if") { alloc::vec![self.parse_stmt()?] } else { self.parse_block_as_stmts()? } } else { Vec::new() };
             return Ok(Stmt::If(c, then, els));
+        }
+        if self.at_kw("for") {
+            // `for (T x : coll) body` — range-based for (C++11).
+            self.i += 1;
+            self.eat_op("(")?;
+            // optional type: if two Ids in a row, first is the type.
+            let mut var = String::new();
+            if matches!(self.peek(), Tk::Id(_)) && matches!(self.peek_n(1), Tk::Id(_)) {
+                self.i += 1; // type
+                var = self.ident()?;
+            } else {
+                var = self.ident()?;
+            }
+            self.eat_op(":")?;
+            let coll = self.expr()?;
+            self.eat_op(")")?;
+            let body = self.parse_block_as_stmts()?;
+            return Ok(Stmt::ForEach(var, coll, body));
         }
         if self.at_kw("while") {
             self.i += 1;
