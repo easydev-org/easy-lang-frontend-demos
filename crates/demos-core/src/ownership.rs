@@ -88,7 +88,7 @@ fn check_stmt(s: &Stmt, env: &mut BTreeMap<String, State>) -> Result<(), String>
             // `print(x)` borrows; a bare move-type expr as a statement moves.
             read_value(e, env)
         }
-        Stmt::Return(e) => consumes_move(e, env),
+        Stmt::Return(e) => read_value(e, env),
         Stmt::FieldAssign(a, _, v) => { read_value(a, env)?; read_value(v, env) }
         Stmt::IndexAssign(a, i, v) => { read_value(a, env)?; read_value(i, env)?; read_value(v, env) }
         Stmt::If(c, t, e) => {
