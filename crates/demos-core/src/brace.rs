@@ -283,9 +283,13 @@ impl P {
         self.eat_op("{")?;
         let mut body = self.parse_block_body()?;
         if self.syn.implicit_return {
-            // Groovy/Scala style: the last expression is the function's value.
-            if let Some(Stmt::ExprStmt(last)) = body.pop() {
-                body.push(Stmt::Return(last));
+            // Groovy/Scala style: the last expression is the function's value. Only convert when the
+            // last statement is a bare expression — do NOT pop a non-expression statement (that would
+            // silently drop it, e.g. a trailing `if { ... }`).
+            if matches!(body.last(), Some(Stmt::ExprStmt(_))) {
+                if let Some(Stmt::ExprStmt(last)) = body.pop() {
+                    body.push(Stmt::Return(last));
+                }
             }
         }
         Ok(Func { name, tparams: Vec::new(), params, ret, body })
