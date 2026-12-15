@@ -235,6 +235,24 @@ impl P {
 
     fn simple_stmt(&mut self, toks: &[Tok]) -> Result<Stmt, String> {
         self.pos += 1;
+        // Nim/declaration: `var x = e` / `let x = e` / `const x = e` — strip the keyword.
+        if let Some(Tok::Id(kw)) = toks.first() {
+            if matches!(kw.as_str(), "var" | "let" | "const")
+                && matches!(toks.get(1), Some(Tok::Id(_)))
+            {
+                let name = match &toks[1] { Tok::Id(n) => n.clone(), _ => unreachable!() };
+                // optional `: Type`
+                let mut k = 2;
+                if matches!(toks.get(k), Some(Tok::Op(o)) if o == ":") {
+                    k += 1;
+                    while matches!(toks.get(k), Some(Tok::Id(_))) { k += 1; }
+                }
+                let e = if matches!(toks.get(k), Some(Tok::Op(o)) if o == "=") {
+                    self.expr_tokens(&toks[k+1..])?
+                } else { Expr::Int(0) };
+                return Ok(Stmt::Let(name, None, e));
+            }
+        }
         // assignment: ID = expr  (or += etc.)
         if let (Some(Tok::Id(name)), Some(Tok::Op(op))) = (toks.first(), toks.get(1)) {
             if op == "=" {
