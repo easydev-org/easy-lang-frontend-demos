@@ -177,7 +177,7 @@ fn tokenize(src: &str) -> Result<Vec<Tk>, String> {
 /// Parse `src` with the given surface `Syntax` into a `demos_core::Ast`.
 pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
     let toks = tokenize(src)?;
-    let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false, no_brace_lit: false };
+    let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false, no_brace_lit: false, cur_fields: Vec::new() };
     let mut ast = Ast::new().with_memory(syn.memory).with_types(syn.types).with_generics(syn.generics);
     while !matches!(p.peek(), Tk::Eof) {
         // Go: `type X struct { f T; ... }`
@@ -220,7 +220,7 @@ fn expr_path(e: &Expr) -> alloc::string::String {
     }
 }
 
-struct P { t: Vec<Tk>, i: usize, syn: Syntax, in_method: bool, no_brace_lit: bool }
+struct P { t: Vec<Tk>, i: usize, syn: Syntax, in_method: bool, no_brace_lit: bool, cur_fields: Vec<String> }
 
 impl P {
     fn peek(&self) -> &Tk { self.t.get(self.i).unwrap_or(&Tk::Eof) }
@@ -393,7 +393,9 @@ impl P {
                     let mname = self.ident()?;
                     let (params, ret) = self.parse_sig()?;
                     self.eat_op("{")?;
+                    let prev = core::mem::replace(&mut self.cur_fields, fields.iter().map(|(n,_)| n.clone()).collect());
                     let body = self.parse_block_body()?;
+                    self.cur_fields = prev;
                     methods.push(Func { name: mname, tparams: Vec::new(), params, ret, body });
                 } else { self.i += 1; }
             }
@@ -928,7 +930,16 @@ impl P {
                 if self.at_op("(") { self.i += 1; self.eat_op(")")?; }
                 Ok(Expr::Call(alloc::format!("__new_{}", tyn), Vec::new()))
             }
-            Tk::Id(w) => Ok(Expr::Var(w)),
+            Tk::Id(w) => {
+                // Implicit member access: a bare field name inside a method body means `this.field`
+                // (C++/Kotlin/Scala semantics), unless it's immediately called or dotted.
+                if self.cur_fields.iter().any(|f| f == &w)
+                    && !matches!(self.peek(), Tk::Op("(") | Tk::Op(".") | Tk::Op("<"))
+                {
+                    return Ok(Expr::Field(Box::new(Expr::Var(alloc::string::String::from("this"))), w));
+                }
+                Ok(Expr::Var(w))
+            }
             Tk::Op("(") => { let e = self.expr()?; self.eat_op(")")?; Ok(e) }
             Tk::Op("{") => {
                 let mut fs = Vec::new();
