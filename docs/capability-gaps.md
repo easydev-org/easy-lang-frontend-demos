@@ -15,9 +15,9 @@ still cannot express, so "write a frontend and you're done" is measured, not ass
 | **Tracing GC** | `jamo`/`gomo`/`komo` collections lower to `CollOp` over the mark-sweep runtime | `MemoryModel::Tracing` |
 | **Dynamic refcount+cycle** | `pyomo`/`rbomo`/`jsomo` use `MemoryModel::Dynamic` | `MemoryModel::Dynamic` |
 | **Generics by monomorphization** | `cimo` `twice<i64>`/`twice<str>` become distinct functions | `tests/demo_semantics.rs` |
-| **Generics by erasure** | `jamo`/`komo`/`tsamo` declare `GenericsStrategy::Erasure` | config |
-| **Generics by dictionary** | `hamo` (Haskell) declares `GenericsStrategy::Dictionary` | config |
-| **Dynamic-map generics** | `pyomo`/`lua` etc. `GenericsStrategy::DynamicMap` | config |
+| **Generics by erasure** | `jamo`/`komo`/`tsamo` share ONE implementation under the bare name (no per-type copies) — observably different from Mono | `demos-core::generics_tests` |
+| **Generics by dictionary** | `hamo` (Haskell) shares one impl + a runtime type witness (mock: no monomorphization) | `demos-core::generics_tests` |
+| **Dynamic-map generics** | `pyomo`/`lumo` etc. resolve types at runtime (no static instantiation) | `GenericsStrategy::DynamicMap` |
 | **Classes + methods + `this`** | `cimo`/`chamo` class field read through a method | `tests/demo_cimo.rs` |
 | **C++ templates** | `cimo` `template<typename T>` + explicit instantiation | `tests/demo_cimo.rs` |
 
@@ -65,3 +65,10 @@ syntax-only: a `rumo` program is *move-checked*, a `cimo` class is *refcounted*,
   interpreter value is correct and tested.
 - **BEAM-style messaging** (`SendMsg`/`RecvTag`): already real in backend; demos now use it
   (`send`/`receive`), verified `ping=42`.
+
+## Verification of the whole set
+
+- **29/29** plugins build to wasm.
+- **27/27** brace demos lower → interpret → compile to native ELF with identical stdout
+  (`easy-compiler/tests/demo_all_native.rs`); `cimo`/`chamo` covered separately.
+- `jsomo`/`tsamo`/`elomo` additionally validated on the js backend.

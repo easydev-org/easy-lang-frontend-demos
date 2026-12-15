@@ -59,6 +59,21 @@ build-time choice, not a property of the language — any demo can be compiled t
 supports under the IR feature gate). The rest are validated on **native**. Nothing here depends on
 an external runtime.
 
+## Verification
+
+Every demo is checked against the full pipeline, not just the parser:
+
+- **All 29 plugins compile** to `wasm32-unknown-unknown` (`cargo build --release --target
+  wasm32-unknown-unknown` → 29 `.wasm` files).
+- **All demos lower to `easy_lang_ir::Program`** and run in the reference interpreter.
+- **All 27 brace-based demos compile to a real native ELF** whose stdout must equal the
+  interpreter's (easy-compiler `tests/demo_all_native.rs`); `cimo`/`chamo` are covered by
+  `tests/demo_cimo.rs`.
+- **Core semantics are observable, not decorative** (`tests/demo_semantics.rs`): static typing
+  rejects `int x = true` while a dynamic demo accepts it; `rumo` rejects use-after-move while an
+  owning ARC demo accepts it; ARC runs `deinit` at rc == 0; Erlang/Elixir `send`/`receive` deliver
+  `ping=42`; `Mono` generics yield `twice__i64` while `Erasure` yields a single shared `twice`.
+
 ## Why this matters
 
 The demo set exercises the framework's claim from `easy-compiler/docs/ir-capability-matrix.md`:
