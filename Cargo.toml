@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = [
+  "langs/cimo",
+]
+
+# The demos are independent wasm plugins; each is its own cdylib crate. They share the same
+# easy-lang-sdk + easy-lang-ir (path deps into ../easy-compiler).

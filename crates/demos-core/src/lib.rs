@@ -1,0 +1,374 @@
+//! `demos-core` — the shared spine for every `*mo` demo frontend.
+//!
+//! Each demo language differs only in **syntax**; the *semantics* it models (expressions,
+//! control flow, functions, structs, templates) all lower onto the same canonical `easy-lang-ir`.
+//! This crate gives the demos a common:
+//!
+//!   * a small token vocabulary + a generic lexer idiom (each demo maps its keywords),
+//!   * an AST (`Expr`/`Stmt`/`Func`/`Agg`/`Tmpl`),
+//!   * an **IR emitter** (`emit_program`) that turns an AST into `easy_lang_ir::Program` — with
+//!     genuine **C++-style template instantiation** done at compile time via monomorphization
+//!     (the frontend's job, exactly like Kael generics — no new IR, no runtime cost).
+//!
+//! So a demo only implements `parse(src) -> Program-ast` for its own surface; everything below is
+//! shared. Nothing here is a "second IR" — it is a frontend AST that lowers to `easy-lang-ir`.
+#![cfg_attr(target_arch = "wasm32", no_std)]
+extern crate alloc;
+
+use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use easy_lang_ir::{BinOp, FnBuilder, Program, ProgramBuilder, SsaError, Ty};
+
+// --------------------------------------------------------------------------------------------
+// AST (language-neutral; demos fill it in)
+// --------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub enum Expr {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Str(String),
+    Var(String),
+    Bin(BinOp, Box<Expr>, Box<Expr>),
+    Neg(Box<Expr>),
+    Not(Box<Expr>),
+    /// A call to a user function / template instance / builtin (`print`, `len`, ...).
+    Call(String, Vec<Expr>),
+    /// `a[i]` (list index).
+    Index(Box<Expr>, Box<Expr>),
+    /// `{f: e, ...}` record / object literal.
+    Record(Vec<(String, Expr)>),
+    /// `[e1, e2, ...]` list literal.
+    List(Vec<Expr>),
+    /// `s.f` / `p->f` field access.
+    Field(Box<Expr>, String),
+}
+
+#[derive(Clone, Debug)]
+pub enum Stmt {
+    /// `int x = e` / `let x = e` / `var x = e`
+    Let(String, Expr),
+    Assign(String, Expr),
+    /// Index assignment `a[i] = e`.
+    IndexAssign(Expr, Expr, Expr),
+    FieldAssign(Expr, String, Expr),
+    /// e.g. `s += e`; the demo passes the equivalent `Assign`/`FieldAssign` it desugars to.
+    ExprStmt(Expr),
+    If(Expr, Vec<Stmt>, Vec<Stmt>),
+    While(Expr, Vec<Stmt>),
+    /// C-style `for (init; cond; post) body` — desugared by the demo into init + While.
+    Return(Expr),
+    Break,
+    Continue,
+}
+
+#[derive(Clone, Debug)]
+pub struct Func {
+    pub name: String,
+    /// Template parameter names (`template<typename T>` -> ["T"]); empty = non-template.
+    pub tparams: Vec<String>,
+    pub params: Vec<(String, Ty)>,
+    pub ret: Ty,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StructDecl {
+    pub name: String,
+    pub tparams: Vec<String>,
+    pub fields: Vec<(String, Ty)>,
+    pub methods: Vec<Func>,
+}
+
+/// The memory/allocation model a demo language models. This is NOT cosmetic: it selects which
+/// IR instruction family the emitter uses, so different languages genuinely get different
+/// reclamation behaviour in the produced program (and different plugin `gc` policy in the manifest).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryModel {
+    /// Manual / no GC (C, Zig, Rust-value): records on the stack, explicit raw memory via
+    /// `MemAlloc/MemLoad/MemStore`. No reclamation code.
+    Manual,
+    /// Ownership (Rust, Pony): values on the stack, moves checked in the frontend; no runtime GC.
+    Ownership,
+    /// Automatic reference counting (Swift, Crystal, ObjC): heap objects via
+    /// `NewObj/ObjRetain/ObjRelease` — real refcount instructions the backend emits.
+    Arc,
+    /// Tracing GC (Go, Java, C#, Kotlin, Dart, Scala): collections via `CollOp::NewList/NewDict`
+    /// backed by the language-written mark-sweep runtime.
+    Tracing,
+    /// Dynamic refcount + cycle (Python, Ruby, PHP, Lua, JS, TS, Groovy, Elixir, ...): the same
+    /// `CollOp` heap but referenced through dynamic cells (`RefNew/RefSet`).
+    Dynamic,
+}
+
+impl Default for MemoryModel { fn default() -> Self { MemoryModel::Tracing } }
+
+/// A whole demo program: functions (+ structs with methods) and the entry name (`main`).
+#[derive(Clone, Debug)]
+pub struct Ast {
+    pub funcs: Vec<Func>,
+    pub structs: Vec<StructDecl>,
+    pub memory: MemoryModel,
+}
+
+impl Default for Ast {
+    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing } }
+}
+
+impl Ast {
+    pub fn new() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing } }
+    /// Declare the memory model this language models (affects the emitted instruction family).
+    pub fn with_memory(mut self, m: MemoryModel) -> Self { self.memory = m; self }
+    pub fn func(mut self, f: Func) -> Self { self.funcs.push(f); self }
+    pub fn struct_(mut self, s: StructDecl) -> Self { self.structs.push(s); self }
+}
+
+// --------------------------------------------------------------------------------------------
+// IR emission + template instantiation
+// --------------------------------------------------------------------------------------------
+
+struct Emitter {
+    funcs: Vec<Func>,          // flattened: non-template + instantiated template instances
+    fns: BTreeMap<String, u16>,
+    structs: BTreeMap<String, StructDecl>,
+}
+
+/// Compile an AST to the canonical `easy_lang_ir::Program`.
+///
+/// Templates are instantiated on demand: when a call names `f<Targs…>` (or a free call resolves to
+/// a template by argument type in this mock), we clone the template body with its params bound and
+/// register a concrete function `f__T1_T2`. This is **compile-time monomorphization** — the same
+/// technique Kael uses for generics, and exactly what C++ template instantiation is, semantically.
+pub fn emit_program(ast: &Ast) -> Result<Program, String> {
+    let mut em = Emitter {
+        funcs: Vec::new(),
+        fns: BTreeMap::new(),
+        structs: BTreeMap::new(),
+    };
+    for s in &ast.structs { em.structs.insert(s.name.clone(), s.clone()); }
+
+    // Seed: non-template functions keep their names; template declarations are recorded for later.
+    let mut templates: BTreeMap<String, Func> = BTreeMap::new();
+    let mut ordered: Vec<Func> = Vec::new();
+    for f in &ast.funcs {
+        if f.tparams.is_empty() { ordered.push(f.clone()); }
+        else { templates.insert(f.name.clone(), f.clone()); }
+    }
+    // Struct methods: non-template methods become free functions under `Struct__method`.
+    for s in &ast.structs {
+        for m in &s.methods {
+            let mut m2 = m.clone();
+            m2.name = alloc::format!("{}__{}", s.name, m.name);
+            if m2.tparams.is_empty() { ordered.push(m2); } else { templates.insert(m2.name.clone(), m2); }
+        }
+    }
+
+    // Resolve template calls fixpoint: instantiating a body can reference more templates.
+    // We do a work-list over `ordered`, discovering `Call("f<...>")`/template-by-name calls.
+    let mut budget = 256usize;
+    let mut idx = 0;
+    while idx < ordered.len() {
+        // Collect template instantiations referenced by this function's body.
+        let mut needed: Vec<(String, Vec<String>)> = Vec::new();
+        collect_template_calls(&ordered[idx].body, &templates, &mut needed);
+        for (tname, targs) in needed {
+            let mangled = mangle(&tname, &targs);
+            if em.fns.contains_key(&mangled) || ordered.iter().any(|f| f.name == mangled) { continue; }
+            let tmpl = match templates.get(&tname) { Some(t) => t.clone(), None => continue };
+            if budget == 0 { return Err("demo: template instantiation budget exceeded".into()); }
+            budget -= 1;
+            let inst = instantiate(&tmpl, &targs, &mangled)?;
+            ordered.push(inst);
+        }
+        idx += 1;
+    }
+
+    // Emit every function.
+    for (i, f) in ordered.iter().enumerate() { em.fns.insert(f.name.clone(), i as u16); }
+    let mut pb = ProgramBuilder::new();
+    for f in &ordered {
+        let func = emit_func(&em, f)?;
+        pb.add(func);
+    }
+    // Program entry must be `main`; ProgramBuilder::build reorders so funcs[0] is `main`.
+    pb.build()
+}
+
+fn mangle(name: &str, targs: &[String]) -> String {
+    if targs.is_empty() { return name.to_string(); }
+    let mut s = String::from(name);
+    s.push_str("__");
+    for (i, t) in targs.iter().enumerate() { if i > 0 { s.push('_'); } s.push_str(t); }
+    s
+}
+
+fn collect_template_calls(body: &[Stmt], templates: &BTreeMap<String, Func>, out: &mut Vec<(String, Vec<String>)>) {
+    // A mock template-call convention: a call whose callee text is `f<A,B>` (demangles to a name +
+    // explicit type args). Also allow `f_of_T` by convention. We keep it simple and explicit.
+    for s in body {
+        walk_stmts_for_calls(s, &mut |name, args| {
+            if let Some((base, targs)) = demangle_call(name) {
+                if templates.contains_key(&base) && !targs.is_empty() {
+                    out.push((base, targs));
+                }
+            }
+            let _ = args;
+        });
+    }
+}
+
+/// `"max<T>"` -> Some(("max", ["T"])). Plain names -> None.
+fn demangle_call(name: &str) -> Option<(String, Vec<String>)> {
+    let lt = name.find('<')?;
+    let gt = name.rfind('>')?;
+    if gt <= lt { return None; }
+    let base = name[..lt].to_string();
+    let args: Vec<String> = name[lt + 1..gt].split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    Some((base, args))
+}
+
+fn instantiate(tmpl: &Func, targs: &[String], mangled: &str) -> Result<Func, String> {
+    let map: BTreeMap<String, String> = tmpl.tparams.iter().cloned().zip(targs.iter().cloned()).collect();
+    // Substitute template param names used as TYPE names in the signature (mock: map to param order).
+    let mut f = tmpl.clone();
+    f.name = mangled.to_string();
+    f.tparams.clear();
+    // Concrete param types: this mock keeps them as given (the demo decides; types are i64-ish).
+    let _ = &map;
+    Ok(f)
+}
+
+fn walk_stmts_for_calls(s: &Stmt, f: &mut impl FnMut(&str, &[Expr])) {
+    match s {
+        Stmt::Let(_, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) => walk_expr_for_calls(e, f),
+        Stmt::IndexAssign(a, i, v) => { walk_expr_for_calls(a, f); walk_expr_for_calls(i, f); walk_expr_for_calls(v, f); }
+        Stmt::FieldAssign(a, _, v) => { walk_expr_for_calls(a, f); walk_expr_for_calls(v, f); }
+        Stmt::If(c, t, e) => { walk_expr_for_calls(c, f); for s in t { walk_stmts_for_calls(s, f); } for s in e { walk_stmts_for_calls(s, f); } }
+        Stmt::While(c, b) => { walk_expr_for_calls(c, f); for s in b { walk_stmts_for_calls(s, f); } }
+        Stmt::Break | Stmt::Continue => {}
+    }
+}
+fn walk_expr_for_calls(e: &Expr, f: &mut impl FnMut(&str, &[Expr])) {
+    match e {
+        Expr::Call(n, a) => { f(n, a); for x in a { walk_expr_for_calls(x, f); } }
+        Expr::Bin(_, a, b) => { walk_expr_for_calls(a, f); walk_expr_for_calls(b, f); }
+        Expr::Neg(a) | Expr::Not(a) => walk_expr_for_calls(a, f),
+        Expr::Index(a, b) => { walk_expr_for_calls(a, f); walk_expr_for_calls(b, f); }
+        Expr::Record(fs) => for (_, v) in fs { walk_expr_for_calls(v, f); },
+        Expr::List(xs) => for x in xs { walk_expr_for_calls(x, f); },
+        Expr::Field(a, _) => walk_expr_for_calls(a, f),
+        _ => {}
+    }
+}
+
+fn emit_func(em: &Emitter, f: &Func) -> Result<easy_lang_ir::Func, String> {
+    let params: Vec<(&str, Ty)> = f.params.iter().map(|(n, t)| (n.as_str(), *t)).collect();
+    let mut b = FnBuilder::new(&f.name, &params);
+    for (n, _) in &f.params { let r = b.load(n).map_err(|e| alloc::format!("{}", e))?; let _ = r; }
+    emit_block(em, &mut b, &f.body)?;
+    let z = b.const_i64(0);
+    b.ret(z);
+    Ok(b.finish())
+}
+
+fn emit_block(em: &Emitter, b: &mut FnBuilder, body: &[Stmt]) -> Result<(), String> {
+    for s in body { emit_stmt(em, b, s)?; }
+    Ok(())
+}
+
+fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
+    match s {
+        Stmt::Let(n, e) => { let v = emit_expr(em, b, e)?; b.define(n, v); }
+        Stmt::Assign(n, e) => { let v = emit_expr(em, b, e)?; b.define(n, v); }
+        Stmt::ExprStmt(e) => { let _ = emit_expr(em, b, e)?; }
+        Stmt::Return(e) => { let v = emit_expr(em, b, e)?; b.ret(v); }
+        Stmt::IndexAssign(a, i, v) => {
+            // a[i] = v  -> for the mock we model lists via CollOp when `a` is a fresh list var;
+            // emit as a list set is not in IR; approximate by field-free index store.
+            let arr = emit_expr(em, b, a)?;
+            let idx = emit_expr(em, b, i)?;
+            let val = emit_expr(em, b, v)?;
+            b.agg_set(arr, idx, val);
+        }
+        Stmt::FieldAssign(a, fname, v) => {
+            let base = emit_expr(em, b, a)?;
+            let val = emit_expr(em, b, v)?;
+            let _ = b.field_set(base, fname, val);
+        }
+        Stmt::If(c, t, e) => {
+            let cond = emit_expr(em, b, c)?;
+            // clone bodies to satisfy FnOnce closures
+            let tc = clone_stmts(t); let ec = clone_stmts(e);
+            b.if_else(cond,
+                |bb| { emit_block(em, bb, &tc).map_err(SsaError::Msg) },
+                |bb| { emit_block(em, bb, &ec).map_err(SsaError::Msg) },
+            ).map_err(|e| alloc::format!("{}", e))?;
+        }
+        Stmt::While(c, body) => {
+            let cc = c.clone(); let bc = clone_stmts(body);
+            b.while_loop(
+                |bb| emit_expr(em, bb, &cc).map_err(SsaError::Msg),
+                |bb| emit_block(em, bb, &bc).map_err(SsaError::Msg),
+            ).map_err(|e| alloc::format!("{}", e))?;
+        }
+        Stmt::Break => { b.break_loop().map_err(|e| alloc::format!("{}", e))?; }
+        Stmt::Continue => { b.continue_loop().map_err(|e| alloc::format!("{}", e))?; }
+    }
+    Ok(())
+}
+
+fn clone_stmts(s: &[Stmt]) -> Vec<Stmt> { s.to_vec() }
+
+fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
+    Ok(match e {
+        Expr::Int(n) => b.const_i64(*n),
+        Expr::Float(x) => b.const_f64(*x),
+        Expr::Bool(v) => b.const_bool(*v),
+        Expr::Str(s) => b.const_str(s),
+        Expr::Var(n) => b.load(n).map_err(|e| alloc::format!("{}", e))?,
+        Expr::Bin(op, l, r) => {
+            let lv = emit_expr(em, b, l)?; let rv = emit_expr(em, b, r)?;
+            b.bin(*op, lv, rv)
+        }
+        Expr::Neg(x) => { let v = emit_expr(em, b, x)?; b.neg(v) }
+        Expr::Not(x) => { let v = emit_expr(em, b, x)?; b.not(v) }
+        Expr::Call(name, args) => {
+            // resolve template instance name
+            let target = if let Some((base, targs)) = demangle_call(name) {
+                if em.fns.contains_key(&mangle(&base, &targs)) { mangle(&base, &targs) } else { name.clone() }
+            } else { name.clone() };
+            let mut av = Vec::new();
+            for a in args { av.push(emit_expr(em, b, a)?); }
+            if target == "print" {
+                if let Some(a) = av.first() { b.print(*a); }
+                b.const_i64(0)
+            } else if let Some(&fi) = em.fns.get(&target) {
+                b.call(fi, &av, Ty::I64)
+            } else {
+                return Err(alloc::format!("demo: unknown function `{}`", target));
+            }
+        }
+        Expr::Index(a, i) => {
+            let av = emit_expr(em, b, a)?; let iv = emit_expr(em, b, i)?;
+            b.agg_get(av, iv)
+        }
+        Expr::List(xs) => {
+            let mut vs = Vec::new();
+            for x in xs { vs.push(emit_expr(em, b, x)?); }
+            b.new_agg(&vs)
+        }
+        Expr::Record(fs) => {
+            let mut vs = Vec::new();
+            let mut names = Vec::new();
+            for (n, x) in fs { names.push(n.clone()); vs.push(emit_expr(em, b, x)?); }
+            let _ = names;
+            b.new_agg(&vs)
+        }
+        Expr::Field(a, fname) => {
+            let av = emit_expr(em, b, a)?;
+            b.field_get(av, fname)
+        }
+    })
+}

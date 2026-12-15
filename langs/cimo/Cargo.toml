@@ -1,0 +1,18 @@
+[package]
+name = "cimo"
+version = "0.1.0"
+edition = "2021"
+description = "cimo — a C/C++-like demo frontend for the easy-lang framework (mock, not a full implementation)"
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+easy-lang-sdk = { path = "../../../easy-compiler/sdk/easy-lang-sdk" }
+easy-lang-ir = { path = "../../../easy-compiler/crates/easy-lang-ir" }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true

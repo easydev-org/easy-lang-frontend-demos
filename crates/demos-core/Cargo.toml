@@ -1,0 +1,12 @@
+[package]
+name = "demos-core"
+version = "0.1.0"
+edition = "2021"
+description = "Shared AST + IR emitter + lexing utilities for the easy-lang demo frontends"
+
+[lib]
+name = "demos_core"
+path = "src/lib.rs"
+
+[dependencies]
+easy-lang-ir = { path = "../../../easy-compiler/crates/easy-lang-ir" }
