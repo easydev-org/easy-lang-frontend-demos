@@ -202,7 +202,7 @@ impl P {
                 } else if matches!(self.peek(), Tk::Id(_)) {
                     // `Type name`
                     self.i -= 1; let t = self.ty()?; let n = self.ident()?; (n, t)
-                } else { self.i = save; (first, Ty::I64) };
+                } else { let _ = save; (first, Ty::I64) };
                 ps.push((pn, pt));
                 if self.at_op(",") { self.i += 1; } else { break; }
             }
@@ -470,5 +470,39 @@ impl P {
             }
             _ => Err("demo: bad primary".to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+mod parser_tests {
+    use super::*;
+
+    const JS: Syntax = Syntax {
+        decl_keywords: &["let", "var", "const"],
+        func_keyword: "function",
+        class_keyword: "class",
+        semicolon_optional: true,
+        print_builtin: "print",
+        types: crate::TypeStrategy::Dynamic,
+        generics: crate::GenericsStrategy::DynamicMap,
+        memory: crate::MemoryModel::Dynamic,
+    };
+
+    #[test]
+    fn bare_untyped_params() {
+        // Regression: untyped params (`a`, not `a: int` / `int a`) used to rewind past the
+        // identifier, so the closing `)` was never found (`expected )`).
+        let src = "function add(a, b) { return a + b }\nfunction main() { print(add(20, 22)) }";
+        let ast = parse(src, &JS).expect("parse untyped params");
+        let add = ast.funcs.iter().find(|f| f.name == "add").expect("add");
+        assert_eq!(add.params.len(), 2);
+        assert_eq!(add.params[0].0, "a");
+        assert_eq!(add.params[1].0, "b");
+    }
+
+    #[test]
+    fn typed_params_still_work() {
+        let ast = parse("int f(int a, b) { return a }", &JS).expect("parse typed params");
+        assert_eq!(ast.funcs[0].params.len(), 2);
     }
 }
