@@ -560,12 +560,12 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
         Stmt::ExprStmt(e) => { let _ = emit_expr(em, b, e)?; }
         Stmt::Return(e) => { let v = emit_expr(em, b, e)?; b.ret(v); }
         Stmt::IndexAssign(a, i, v) => {
-            // a[i] = v  -> for the mock we model lists via CollOp when `a` is a fresh list var;
-            // emit as a list set is not in IR; approximate by field-free index store.
+            // a[i] = v  -> CollOp::DictSet, which the runtime/backends handle as a list index-store
+            // (and a dict key-set) in place.
             let arr = emit_expr(em, b, a)?;
             let idx = emit_expr(em, b, i)?;
             let val = emit_expr(em, b, v)?;
-            let updated = b.agg_set(arr, idx, val);
+            let updated = b.coll_op(easy_lang_ir::CollOp::DictSet, &[arr, idx, val]);
             if let Expr::Var(n) = a { b.define(n, updated); }
         }
         Stmt::FieldAssign(a, fname, v) => {

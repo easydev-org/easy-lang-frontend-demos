@@ -993,6 +993,23 @@ impl P {
                 Ok(Expr::Record(fs))
             }
             Tk::Op("[") => {
+                // Go array/slice literal `[]int{3, 1, 4}` — `[]` followed by a type name then `{`.
+                if self.at_op("]") {
+                    // consume `]`, then the element type, then the `{...}` literal body
+                    self.i += 1;
+                    if matches!(self.peek(), Tk::Id(_)) { let _ = self.ty()?; }
+                    if self.at_op("{") {
+                        self.i += 1;
+                        let mut xs = Vec::new();
+                        while !self.at_op("}") {
+                            xs.push(self.expr()?);
+                            if self.at_op(",") { self.i += 1; } else { break; }
+                        }
+                        self.eat_op("}")?;
+                        return Ok(Expr::List(xs));
+                    }
+                    return Ok(Expr::List(Vec::new()));
+                }
                 let mut xs = Vec::new();
                 while !self.at_op("]") { xs.push(self.expr()?); if self.at_op(",") { self.i += 1; } else { break; } }
                 self.eat_op("]")?;

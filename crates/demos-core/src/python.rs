@@ -253,6 +253,24 @@ impl P {
                 return Ok(Stmt::Let(name, None, e));
             }
         }
+        // index assignment: ID [ idx ] = expr  -> Stmt::IndexAssign
+        if matches!(toks.first(), Some(Tok::Id(_))) && matches!(toks.get(1), Some(Tok::Op(o)) if o == "[") {
+            // find the matching `]` at depth 1
+            let mut d = 0i32;
+            let mut close = None;
+            for (i, t) in toks.iter().enumerate().skip(1) {
+                if matches!(t, Tok::Op(o) if o == "[") { d += 1; }
+                else if matches!(t, Tok::Op(o) if o == "]") { d -= 1; if d == 0 { close = Some(i); break; } }
+            }
+            if let Some(c) = close {
+                if matches!(toks.get(c + 1), Some(Tok::Op(o)) if o == "=") {
+                    let base = Expr::Var(match &toks[0] { Tok::Id(n) => n.clone(), _ => unreachable!() });
+                    let idx = self.expr_tokens(&toks[2..c])?;
+                    let val = self.expr_tokens(&toks[c + 2..])?;
+                    return Ok(Stmt::IndexAssign(base, idx, val));
+                }
+            }
+        }
         // assignment: ID = expr  (or += etc.)
         if let (Some(Tok::Id(name)), Some(Tok::Op(op))) = (toks.first(), toks.get(1)) {
             if op == "=" {
