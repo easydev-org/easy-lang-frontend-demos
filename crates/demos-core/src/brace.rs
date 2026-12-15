@@ -137,6 +137,16 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
     let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false };
     let mut ast = Ast::new().with_memory(syn.memory).with_types(syn.types).with_generics(syn.generics);
     while !matches!(p.peek(), Tk::Eof) {
+        // Go: `type X struct { f T; ... }`
+        if p.at_kw("type") && matches!(p.peek_n(1), Tk::Id(_)) && matches!(p.peek_n(2), Tk::Id(t) if t == "struct") {
+            ast.structs.push(p.parse_go_struct()?);
+            continue;
+        }
+        // Kotlin: `data class X(val a: T, ...)` / `class X(...)` — primary-constructor form.
+        if p.at_kw("data") && matches!(p.peek_n(1), Tk::Id(k) if k == "class") {
+            ast.structs.push(p.parse_kotlin_data_class()?);
+            continue;
+        }
         if syn.class_keyword != "" && p.at_kw(syn.class_keyword) { ast.structs.push(p.parse_class()?); }
         else { ast.funcs.push(p.parse_func()?); }
     }
@@ -263,6 +273,69 @@ impl P {
             self.ty()?
         } else { Ty::Unit };
         Ok((ps, ret))
+    }
+
+    /// Go `type X struct { f T; g U }`.
+    fn parse_go_struct(&mut self) -> Result<StructDecl, String> {
+        self.i += 1; // type
+        let name = self.ident()?;
+        self.i += 1; // struct
+        self.eat_op("{")?;
+        let mut fields = Vec::new();
+        while !self.at_op("}") && !matches!(self.peek(), Tk::Eof) {
+            if self.at_op(";") { self.i += 1; continue; }
+            // `f T` or `f, g T`
+            let mut names = alloc::vec::Vec::new();
+            loop {
+                let n = self.ident()?;
+                // if the token after the name is `,` it is a multi-name field; else it is the type
+                if self.at_op(",") { names.push(n); self.i += 1; }
+                else { names.push(n); break; }
+            }
+            // the type follows
+            let _t = self.ty()?;
+            for n in names { fields.push((n, Ty::I64)); }
+            if self.at_op(";") { self.i += 1; }
+        }
+        self.eat_op("}")?;
+        Ok(StructDecl { name, tparams: Vec::new(), fields, methods: Vec::new() })
+    }
+
+    /// Kotlin `data class X(val a: T, val b: T)` — primary constructor becomes fields.
+    fn parse_kotlin_data_class(&mut self) -> Result<StructDecl, String> {
+        self.i += 1; // data
+        self.i += 1; // class
+        let name = self.ident()?;
+        let mut fields = Vec::new();
+        let mut methods = Vec::new();
+        if self.at_op("(") {
+            self.i += 1;
+            while !self.at_op(")") && !matches!(self.peek(), Tk::Eof) {
+                // optional `val`/`var`
+                while self.at_kw("val") || self.at_kw("var") { self.i += 1; }
+                let fname = self.ident()?;
+                if self.at_op(":") { self.i += 1; let _ = self.ty()?; }
+                fields.push((fname, Ty::I64));
+                if self.at_op(",") { self.i += 1; } else { break; }
+            }
+            self.eat_op(")")?;
+        }
+        // optional body `{ fun m() {..} }`
+        if self.at_op("{") {
+            self.i += 1;
+            while !self.at_op("}") && !matches!(self.peek(), Tk::Eof) {
+                if self.at_kw("fun") {
+                    self.i += 1;
+                    let mname = self.ident()?;
+                    let (params, ret) = self.parse_sig()?;
+                    self.eat_op("{")?;
+                    let body = self.parse_block_body()?;
+                    methods.push(Func { name: mname, tparams: Vec::new(), params, ret, body });
+                } else { self.i += 1; }
+            }
+            self.eat_op("}")?;
+        }
+        Ok(StructDecl { name, tparams: Vec::new(), fields, methods })
     }
 
     fn parse_class(&mut self) -> Result<StructDecl, String> {

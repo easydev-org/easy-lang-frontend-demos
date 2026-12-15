@@ -560,6 +560,28 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 } else {
                     return Err(alloc::format!("demo: unknown method `{}.{}`", owner, target));
                 }
+            } else if let Some(sd) = em.structs.get(&target).cloned() {
+                // Struct/class constructor call `P(args)`: build a record and set fields in order.
+                let fnames: alloc::vec::Vec<alloc::string::String> = sd.fields.iter().map(|(n, _)| n.clone()).collect();
+                let field_refs: alloc::vec::Vec<(&str, u32)> = fnames.iter().map(|n| (n.as_str(), 0)).collect();
+                let _ = &field_refs;
+                let zero = b.const_i64(0);
+                let struct_fields: alloc::vec::Vec<(&str, u32)> = fnames.iter().map(|n| (n.as_str(), zero)).collect();
+                let rec = match em.memory {
+                    MemoryModel::Arc => { let ns: alloc::vec::Vec<&str> = fnames.iter().map(|n| n.as_str()).collect(); let o = b.new_obj(&ns); for n in &fnames { let z = b.const_i64(0); b.obj_set(o, n, z); } o }
+                    _ => b.new_rec(&struct_fields),
+                };
+                // set the positional args into the fields in order
+                let mut r = rec;
+                for (i, arg) in args.iter().enumerate() {
+                    if i >= fnames.len() { break; }
+                    let v = emit_expr(em, b, arg)?;
+                    r = match em.memory {
+                        MemoryModel::Arc => { b.obj_set(rec, &fnames[i], v); rec }
+                        _ => b.field_set(rec, &fnames[i], v),
+                    };
+                }
+                r
             } else {
                 return Err(alloc::format!("demo: unknown function `{}`", target));
             }
