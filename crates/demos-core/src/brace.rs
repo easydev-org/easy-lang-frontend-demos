@@ -1,0 +1,445 @@
+//! A **configurable brace-language parser** shared by the C-family demos.
+//!
+//! Most demo languages (`chamo`, `jamo`, `gomo`, `rumo`, `simo`, `scamo`, ...) share C-family
+//! *expression* syntax; they differ mainly in **declaration/statement keywords** and a few block
+//! forms. Instead of writing a 450-line parser per language, a demo supplies a [`Syntax`] descriptor
+//! and calls [`parse`]. Everything below lowers into `demos_core::{Ast, ...}` and then the shared
+//! `emit_program`.
+//!
+//! Deliberately **not** modelled (edge features we consciously drop): `++`/`--` operators, `friend`,
+//! operator overloading, standard libraries, complex generics beyond simple instantiation.
+use alloc::boxed::Box;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use easy_lang_ir::{BinOp, Ty};
+
+use crate::{Ast, Expr, Func, MemoryModel, Stmt, StructDecl};
+
+/// Per-language surface configuration for the brace parser.
+#[derive(Clone)]
+pub struct Syntax {
+    /// Keywords that introduce a declaration (`int`, `let`, `var`, `def`, ...). The token right
+    /// after is the variable (or function) name.
+    pub decl_keywords: &'static [&'static str],
+    /// Function-declaration keyword (`func`, `fn`, `fun`, `def`, `proc`, ...) or `""` for C-style
+    /// `Type name(...)`.
+    pub func_keyword: &'static str,
+    /// Keyword for the class/struct/module declaration (`class`, `struct`, `type`), or `""`.
+    pub class_keyword: &'static str,
+    /// `true` if statements are newline-terminated (no `;` required). `;` is still accepted.
+    pub semicolon_optional: bool,
+    /// Name of the print builtin (`print`, `println`, `puts`, `console.log`, ...).
+    pub print_builtin: &'static str,
+    /// The memory model this language models.
+    pub memory: MemoryModel,
+}
+
+impl Syntax {
+    fn is_decl_kw(&self, w: &str) -> bool { self.decl_keywords.contains(&w) }
+}
+
+// ---------------------------------------------------------------------------------------------
+#[derive(Clone, Debug, PartialEq)]
+pub enum Tk { Id(String), Num(i64), Str(String), Op(&'static str), Eof }
+
+fn tokenize(src: &str) -> Result<Vec<Tk>, String> {
+    let b = src.as_bytes();
+    let mut i = 0;
+    let mut out = Vec::new();
+    while i < b.len() {
+        let c = b[i];
+        if c == b'\n' || c == b'\r' || c == b' ' || c == b'\t' { i += 1; continue; }
+        // line comments: // # -- ; block: /* */
+        if (c == b'/' && i + 1 < b.len() && b[i + 1] == b'/') || c == b'#' {
+            while i < b.len() && b[i] != b'\n' { i += 1; }
+            continue;
+        }
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') { i += 1; }
+            i += 2;
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == b'_' || c == b'$' {
+            let s = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$') { i += 1; }
+            out.push(Tk::Id(core::str::from_utf8(&b[s..i]).map_err(|_| "utf8")?.to_string()));
+            continue;
+        }
+        if c.is_ascii_digit() {
+            let s = i;
+            while i < b.len() && b[i].is_ascii_digit() { i += 1; }
+            let mut real = false;
+            if i < b.len() && b[i] == b'.' && i + 1 < b.len() && b[i + 1].is_ascii_digit() { real = true; i += 1; while i < b.len() && b[i].is_ascii_digit() { i += 1; } }
+            let txt = core::str::from_utf8(&b[s..i]).map_err(|_| "utf8")?;
+            if real { out.push(Tk::Str(alloc::format!("#f{}", txt))); } else { out.push(Tk::Num(txt.parse::<i64>().map_err(|_| "int")?)); }
+            continue;
+        }
+        if c == b'"' || c == b'\'' {
+            let quote = c;
+            i += 1;
+            let mut s = String::new();
+            while i < b.len() && b[i] != quote {
+                if b[i] == b'\\' && i + 1 < b.len() { i += 1; s.push(match b[i] { b'n' => '\n', b't' => '\t', x => x as char }); }
+                else { s.push(b[i] as char); }
+                i += 1;
+            }
+            i += 1;
+            out.push(Tk::Str(s));
+            continue;
+        }
+        let two: Option<&'static str> = if i + 1 < b.len() {
+            match &b[i..i + 2] {
+                b"==" => Some("=="), b"!=" => Some("!="), b"<=" => Some("<="), b">=" => Some(">="),
+                b"&&" => Some("&&"), b"||" => Some("||"), b"+=" => Some("+="), b"-=" => Some("-="),
+                b"->" => Some("->"), b"=>" => Some("=>"), b"::" => Some("::"), b".." => Some(".."),
+                _ => None,
+            }
+        } else { None };
+        if let Some(s) = two { out.push(Tk::Op(s)); i += 2; continue; }
+        let one: &'static str = match c {
+            b'+' => "+", b'-' => "-", b'*' => "*", b'/' => "/", b'%' => "%",
+            b'<' => "<", b'>' => ">", b'=' => "=", b'(' => "(", b')' => ")",
+            b'{' => "{", b'}' => "}", b';' => ";", b',' => ",", b'!' => "!",
+            b'.' => ".", b'[' => "[", b']' => "]", b':' => ":", b'&' => "&", b'|' => "|", b'^' => "^", b'~' => "~",
+            _ => return Err("demo: unexpected char".to_string()),
+        };
+        out.push(Tk::Op(one));
+        i += 1;
+    }
+    out.push(Tk::Eof);
+    Ok(out)
+}
+
+/// Parse `src` with the given surface `Syntax` into a `demos_core::Ast`.
+pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
+    let toks = tokenize(src)?;
+    let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false };
+    let mut ast = Ast::new().with_memory(syn.memory);
+    while !matches!(p.peek(), Tk::Eof) {
+        if syn.class_keyword != "" && p.at_kw(syn.class_keyword) { ast.structs.push(p.parse_class()?); }
+        else { ast.funcs.push(p.parse_func()?); }
+    }
+    Ok(ast)
+}
+
+struct P { t: Vec<Tk>, i: usize, syn: Syntax, in_method: bool }
+
+impl P {
+    fn peek(&self) -> &Tk { self.t.get(self.i).unwrap_or(&Tk::Eof) }
+    fn peek_n(&self, n: usize) -> &Tk { self.t.get(self.i + n).unwrap_or(&Tk::Eof) }
+    fn bump(&mut self) -> Tk { let x = self.t.get(self.i).cloned().unwrap_or(Tk::Eof); self.i += 1; x }
+    fn at_op(&self, s: &str) -> bool { matches!(self.peek(), Tk::Op(o) if *o == s) }
+    fn at_kw(&self, s: &str) -> bool { matches!(self.peek(), Tk::Id(w) if w == s) }
+    fn eat_op(&mut self, s: &str) -> Result<(), String> {
+        if self.at_op(s) { self.i += 1; Ok(()) } else { Err(alloc::format!("demo: expected `{}`", s)) }
+    }
+    fn ident(&mut self) -> Result<String, String> {
+        match self.bump() { Tk::Id(n) => Ok(n), _ => Err("demo: expected identifier".to_string()) }
+    }
+    fn ty(&mut self) -> Result<Ty, String> {
+        match self.bump() {
+            Tk::Id(w) => Ok(match w.as_str() {
+                "int"|"i64"|"long"|"i32"|"uint"|"number"|"num"|"Integer"|"Int"|"i"|"isize"|"usize"|"byte"|"short" | "let" => Ty::I64,
+                "float"|"double"|"f64"|"f32"|"real"|"Float"|"Double" => Ty::F64,
+                "bool"|"boolean"|"Bool" => Ty::Bool,
+                "str"|"string"|"String"|"char" => Ty::Str,
+                "void"|"unit"|"()" => Ty::Unit,
+                _ => Ty::I64, // user type / type param / unknown -> i64 handle
+            }),
+            _ => Err("demo: expected type".to_string()),
+        }
+    }
+
+    fn parse_func(&mut self) -> Result<Func, String> {
+        // Forms:  `func name(params) {..}`  (func_keyword set)   or   `Type name(params) {..}`
+        let (name, ret, params);
+        if self.syn.func_keyword != "" && self.at_kw(self.syn.func_keyword) {
+            self.i += 1;
+            name = self.ident()?;
+            let (p, r) = self.parse_sig()?;
+            params = p; ret = r;
+        } else {
+            // C-style: optional return type, then name, then params.
+            let rt = if matches!(self.peek(), Tk::Id(_)) && matches!(self.peek_n(1), Tk::Id(_)) { Some(self.ty()?) } else { None };
+            name = self.ident()?;
+            let (p, r) = self.parse_sig()?;
+            params = p; ret = rt.unwrap_or(r);
+        }
+        self.eat_op("{")?;
+        let body = self.parse_block_body()?;
+        Ok(Func { name, tparams: Vec::new(), params, ret, body })
+    }
+
+    /// params `(a: T, b)` and optional `-> T` / `: T` return.
+    fn parse_sig(&mut self) -> Result<(Vec<(String, Ty)>, Ty), String> {
+        self.eat_op("(")?;
+        let mut ps = Vec::new();
+        if !self.at_op(")") {
+            loop {
+                if self.at_op(")") { break; }
+                // `name: Type` or `Type name` or bare `name`
+                let save = self.i;
+                let first = self.ident()?;
+                let (pn, pt) = if self.at_op(":") {
+                    self.i += 1; let t = self.ty()?; (first, t)
+                } else if matches!(self.peek(), Tk::Id(_)) {
+                    // `Type name`
+                    self.i -= 1; let t = self.ty()?; let n = self.ident()?; (n, t)
+                } else { self.i = save; (first, Ty::I64) };
+                ps.push((pn, pt));
+                if self.at_op(",") { self.i += 1; } else { break; }
+            }
+        }
+        self.eat_op(")")?;
+        let ret = if self.at_op("->") || self.at_op(":") { self.i += 1; self.ty()? } else { Ty::Unit };
+        Ok((ps, ret))
+    }
+
+    fn parse_class(&mut self) -> Result<StructDecl, String> {
+        self.i += 1;
+        let name = self.ident()?;
+        self.eat_op("{")?;
+        let mut fields = Vec::new();
+        let mut methods = Vec::new();
+        while !self.at_op("}") {
+            if self.at_kw("public") || self.at_kw("private") || self.at_kw("protected") { self.i += 1; if self.at_op(":") { self.i += 1; } continue; }
+            if self.at_op(";") { self.i += 1; continue; }
+            // member: Type name ( `(` => method, else field )
+            let save = self.i;
+            let mt = self.ty()?;
+            let mname = self.ident()?;
+            if self.at_op("(") {
+                let (params, ret) = self.parse_sig()?;
+                self.eat_op("{")?;
+                self.in_method = true;
+                let body = self.parse_block_body()?;
+                self.in_method = false;
+                methods.push(Func { name: mname, tparams: Vec::new(), params, ret: if ret == Ty::Unit { mt } else { ret }, body });
+            } else {
+                fields.push((mname, mt));
+                if self.at_op(";") { self.i += 1; }
+                let _ = save;
+            }
+        }
+        self.eat_op("}")?;
+        if self.at_op(";") { self.i += 1; }
+        Ok(StructDecl { name, tparams: Vec::new(), fields, methods })
+    }
+
+    fn parse_block_as_stmts(&mut self) -> Result<Vec<Stmt>, String> {
+        self.eat_op("{")?;
+        self.parse_block_body()
+    }
+    fn parse_block_body(&mut self) -> Result<Vec<Stmt>, String> {
+        let mut out = Vec::new();
+        while !self.at_op("}") && !matches!(self.peek(), Tk::Eof) { out.push(self.parse_stmt()?); }
+        self.eat_op("}")?;
+        Ok(out)
+    }
+
+    fn parse_stmt(&mut self) -> Result<Stmt, String> {
+        if self.at_op(";") { self.i += 1; return Ok(Stmt::ExprStmt(Expr::Int(0))); }
+        // declaration: <decl_keyword> name = expr;   OR  <decl_keyword> name  (uninit)
+        let w0 = if let Tk::Id(w) = self.peek().clone() { Some(w) } else { None };
+        if let Some(w) = &w0 {
+            if self.syn.is_decl_kw(w) {
+                self.i += 1;
+                let name = self.ident()?;
+                if self.at_op("=") { self.i += 1; let e = self.expr()?; self.end_stmt()?; return Ok(Stmt::Let(name, e)); }
+                self.end_stmt()?;
+                return Ok(Stmt::Let(name, Expr::Int(0)));
+            }
+        }
+        // `Type name = expr` (user/class type declaration): two identifiers then `=`
+        if let (Tk::Id(_), Tk::Id(_)) = (self.peek().clone(), self.peek_n(1).clone()) {
+            if matches!(self.peek_n(2), Tk::Op("=")) {
+                self.i += 1; // skip type
+                let name = self.ident()?;
+                self.eat_op("=")?;
+                let e = self.expr()?;
+                self.end_stmt()?;
+                return Ok(Stmt::Let(name, e));
+            }
+        }
+        if self.at_kw("if") {
+            self.i += 1;
+            self.eat_op("(")?;
+            let c = self.expr()?;
+            self.eat_op(")")?;
+            let then = self.parse_block_as_stmts()?;
+            let els = if self.at_kw("else") { self.i += 1; if self.at_kw("if") { alloc::vec![self.parse_stmt()?] } else { self.parse_block_as_stmts()? } } else { Vec::new() };
+            return Ok(Stmt::If(c, then, els));
+        }
+        if self.at_kw("while") {
+            self.i += 1;
+            self.eat_op("(")?;
+            let c = self.expr()?;
+            self.eat_op(")")?;
+            let body = self.parse_block_as_stmts()?;
+            return Ok(Stmt::While(c, body));
+        }
+        if self.at_kw("for") { return self.parse_for(); }
+        if self.at_kw("return") {
+            self.i += 1;
+            let e = if self.at_op(";") || self.at_op("}") { Expr::Int(0) } else { self.expr()? };
+            self.end_stmt()?;
+            return Ok(Stmt::Return(e));
+        }
+        if self.at_kw("break") { self.i += 1; self.end_stmt()?; return Ok(Stmt::Break); }
+        if self.at_kw("continue") { self.i += 1; self.end_stmt()?; return Ok(Stmt::Continue); }
+        // expression / assignment
+        let e = self.expr()?;
+        let compound = if self.at_op("+=") { Some(BinOp::Add) } else if self.at_op("-=") { Some(BinOp::Sub) } else { None };
+        if self.at_op("=") || compound.is_some() {
+            self.i += 1;
+            let rhs0 = self.expr()?;
+            let rhs = match compound { Some(op) => Expr::Bin(op, Box::new(e.clone()), Box::new(rhs0)), None => rhs0 };
+            self.end_stmt()?;
+            return Ok(match e {
+                Expr::Var(n) => Stmt::Assign(n, rhs),
+                Expr::Field(b, f) => Stmt::FieldAssign(*b, f, rhs),
+                Expr::Index(a, i) => Stmt::IndexAssign(*a, *i, rhs),
+                _ => return Err("demo: bad assignment target".to_string()),
+            });
+        }
+        self.end_stmt()?;
+        Ok(Stmt::ExprStmt(e))
+    }
+
+    fn end_stmt(&mut self) -> Result<(), String> {
+        if self.at_op(";") { self.i += 1; }
+        Ok(()) // newline-tolerant: semicolons optional
+    }
+
+    fn parse_for(&mut self) -> Result<Stmt, String> {
+        self.i += 1; // for
+        self.eat_op("(")?;
+        let init = self.parse_stmt()?;
+        let cond = self.expr()?;
+        self.eat_op(";")?;
+        let post = if self.at_op(")") { None } else { Some(self.expr()?) };
+        self.eat_op(")")?;
+        let mut body = self.parse_block_as_stmts()?;
+        if let Some(p) = post { body.push(Stmt::ExprStmt(p)); }
+        // for (init; cond; post) body  ==  { init; while (cond) body }
+        Ok(Stmt::Block(alloc::vec![init, Stmt::While(cond, body)]))
+    }
+
+    // expression precedence
+    fn expr(&mut self) -> Result<Expr, String> { self.or() }
+    fn or(&mut self) -> Result<Expr, String> {
+        let mut l = self.and()?;
+        while self.at_op("||") || self.at_kw("or") {
+            self.i += 1; let r = self.and()?; l = Expr::Bin(BinOp::Or, Box::new(l), Box::new(r));
+        }
+        Ok(l)
+    }
+    fn and(&mut self) -> Result<Expr, String> {
+        let mut l = self.cmp()?;
+        while self.at_op("&&") || self.at_kw("and") {
+            self.i += 1; let r = self.cmp()?; l = Expr::Bin(BinOp::And, Box::new(l), Box::new(r));
+        }
+        Ok(l)
+    }
+    fn cmp(&mut self) -> Result<Expr, String> {
+        let mut l = self.add()?;
+        loop {
+            let op = if self.at_op("==") { BinOp::Eq } else if self.at_op("!=") { BinOp::Ne }
+                else if self.at_op("<=") { BinOp::Le } else if self.at_op(">=") { BinOp::Ge }
+                else if self.at_op("<") { BinOp::Lt } else if self.at_op(">") { BinOp::Gt } else { break };
+            self.i += 1; let r = self.add()?; l = Expr::Bin(op, Box::new(l), Box::new(r));
+        }
+        Ok(l)
+    }
+    fn add(&mut self) -> Result<Expr, String> {
+        let mut l = self.mul()?;
+        loop {
+            let op = if self.at_op("+") { BinOp::Add } else if self.at_op("-") { BinOp::Sub } else { break };
+            self.i += 1; let r = self.mul()?; l = Expr::Bin(op, Box::new(l), Box::new(r));
+        }
+        Ok(l)
+    }
+    fn mul(&mut self) -> Result<Expr, String> {
+        let mut l = self.unary()?;
+        loop {
+            let op = if self.at_op("*") { BinOp::Mul } else if self.at_op("/") { BinOp::Div }
+                else if self.at_op("%") { BinOp::Mod } else { break };
+            self.i += 1; let r = self.unary()?; l = Expr::Bin(op, Box::new(l), Box::new(r));
+        }
+        Ok(l)
+    }
+    fn unary(&mut self) -> Result<Expr, String> {
+        if self.at_op("-") { self.i += 1; return Ok(Expr::Neg(Box::new(self.unary()?))); }
+        if self.at_op("!") || self.at_kw("not") { self.i += 1; return Ok(Expr::Not(Box::new(self.unary()?))); }
+        if self.at_op("&") || self.at_op("*") || self.at_op("~") { self.i += 1; return self.unary(); }
+        self.postfix()
+    }
+    fn postfix(&mut self) -> Result<Expr, String> {
+        let mut e = self.primary()?;
+        loop {
+            if self.at_op(".") || self.at_op("->") || self.at_op("::") {
+                self.i += 1;
+                let f = self.ident()?;
+                if self.at_op("(") {
+                    self.i += 1;
+                    let mut args = alloc::vec![e];
+                    if !self.at_op(")") { loop { args.push(self.expr()?); if self.at_op(",") { self.i += 1; } else { break; } } }
+                    self.eat_op(")")?;
+                    e = Expr::Call(f, args);
+                } else {
+                    e = Expr::Field(Box::new(e), f);
+                }
+            } else if self.at_op("[") {
+                self.i += 1; let idx = self.expr()?; self.eat_op("]")?;
+                e = Expr::Index(Box::new(e), Box::new(idx));
+            } else if self.at_op("(") {
+                // call on a bare name: primary already returned Var -> convert
+                self.i += 1;
+                let mut args = Vec::new();
+                if !self.at_op(")") { loop { args.push(self.expr()?); if self.at_op(",") { self.i += 1; } else { break; } } }
+                self.eat_op(")")?;
+                e = match e { Expr::Var(n) => Expr::Call(n, args), other => return Err(alloc::format!("demo: cannot call {:?}", other)) };
+            } else { break; }
+        }
+        Ok(e)
+    }
+    fn primary(&mut self) -> Result<Expr, String> {
+        match self.bump() {
+            Tk::Num(n) => Ok(Expr::Int(n)),
+            Tk::Str(s) => {
+                if let Some(f) = s.strip_prefix("#f") { Ok(Expr::Float(f.parse::<f64>().map_err(|_| "float")?)) }
+                else { Ok(Expr::Str(s)) }
+            }
+            Tk::Id(w) if w == "true" || w == "True" => Ok(Expr::Bool(true)),
+            Tk::Id(w) if w == "false" || w == "False" => Ok(Expr::Bool(false)),
+            Tk::Id(w) if w == "null" || w == "nil" || w == "None" => Ok(Expr::Int(0)),
+            Tk::Id(w) if w == "new" => {
+                let tyn = self.ident()?;
+                if self.at_op("(") { self.i += 1; self.eat_op(")")?; }
+                Ok(Expr::Call(alloc::format!("__new_{}", tyn), Vec::new()))
+            }
+            Tk::Id(w) => Ok(Expr::Var(w)),
+            Tk::Op("(") => { let e = self.expr()?; self.eat_op(")")?; Ok(e) }
+            Tk::Op("{") => {
+                let mut fs = Vec::new();
+                while !self.at_op("}") {
+                    let n = self.ident()?;
+                    self.eat_op(":")?;
+                    let v = self.expr()?;
+                    fs.push((n, v));
+                    if self.at_op(",") { self.i += 1; } else { break; }
+                }
+                self.eat_op("}")?;
+                Ok(Expr::Record(fs))
+            }
+            Tk::Op("[") => {
+                let mut xs = Vec::new();
+                while !self.at_op("]") { xs.push(self.expr()?); if self.at_op(",") { self.i += 1; } else { break; } }
+                self.eat_op("]")?;
+                Ok(Expr::List(xs))
+            }
+            _ => Err("demo: bad primary".to_string()),
+        }
+    }
+}

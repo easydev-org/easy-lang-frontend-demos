@@ -15,6 +15,8 @@
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
 
+pub mod brace;
+
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
@@ -63,6 +65,8 @@ pub enum Stmt {
     Return(Expr),
     Break,
     Continue,
+    /// A sequence of statements (used to desugar `for` into init + while).
+    Block(Vec<Stmt>),
 }
 
 #[derive(Clone, Debug)]
@@ -263,6 +267,7 @@ fn walk_stmts_for_calls(s: &Stmt, f: &mut impl FnMut(&str, &[Expr])) {
         Stmt::If(c, t, e) => { walk_expr_for_calls(c, f); for s in t { walk_stmts_for_calls(s, f); } for s in e { walk_stmts_for_calls(s, f); } }
         Stmt::While(c, b) => { walk_expr_for_calls(c, f); for s in b { walk_stmts_for_calls(s, f); } }
         Stmt::Break | Stmt::Continue => {}
+        Stmt::Block(b) => for s in b { walk_stmts_for_calls(s, f); }
     }
 }
 fn walk_expr_for_calls(e: &Expr, f: &mut impl FnMut(&str, &[Expr])) {
@@ -309,16 +314,21 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
             let arr = emit_expr(em, b, a)?;
             let idx = emit_expr(em, b, i)?;
             let val = emit_expr(em, b, v)?;
-            // CollOp has no in-place set; the demo subset disallows index assignment where it
-            // matters. Keep it representable via agg_set (value aggregates).
-            b.agg_set(arr, idx, val);
+            let updated = b.agg_set(arr, idx, val);
+            if let Expr::Var(n) = a { b.define(n, updated); }
         }
         Stmt::FieldAssign(a, fname, v) => {
             let base = emit_expr(em, b, a)?;
             let val = emit_expr(em, b, v)?;
             match em.memory {
                 MemoryModel::Arc => b.obj_set(base, fname, val),
-                _ => { let _ = b.field_set(base, fname, val); }
+                _ => {
+                    // Value records: field_set returns the UPDATED record; if the target is a
+                    // plain variable, rebind it to the result (value semantics, matching the
+                    // interpreter and native).
+                    let updated = b.field_set(base, fname, val);
+                    if let Expr::Var(n) = a { b.define(n, updated); }
+                }
             }
         }
         Stmt::If(c, t, e) => {
@@ -338,6 +348,7 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
             ).map_err(|e| alloc::format!("{}", e))?;
         }
         Stmt::Break => { b.break_loop().map_err(|e| alloc::format!("{}", e))?; }
+        Stmt::Block(stmts) => { emit_block(em, b, stmts)?; }
         Stmt::Continue => { b.continue_loop().map_err(|e| alloc::format!("{}", e))?; }
     }
     Ok(())
@@ -438,4 +449,29 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod brace_tests {
+    use crate::brace::{parse, Syntax};
+    use crate::MemoryModel;
+    const SYN: Syntax = Syntax {
+        decl_keywords: &["var","int","let","const"],
+        func_keyword: "", class_keyword: "class", semicolon_optional: false,
+        print_builtin: "print", memory: MemoryModel::Tracing,
+    };
+    #[test]
+    fn class_with_this() {
+        let src = "class Box { int v; int get() { return this.v; } }\nint main() { Box b = new Box(); b.v = 9; print(b.get()); return 0; }";
+        let ast = parse(src, &SYN).expect("parse");
+        assert_eq!(ast.structs.len(), 1);
+        let p = crate::emit_program(&ast).expect("emit");
+        for f in &p.funcs { eprintln!("fn {} params={}", f.name, f.blocks[0].params.len()); }
+        assert!(p.funcs.len() >= 2);
+    }
+    #[test]
+    fn while_loop() {
+        let ast = parse("int main() { var s = 0; var i = 1; while (i <= 5) { s += i; i = i + 1; } print(s); return s; }", &SYN).expect("parse");
+        crate::emit_program(&ast).expect("emit");
+    }
 }

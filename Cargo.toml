@@ -3,6 +3,7 @@ resolver = "2"
 members = [
   "crates/demos-core",
   "langs/cimo",
+  "langs/chamo",
 ]
 
 # The demos are independent wasm plugins; each is its own cdylib crate. They share the same
