@@ -483,13 +483,27 @@ impl P {
             return self.parse_case_stmt();
         }
         if self.at_kw("if") {
+            let save = self.i;
             self.i += 1;
             let c = if self.at_op("(") {
                 self.i += 1; let c = self.expr()?; self.eat_op(")")?; c
             } else { self.expr()? };
-            let then = self.parse_block_as_stmts()?;
-            let els = if self.at_kw("else") { self.i += 1; if self.at_kw("if") { alloc::vec![self.parse_stmt()?] } else { self.parse_block_as_stmts()? } } else { Vec::new() };
-            return Ok(Stmt::If(c, then, els));
+            if self.at_op("{") {
+                let then = self.parse_block_as_stmts()?;
+                let els = if self.at_kw("else") { self.i += 1; if self.at_kw("if") { alloc::vec![self.parse_stmt()?] } else { self.parse_block_as_stmts()? } } else { Vec::new() };
+                return Ok(Stmt::If(c, then, els));
+            }
+            // Value-form `if (c) a else b` as a statement -> return the selected value.
+            let a = self.expr()?;
+            if self.at_kw("else") {
+                self.i += 1;
+                let b = self.expr()?;
+                self.end_stmt()?;
+                // As a statement this is a real branch (short-circuits), so recursion in one arm is
+                // safe: return the selected arm's value.
+                return Ok(Stmt::If(c, alloc::vec![Stmt::Return(a)], alloc::vec![Stmt::Return(b)]));
+            }
+            self.i = save; // not a recognized form; fall through
         }
         if self.at_kw("while") {
             self.i += 1;
@@ -746,6 +760,28 @@ impl P {
 
     // expression precedence
     fn expr(&mut self) -> Result<Expr, String> {
+        // Value-producing `if`: `if (c) a else b` where the arms are expressions (no `{` block),
+        // e.g. Scala `if (n < 2) 1 else n * fact(n-1)`. Lower to `__ternary` (a real select at emit).
+        if self.at_kw("if") {
+            // Only treat as an expression if it is NOT a `{`-block statement form; statement-position
+            // `if` is handled earlier by parse_stmt, so reaching here with `if` means expression use.
+            let save = self.i;
+            self.i += 1;
+            let c = if self.at_op("(") {
+                self.i += 1; let c = self.expr()?; self.eat_op(")")?; c
+            } else { self.expr()? };
+            // If the arms are block form, this was really a statement — rewind and let the caller
+            // (parse_stmt) handle it. We only accept expression arms here.
+            if self.at_op("{") { self.i = save; }
+            else {
+                let a = self.expr()?;
+                if self.at_kw("else") { self.i += 1; let b = self.expr()?;
+                    return Ok(Expr::Call(alloc::string::String::from("__ternary"), alloc::vec![c, a, b]));
+                }
+                // no else: not a value-if; rewind.
+                self.i = save;
+            }
+        }
         let cond = self.or()?;
         if self.at_op("?") {
             self.i += 1;
