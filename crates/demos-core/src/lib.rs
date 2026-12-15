@@ -49,8 +49,10 @@ pub enum Expr {
     Call(String, Vec<Expr>),
     /// `a[i]` (list index).
     Index(Box<Expr>, Box<Expr>),
-    /// `{f: e, ...}` record / object literal.
+    /// `{f: e, ...}` record / object literal (string-keyed, struct-like).
     Record(Vec<(String, Expr)>),
+    /// `{k: v, ...}` a real hash-map literal (arbitrary key/value exprs) — Python/JS/PHP dicts.
+    Dict(Vec<(Expr, Expr)>),
     /// `[e1, e2, ...]` list literal.
     List(Vec<Expr>),
     /// `s.f` / `p->f` field access.
@@ -344,6 +346,7 @@ fn walk_expr_for_calls(e: &Expr, f: &mut impl FnMut(&str, &[Expr])) {
         Expr::Neg(a) | Expr::Not(a) => walk_expr_for_calls(a, f),
         Expr::Index(a, b) => { walk_expr_for_calls(a, f); walk_expr_for_calls(b, f); }
         Expr::Record(fs) => for (_, v) in fs { walk_expr_for_calls(v, f); },
+        Expr::Dict(kvs) => for (k, v) in kvs { walk_expr_for_calls(k, f); walk_expr_for_calls(v, f); },
         Expr::List(xs) => for x in xs { walk_expr_for_calls(x, f); },
         Expr::Field(a, _) => walk_expr_for_calls(a, f),
         _ => {}
@@ -564,6 +567,11 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
         Expr::Index(a, i) => {
             let av = emit_expr(em, b, a)?; let iv = emit_expr(em, b, i)?;
             b.coll_op(easy_lang_ir::CollOp::ListGet, &[av, iv])
+        }
+        Expr::Dict(kvs) => {
+            let mut vs = Vec::new();
+            for (k, v) in kvs { vs.push(emit_expr(em, b, k)?); vs.push(emit_expr(em, b, v)?); }
+            b.coll_op(easy_lang_ir::CollOp::NewDict, &vs)
         }
         Expr::List(xs) => {
             let mut vs = Vec::new();

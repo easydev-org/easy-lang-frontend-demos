@@ -368,24 +368,31 @@ impl<'a> EP<'a> {
                 Ok(e)
             }
             Some(Tok::Op(o)) if o == "{" => {
-                // dict literal `{k: v, ...}` — keys are identifiers or strings; lower to a Record.
-                let mut fields: Vec<(String, Expr)> = Vec::new();
+                // dict literal `{k: v, ...}` — real hash-map (arbitrary key/value exprs).
+                let mut kvs: Vec<(Expr, Expr)> = Vec::new();
                 if !matches!(self.peek(), Some(Tok::Op(p)) if p == "}") {
                     loop {
-                        let key = match self.bump() {
-                            Some(Tok::Id(k)) => k.clone(),
-                            Some(Tok::Str(k)) => k.clone(),
-                            Some(Tok::Num(n)) => alloc::format!("{}", n),
-                            _ => return Err("py: dict key".to_string()),
+                        // key: a string literal, a variable name (as a bare key -> string), or an expr
+                        let key = match self.peek() {
+                            Some(Tok::Str(_)) | Some(Tok::Num(_)) => {
+                                // Str/Num as an expression
+                                self.primary()?
+                            }
+                            Some(Tok::Id(_)) => {
+                                // `{x: 1}` — bare identifier key is a *string* key "x" in Python only
+                                // if it is a literal; here treat as variable lookup (true Python dict).
+                                self.primary()?
+                            }
+                            _ => self.expr()?,
                         };
                         if matches!(self.peek(), Some(Tok::Op(c)) if c == ":") { self.i += 1; }
                         let v = self.expr()?;
-                        fields.push((key, v));
+                        kvs.push((key, v));
                         if matches!(self.peek(), Some(Tok::Op(c)) if c == ",") { self.i += 1; } else { break; }
                     }
                 }
                 if matches!(self.peek(), Some(Tok::Op(p)) if p == "}") { self.i += 1; }
-                Ok(Expr::Record(fields))
+                Ok(Expr::Dict(kvs))
             }
             Some(Tok::Op(o)) if o == "[" => {
                 let mut items = Vec::new();

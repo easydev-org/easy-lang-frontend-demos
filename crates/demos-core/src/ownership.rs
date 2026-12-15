@@ -52,6 +52,7 @@ fn read_value(e: &Expr, env: &mut BTreeMap<String, State>) -> Result<(), String>
         Expr::Call(_, args) => { for a in args { read_value(a, env)?; } Ok(()) }
         Expr::Index(a, i) => { read_value(a, env)?; read_value(i, env) }
         Expr::Record(fs) => { for (_, v) in fs { read_value(v, env)?; } Ok(()) }
+        Expr::Dict(kvs) => { for (k, v) in kvs { read_value(k, env)?; read_value(v, env)?; } Ok(()) }
         Expr::List(xs) => { for x in xs { read_value(x, env)?; } Ok(()) }
         Expr::Field(a, _) => read_value(a, env),
         _ => Ok(()),
