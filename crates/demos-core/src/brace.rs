@@ -453,10 +453,16 @@ impl P {
             let mname = self.ident()?;
             if self.at_op("(") {
                 let (params, ret) = self.parse_sig()?;
+                // Scala member methods: `def f(x): T = { body }` — consume a `=` before `{`.
+                if self.at_op("=") { self.i += 1; }
                 self.eat_op("{")?;
                 self.in_method = true;
-                let body = self.parse_block_body()?;
+                let mut body = self.parse_block_body()?;
                 self.in_method = false;
+                // Groovy/Scala: a member method's trailing expression is its return value.
+                if self.syn.implicit_return && matches!(body.last(), Some(Stmt::ExprStmt(_))) {
+                    if let Some(Stmt::ExprStmt(last)) = body.pop() { body.push(Stmt::Return(last)); }
+                }
                 methods.push(Func { name: mname, tparams: Vec::new(), params, ret: if ret == Ty::Unit { mt } else { ret }, body });
             } else {
                 fields.push((mname, mt));
