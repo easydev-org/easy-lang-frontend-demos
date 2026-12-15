@@ -213,8 +213,20 @@ impl P {
         let (name, ret, params);
         if self.syn.func_keyword != "" && self.at_kw(self.syn.func_keyword) {
             self.i += 1;
+            // Go method: `func (recv Type) name(params) ret {}` — receiver becomes a leading param
+            // named `this`-like; calls `recv.name(...)` desugar to `name(recv, ...)`.
+            let mut recv_param: Option<(String, Ty)> = None;
+            if self.at_op("(") {
+                self.i += 1;
+                let rname = self.ident()?;      // receiver variable
+                let _rty = self.ty()?;          // receiver type
+                if self.at_op("*") { self.i += 1; } // pointer receiver `*P`
+                self.eat_op(")")?;
+                recv_param = Some((rname, Ty::I64));
+            }
             name = self.ident()?;
-            let (p, r) = self.parse_sig()?;
+            let (mut p, r) = self.parse_sig()?;
+            if let Some(rp) = recv_param { p.insert(0, rp); }
             params = p; ret = r;
         } else {
             // C-style: optional return type, then name, then params.

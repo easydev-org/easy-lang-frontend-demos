@@ -38,7 +38,7 @@ easy_lang_plugin!(Cimo);
 
 fn parse_ok(src: &str) -> Result<Ast, String> {
     let toks = tokenize(src)?;
-    let mut p = P { t: toks, i: 0 };
+    let mut p = P { t: toks, i: 0, cur_fields: Vec::new() };
     let mut ast = Ast::new().with_memory(MemoryModel::Arc); // C++ objects => ARC
     while !matches!(p.peek(), Tk::Eof) {
         if p.at_kw("struct") || p.at_kw("class") { ast.structs.push(p.parse_struct()?); }
@@ -102,7 +102,7 @@ fn is_builtin_kw(w: &str) -> bool {
     matches!(w, "int"|"let"|"const"|"auto"|"var"|"float"|"double"|"bool"|"void"|"if"|"else"|"while"|"return"|"print"|"new"|"this"|"true"|"false"|"struct"|"class"|"template")
 }
 
-struct P { t: Vec<Tk>, i: usize }
+struct P { t: Vec<Tk>, i: usize, cur_fields: Vec<String> }
 
 impl P {
     fn peek(&self) -> &Tk { self.t.get(self.i).unwrap_or(&Tk::Eof) }
@@ -183,6 +183,32 @@ impl P {
         self.eat_op("{")?;
         let mut fields = Vec::new();
         let mut methods = Vec::new();
+        // Pre-scan field names so method bodies can resolve implicit member access
+        // (`x` inside a method means `this.x`, like C++). A field looks like `Type name ;`
+        // at depth 0 of this class body.
+        {
+            let mut j = self.i;
+            let mut depth = 0i32;
+            while j < self.t.len() {
+                match &self.t[j] {
+                    Tk::Op("{") => depth += 1,
+                    Tk::Op("}") => { if depth == 0 { break; } depth -= 1; }
+                    Tk::Id(_) if depth == 0 => {
+                        // Pattern: Id(Type) Id(name) ';'  -> field name
+                        if let (Some(Tk::Id(fname)), Some(Tk::Op(";"))) = (self.t.get(j + 1), self.t.get(j + 2)) {
+                            // ensure the token before j was a type (Id) and j is not preceded by '.'
+                            let prev_ok = j == 0 || !matches!(self.t.get(j - 1), Some(Tk::Op(".")) | Some(Tk::Op("(")));
+                            if prev_ok {
+                                fields.push((fname.clone(), Ty::I64));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+        }
+        let prev_fields = core::mem::replace(&mut self.cur_fields, fields.iter().map(|(n, _)| n.clone()).collect());
         while !self.at_op("}") {
             // A member is a method if it looks like `Type name(` (has a following '(' after name)
             // else `Type name;`  (field). Access modifiers `public:`/`private:` are skipped.
@@ -207,6 +233,10 @@ impl P {
         }
         self.eat_op("}")?;
         if self.at_op(";") { self.i += 1; }
+        self.cur_fields = prev_fields;
+        // de-duplicate fields (prescan may have added them before the real pass)
+        let mut seen = alloc::collections::BTreeSet::new();
+        fields.retain(|(n, _)| seen.insert(n.clone()));
         Ok(StructDecl { name, tparams, fields, methods })
     }
 
@@ -417,6 +447,13 @@ impl P {
                         return self.finish_call(callee);
                     }
                     self.i = save; // not a template call; rewind
+                }
+                // Implicit member access: a bare field name inside a method means `this.field`
+                // (C++ semantics), unless it is immediately called (`f(...)`) or templated.
+                if self.cur_fields.iter().any(|f| f == &name)
+                    && !matches!(self.peek(), Tk::Op("(") | Tk::Op("<"))
+                {
+                    return Ok(Expr::Field(alloc::boxed::Box::new(Expr::Var(alloc::string::String::from("this"))), name));
                 }
                 self.finish_call(name)
             }
