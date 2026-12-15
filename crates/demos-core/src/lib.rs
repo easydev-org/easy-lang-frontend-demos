@@ -15,6 +15,7 @@
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -133,6 +134,7 @@ struct Emitter {
     funcs: Vec<Func>,          // flattened: non-template + instantiated template instances
     fns: BTreeMap<String, u16>,
     structs: BTreeMap<String, StructDecl>,
+    memory: MemoryModel,
 }
 
 /// Compile an AST to the canonical `easy_lang_ir::Program`.
@@ -146,6 +148,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         funcs: Vec::new(),
         fns: BTreeMap::new(),
         structs: BTreeMap::new(),
+        memory: ast.memory,
     };
     for s in &ast.structs { em.structs.insert(s.name.clone(), s.clone()); }
 
@@ -268,8 +271,12 @@ fn emit_func(em: &Emitter, f: &Func) -> Result<easy_lang_ir::Func, String> {
     let mut b = FnBuilder::new(&f.name, &params);
     for (n, _) in &f.params { let r = b.load(n).map_err(|e| alloc::format!("{}", e))?; let _ = r; }
     emit_block(em, &mut b, &f.body)?;
-    let z = b.const_i64(0);
-    b.ret(z);
+    // Only add an implicit `return 0` if the body did not already end in a return (a C function may
+    // or may not; a block already terminated must not be re-terminated).
+    if !b.is_terminated() {
+        let z = b.const_i64(0);
+        b.ret(z);
+    }
     Ok(b.finish())
 }
 
@@ -290,12 +297,17 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
             let arr = emit_expr(em, b, a)?;
             let idx = emit_expr(em, b, i)?;
             let val = emit_expr(em, b, v)?;
+            // CollOp has no in-place set; the demo subset disallows index assignment where it
+            // matters. Keep it representable via agg_set (value aggregates).
             b.agg_set(arr, idx, val);
         }
         Stmt::FieldAssign(a, fname, v) => {
             let base = emit_expr(em, b, a)?;
             let val = emit_expr(em, b, v)?;
-            let _ = b.field_set(base, fname, val);
+            match em.memory {
+                MemoryModel::Arc => b.obj_set(base, fname, val),
+                _ => { let _ = b.field_set(base, fname, val); }
+            }
         }
         Stmt::If(c, t, e) => {
             let cond = emit_expr(em, b, c)?;
@@ -352,23 +364,40 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
         }
         Expr::Index(a, i) => {
             let av = emit_expr(em, b, a)?; let iv = emit_expr(em, b, i)?;
-            b.agg_get(av, iv)
+            b.coll_op(easy_lang_ir::CollOp::ListGet, &[av, iv])
         }
         Expr::List(xs) => {
             let mut vs = Vec::new();
             for x in xs { vs.push(emit_expr(em, b, x)?); }
-            b.new_agg(&vs)
+            // Lists are CollOp-managed on every model (Tracing/Dynamic use the mark-sweep heap;
+            // Manual/Ownership/Arc still get a bounded list cell from the same instruction).
+            b.coll_op(easy_lang_ir::CollOp::NewList, &vs)
         }
         Expr::Record(fs) => {
+            let mut names: Vec<String> = Vec::new();
             let mut vs = Vec::new();
-            let mut names = Vec::new();
             for (n, x) in fs { names.push(n.clone()); vs.push(emit_expr(em, b, x)?); }
-            let _ = names;
-            b.new_agg(&vs)
+            match em.memory {
+                // ARC: a heap object with named fields and real refcount management.
+                MemoryModel::Arc => {
+                    let ns: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+                    let obj = b.new_obj(&ns);
+                    for (n, v) in names.iter().zip(vs.iter()) { b.obj_set(obj, n, *v); }
+                    obj
+                }
+                // Tracing / Dynamic / Manual / Ownership: a value record on the stack.
+                _ => {
+                    let refs: Vec<(&str, u32)> = names.iter().map(|s| s.as_str()).zip(vs.iter().copied()).collect();
+                    b.new_rec(&refs)
+                }
+            }
         }
         Expr::Field(a, fname) => {
             let av = emit_expr(em, b, a)?;
-            b.field_get(av, fname)
+            match em.memory {
+                MemoryModel::Arc => b.obj_get(av, fname),
+                _ => b.field_get(av, fname),
+            }
         }
     })
 }

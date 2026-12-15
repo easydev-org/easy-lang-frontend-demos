@@ -11,6 +11,7 @@ path = "src/lib.rs"
 [dependencies]
 easy-lang-sdk = { path = "../../../easy-compiler/sdk/easy-lang-sdk" }
 easy-lang-ir = { path = "../../../easy-compiler/crates/easy-lang-ir" }
+demos-core = { path = "../../crates/demos-core" }
 
 [profile.release]
 panic = "abort"

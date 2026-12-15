@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+  "crates/demos-core",
   "langs/cimo",
 ]
 
