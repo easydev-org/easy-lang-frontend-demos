@@ -95,6 +95,8 @@ pub struct Func {
 pub struct StructDecl {
     pub name: String,
     pub tparams: Vec<String>,
+    /// Superclass name for single inheritance (`class B extends A` / `class B : A` / `class B(A)`).
+    pub base: Option<String>,
     pub fields: Vec<(String, Ty)>,
     pub methods: Vec<Func>,
 }
@@ -215,9 +217,39 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         memory: ast.memory,
         generics: ast.generics,
     };
+    // Register structs with BASE FIELDS FLATTENED IN (single inheritance), so a subclass object
+    // stores its superclass's fields too. Base-before-derived order keeps offsets/field names sane.
+    let by_name: BTreeMap<String, StructDecl> =
+        ast.structs.iter().map(|s| (s.name.clone(), s.clone())).collect();
     for s in &ast.structs {
-        em.structs.insert(s.name.clone(), s.clone());
-        for m in &s.methods { em.methods.insert(m.name.clone(), s.name.clone()); }
+        let mut flat = s.clone();
+        let mut seen: Vec<String> = flat.fields.iter().map(|(n, _)| n.clone()).collect();
+        let mut cur = s.base.clone();
+        let mut guard = 0;
+        while let Some(b) = cur {
+            if guard > 32 { break; }
+            guard += 1;
+            let Some(bs) = by_name.get(&b) else { break; };
+            for (n, t) in &bs.fields {
+                if !seen.iter().any(|x| x == n) { flat.fields.push((n.clone(), *t)); seen.push(n.clone()); }
+            }
+            cur = bs.base.clone();
+        }
+        em.structs.insert(flat.name.clone(), flat.clone());
+        // Derived methods override base ones of the same name (later declaration wins).
+        for m in &flat.methods { em.methods.insert(m.name.clone(), flat.name.clone()); }
+        // Also inherit base methods that are not overridden.
+        let mut cur = s.base.clone();
+        let mut guard = 0;
+        while let Some(b) = cur {
+            if guard > 32 { break; }
+            guard += 1;
+            let Some(bs) = by_name.get(&b) else { break; };
+            for m in &bs.methods {
+                em.methods.entry(m.name.clone()).or_insert_with(|| b.clone());
+            }
+            cur = bs.base.clone();
+        }
     }
 
     // Seed: non-template functions keep their names; template declarations are recorded for later.

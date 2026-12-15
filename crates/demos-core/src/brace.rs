@@ -180,6 +180,11 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
     let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false, no_brace_lit: false, cur_fields: Vec::new() };
     let mut ast = Ast::new().with_memory(syn.memory).with_types(syn.types).with_generics(syn.generics);
     while !matches!(p.peek(), Tk::Eof) {
+        // Skip top-level class modifiers (`open class`, `abstract class`, `sealed class`, `final class`).
+        while p.at_kw("open") || p.at_kw("abstract") || p.at_kw("sealed") || p.at_kw("final")
+            || p.at_kw("public") || p.at_kw("private") || p.at_kw("internal") {
+            p.i += 1;
+        }
         // Go: `type X struct { f T; ... }`
         if p.at_kw("type") && matches!(p.peek_n(1), Tk::Id(_)) && matches!(p.peek_n(2), Tk::Id(t) if t == "struct") {
             ast.structs.push(p.parse_go_struct()?);
@@ -362,7 +367,7 @@ impl P {
             if self.at_op(";") { self.i += 1; }
         }
         self.eat_op("}")?;
-        Ok(StructDecl { name, tparams: Vec::new(), fields, methods: Vec::new() })
+        Ok(StructDecl { name, tparams: Vec::new(), base: None, fields, methods: Vec::new() })
     }
 
     /// Kotlin `data class X(val a: T, val b: T)` — primary constructor becomes fields.
@@ -370,8 +375,15 @@ impl P {
         if self.at_kw("data") { self.i += 1; }
         self.i += 1; // class
         let name = self.ident()?;
+        // Optional superclass `: Base()` (Kotlin) — after the primary ctor or before the body.
+        let mut base: Option<String> = None;
         let mut fields = Vec::new();
         let mut methods = Vec::new();
+        if self.at_op(":") && matches!(self.peek_n(1), Tk::Id(_)) {
+            self.i += 1;
+            base = Some(self.ident()?);
+            if self.at_op("(") { self.i += 1; if !self.at_op(")") { let _ = self.expr()?; } self.eat_op(")")?; }
+        }
         if self.at_op("(") {
             self.i += 1;
             while !self.at_op(")") && !matches!(self.peek(), Tk::Eof) {
@@ -401,12 +413,25 @@ impl P {
             }
             self.eat_op("}")?;
         }
-        Ok(StructDecl { name, tparams: Vec::new(), fields, methods })
+        // Kotlin also allows the superclass after the body-less header, handled above.
+        Ok(StructDecl { name, tparams: Vec::new(), base, fields, methods })
     }
 
     fn parse_class(&mut self) -> Result<StructDecl, String> {
         self.i += 1;
         let name = self.ident()?;
+        // Superclass: `extends A` (Java/TS), `: A` / `: A()` (Kotlin/Scala), or `(A)` (Python/C++).
+        let mut base: Option<String> = None;
+        if self.at_kw("extends") || self.at_kw("implements") {
+            self.i += 1;
+            base = Some(self.ident()?);
+            // `extends A implements I` — keep the first as the base, skip the rest.
+            if self.at_kw("implements") { self.i += 1; let _ = self.ident()?; }
+        } else if self.at_op(":") && matches!(self.peek_n(1), Tk::Id(_)) {
+            self.i += 1;
+            base = Some(self.ident()?);
+            if self.at_op("(") { self.i += 1; if !self.at_op(")") { let _ = self.expr()?; } self.eat_op(")")?; }
+        }
         self.eat_op("{")?;
         let mut fields = Vec::new();
         let mut methods = Vec::new();
@@ -415,7 +440,7 @@ impl P {
             let mut skipped = true;
             while skipped {
                 skipped = false;
-                for m in ["public", "private", "protected", "static", "final", "abstract", "override", "internal", "sealed", "open"] {
+                for m in ["public", "private", "protected", "static", "final", "abstract", "override", "virtual", "internal", "sealed", "open"] {
                     if self.at_kw(m) { self.i += 1; skipped = true; }
                 }
                 if self.at_op(":") { self.i += 1; skipped = true; }
@@ -441,7 +466,7 @@ impl P {
         }
         self.eat_op("}")?;
         if self.at_op(";") { self.i += 1; }
-        Ok(StructDecl { name, tparams: Vec::new(), fields, methods })
+        Ok(StructDecl { name, tparams: Vec::new(), base, fields, methods })
     }
 
     fn parse_block_as_stmts(&mut self) -> Result<Vec<Stmt>, String> {
@@ -476,7 +501,8 @@ impl P {
                 return Ok(Stmt::Let(name, dt, Expr::Int(0)));
             }
         }
-        // `Type name = expr` (user/class type declaration): two identifiers then `=`
+        // `Type name = expr` / `Type name;` (user/class type declaration): two identifiers, then
+        // `=` or `;`. A bare `Type name;` default-constructs (`__new_Type`), so `B b;` works.
         if let (Tk::Id(tn), Tk::Id(_)) = (self.peek().clone(), self.peek_n(1).clone()) {
             if matches!(self.peek_n(2), Tk::Op("=")) {
                 let dt = type_of_keyword(&tn); // user class name -> None (i64 handle)
@@ -486,6 +512,19 @@ impl P {
                 let e = self.expr()?;
                 self.end_stmt()?;
                 return Ok(Stmt::Let(name, dt, e));
+            }
+            const STMT_KWS: &[&str] = &["return", "break", "continue", "if", "else", "while", "for",
+                "when", "match", "switch", "print", "println", "echo", "puts", "do", "end", "then",
+                "let", "var", "val", "const", "yield", "throw", "new", "this", "true", "false"];
+            if matches!(self.peek_n(2), Tk::Op(";"))
+                && !is_type_keyword(&tn)
+                && !STMT_KWS.contains(&tn.as_str())
+            {
+                let name = self.peek_n(1).clone();
+                let (tyname, varname) = (tn.clone(), match name { Tk::Id(n) => n, _ => unreachable!() });
+                self.i += 2; // type name
+                self.end_stmt()?;
+                return Ok(Stmt::Let(varname, None, Expr::Call(alloc::format!("__new_{}", tyname), Vec::new())));
             }
         }
         // `when (x) { v -> body; ... else -> body }` (Kotlin) and `match x { v => body, _ => body }`

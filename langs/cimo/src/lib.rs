@@ -51,7 +51,7 @@ fn parse_ok(src: &str) -> Result<Ast, String> {
 // ---------------- tokenizer ----------------
 
 #[derive(Clone, Debug, PartialEq)]
-enum Tk { Id(String), Num(i64), Op(&'static str), Eof }
+enum Tk { Id(String), Num(i64), Str(String), Op(&'static str), Eof }
 
 fn tokenize(src: &str) -> Result<Vec<Tk>, String> {
     let b = src.as_bytes();
@@ -71,6 +71,18 @@ fn tokenize(src: &str) -> Result<Vec<Tk>, String> {
             let s = i;
             while i < b.len() && b[i].is_ascii_digit() { i += 1; }
             out.push(Tk::Num(core::str::from_utf8(&b[s..i]).map_err(|_| "utf8")?.parse::<i64>().map_err(|_| "int")?));
+            continue;
+        }
+        if c == b'"' {
+            i += 1;
+            let mut st = String::new();
+            while i < b.len() && b[i] != b'"' {
+                if b[i] == b'\\' && i + 1 < b.len() { i += 1; st.push(match b[i] { b'n' => '\n', b't' => '\t', x => x as char }); }
+                else { st.push(b[i] as char); }
+                i += 1;
+            }
+            i += 1;
+            out.push(Tk::Str(st));
             continue;
         }
         let two: Option<&'static str> = if i + 1 < b.len() {
@@ -122,6 +134,7 @@ impl P {
             Tk::Id(w) if w == "int" || w == "i64" || w == "long" => Ok(Ty::I64),
             Tk::Id(w) if w == "float" || w == "double" => Ok(Ty::F64),
             Tk::Id(w) if w == "bool" => Ok(Ty::Bool),
+            Tk::Id(w) if w == "String" || w == "string" => Ok(Ty::Str),
             Tk::Id(w) if w == "void" => Ok(Ty::Unit),
             Tk::Id(_) => Ok(Ty::I64), // unknown => i64 (template type param, aliases)
             _ => Err("cimo: expected type".to_string()),
@@ -237,7 +250,7 @@ impl P {
         // de-duplicate fields (prescan may have added them before the real pass)
         let mut seen = alloc::collections::BTreeSet::new();
         fields.retain(|(n, _)| seen.insert(n.clone()));
-        Ok(StructDecl { name, tparams, fields, methods })
+        Ok(StructDecl { name, tparams, base: None, fields, methods })
     }
 
     /// parse statements until the matching `}` (consumes it).
@@ -256,7 +269,8 @@ impl P {
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
         if self.at_op(";") { self.i += 1; return Ok(Stmt::ExprStmt(Expr::Int(0))); }
         if self.at_kw("int") || self.at_kw("let") || self.at_kw("const") || self.at_kw("auto")
-            || self.at_kw("var") || self.at_kw("float") || self.at_kw("double") || self.at_kw("bool") {
+            || self.at_kw("var") || self.at_kw("float") || self.at_kw("double") || self.at_kw("bool")
+            || self.at_kw("String") || self.at_kw("string") {
             self.i += 1;
             let name = self.ident()?;
             self.eat_op("=")?;
@@ -418,6 +432,7 @@ impl P {
     fn primary(&mut self) -> Result<Expr, String> {
         match self.bump() {
             Tk::Num(n) => Ok(Expr::Int(n)),
+            Tk::Str(st) => Ok(Expr::Str(st)),
             Tk::Id(w) if w == "true" => Ok(Expr::Bool(true)),
             Tk::Id(w) if w == "false" => Ok(Expr::Bool(false)),
             Tk::Id(w) if w == "this" => { self.finish_call(String::from("this")) }
