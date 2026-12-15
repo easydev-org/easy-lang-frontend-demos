@@ -84,6 +84,9 @@ pub enum Stmt {
     Try(Vec<Stmt>, Option<String>, Vec<Stmt>),
     /// `throw e` — raise `e` to the innermost enclosing try (or propagate as a stop).
     Throw(Expr),
+    /// `for (x : coll) body` / `for x in coll:` / `for _, x := range coll` / `foreach (x in coll)`
+    /// — iterate elements of a list, binding each to `var` and running `body`.
+    ForEach(String, Expr, Vec<Stmt>),
 }
 
 #[derive(Clone, Debug)]
@@ -102,6 +105,9 @@ pub struct StructDecl {
     pub tparams: Vec<String>,
     /// Superclass name for single inheritance (`class B extends A` / `class B : A` / `class B(A)`).
     pub base: Option<String>,
+    /// Implemented interfaces (`class C implements I1, I2`). Methods declared on any of these are
+    /// callable on the class; resolution walks them alongside the base chain.
+    pub ifaces: Vec<String>,
     pub fields: Vec<(String, Ty)>,
     pub methods: Vec<Func>,
 }
@@ -266,6 +272,14 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
             }
             cur = bs.base.clone();
         }
+        // Interfaces: register their (default) methods; a subclass's own impl wins.
+        for iface in &flat.ifaces {
+            if let Some(is) = by_name.get(iface) {
+                for m in &is.methods {
+                    em.methods.entry(m.name.clone()).or_insert_with(|| iface.clone());
+                }
+            }
+        }
     }
 
     // Seed: non-template functions keep their names; template declarations are recorded for later.
@@ -387,6 +401,7 @@ fn walk_stmts_for_calls(s: &Stmt, f: &mut impl FnMut(&str, &[Expr])) {
         Stmt::Block(b) => for s in b { walk_stmts_for_calls(s, f); }
         Stmt::Try(t, _, c) => { for s in t { walk_stmts_for_calls(s, f); } for s in c { walk_stmts_for_calls(s, f); } }
         Stmt::Throw(e) => walk_expr_for_calls(e, f),
+        Stmt::ForEach(_, coll, b) => { walk_expr_for_calls(coll, f); for s in b { walk_stmts_for_calls(s, f); } }
     }
 }
 fn walk_expr_for_calls(e: &Expr, f: &mut impl FnMut(&str, &[Expr])) {
@@ -621,11 +636,42 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
             ).map_err(|e| alloc::format!("{}", e))?;
         }
         Stmt::Throw(e) => { let v = emit_expr(em, b, e)?; b.throw(v).map_err(|er| alloc::format!("{}", er))?; }
+        Stmt::ForEach(var, coll, body) => emit_foreach(em, b, var, coll, body)?,
     }
     Ok(())
 }
 
 fn clone_stmts(s: &[Stmt]) -> Vec<Stmt> { s.to_vec() }
+
+/// Lower `for (x : coll) body` to an index loop `i = 0; while i < len(coll) { x = coll[i]; body; i++ }`
+/// using only `while_loop` (i and the element are ordinary variables threaded through the loop).
+fn emit_foreach(em: &Emitter, b: &mut FnBuilder, var: &str, coll: &Expr, body: &[Stmt]) -> Result<(), String> {
+    let list = emit_expr(em, b, coll)?;
+    let n = b.coll_op(easy_lang_ir::CollOp::Len, &[list]);
+    let zero = b.const_i64(0);
+    let one = b.const_i64(1);
+    // Seed loop variables so while_loop threads them as block params.
+    b.define("__fe_i", zero);
+    b.define(var, zero);
+    let var_s = var.to_string();
+    let body_c = clone_stmts(body);
+    b.while_loop(
+        |bb| {
+            let iv = bb.load("__fe_i").map_err(|e| alloc::format!("{}", e))?;
+            Ok(bb.bin(BinOp::Lt, iv, n))
+        },
+        |bb| {
+            let iv = bb.load("__fe_i").map_err(|e| alloc::format!("{}", e))?;
+            let elem = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[list, iv]);
+            bb.define(&var_s, elem);
+            emit_block(em, bb, &body_c)?;
+            let i2 = bb.load("__fe_i").map_err(|e| alloc::format!("{}", e))?;
+            let nxt = bb.bin(BinOp::Add, i2, one);
+            bb.define("__fe_i", nxt);
+            Ok(())
+        },
+    ).map_err(|e| alloc::format!("{}", e))
+}
 
 fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
     Ok(match e {

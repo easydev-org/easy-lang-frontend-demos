@@ -200,7 +200,8 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
             ast.structs.push(p.parse_kotlin_data_class()?);
             continue;
         }
-        if syn.class_keyword != "" && p.at_kw(syn.class_keyword) { ast.structs.push(p.parse_class()?); }
+        if p.at_kw("interface") { ast.structs.push(p.parse_class()?); }
+        else if syn.class_keyword != "" && p.at_kw(syn.class_keyword) { ast.structs.push(p.parse_class()?); }
         else { ast.funcs.push(p.parse_func()?); }
     }
     Ok(ast)
@@ -367,7 +368,7 @@ impl P {
             if self.at_op(";") { self.i += 1; }
         }
         self.eat_op("}")?;
-        Ok(StructDecl { name, tparams: Vec::new(), base: None, fields, methods: Vec::new() })
+        Ok(StructDecl { name, tparams: Vec::new(), base: None, ifaces: Vec::new(), fields, methods: Vec::new() })
     }
 
     /// Kotlin `data class X(val a: T, val b: T)` — primary constructor becomes fields.
@@ -414,23 +415,34 @@ impl P {
             self.eat_op("}")?;
         }
         // Kotlin also allows the superclass after the body-less header, handled above.
-        Ok(StructDecl { name, tparams: Vec::new(), base, fields, methods })
+        Ok(StructDecl { name, tparams: Vec::new(), base, ifaces: Vec::new(), fields, methods })
     }
 
     fn parse_class(&mut self) -> Result<StructDecl, String> {
         self.i += 1;
         let name = self.ident()?;
-        // Superclass: `extends A` (Java/TS), `: A` / `: A()` (Kotlin/Scala), or `(A)` (Python/C++).
+        // Superclass + interfaces:
+        //   `extends A implements I1, I2` (Java/TS), `: A(), I1, I2` (Kotlin), `(A)` (Python/C++).
         let mut base: Option<String> = None;
-        if self.at_kw("extends") || self.at_kw("implements") {
+        let mut ifaces: Vec<String> = Vec::new();
+        if self.at_kw("extends") {
             self.i += 1;
             base = Some(self.ident()?);
-            // `extends A implements I` — keep the first as the base, skip the rest.
-            if self.at_kw("implements") { self.i += 1; let _ = self.ident()?; }
+            if self.at_op("(") { self.i += 1; if !self.at_op(")") { let _ = self.expr()?; } self.eat_op(")")?; }
+        } else if self.at_kw("implements") {
+            // No superclass, only interfaces.
         } else if self.at_op(":") && matches!(self.peek_n(1), Tk::Id(_)) {
             self.i += 1;
             base = Some(self.ident()?);
             if self.at_op("(") { self.i += 1; if !self.at_op(")") { let _ = self.expr()?; } self.eat_op(")")?; }
+        }
+        // Interface list: `implements I1, I2`, or Kotlin's `, I1, I2` following the base.
+        if self.at_kw("implements") { self.i += 1; }
+        else if base.is_some() && self.at_op(",") { self.i += 1; }
+        while matches!(self.peek(), Tk::Id(_)) && !self.at_op("{") {
+            ifaces.push(self.ident()?);
+            if self.at_op("(") { self.i += 1; if !self.at_op(")") { let _ = self.expr()?; } self.eat_op(")")?; }
+            if self.at_op(",") { self.i += 1; } else { break; }
         }
         self.eat_op("{")?;
         let mut fields = Vec::new();
@@ -455,6 +467,12 @@ impl P {
                 let (params, ret) = self.parse_sig()?;
                 // Scala member methods: `def f(x): T = { body }` — consume a `=` before `{`.
                 if self.at_op("=") { self.i += 1; }
+                // Abstract declaration (interface): `Type a();` / `fun a(): T` with no body.
+                if !self.at_op("{") {
+                    if self.at_op(";") { self.i += 1; }
+                    methods.push(Func { name: mname, tparams: Vec::new(), params, ret: if ret == Ty::Unit { mt } else { ret }, body: Vec::new() });
+                    continue;
+                }
                 self.eat_op("{")?;
                 self.in_method = true;
                 let mut body = self.parse_block_body()?;
@@ -472,7 +490,7 @@ impl P {
         }
         self.eat_op("}")?;
         if self.at_op(";") { self.i += 1; }
-        Ok(StructDecl { name, tparams: Vec::new(), base, fields, methods })
+        Ok(StructDecl { name, tparams: Vec::new(), base, ifaces, fields, methods })
     }
 
     fn parse_block_as_stmts(&mut self) -> Result<Vec<Stmt>, String> {
@@ -598,7 +616,7 @@ impl P {
             self.end_stmt()?;
             return Ok(Stmt::Throw(e));
         }
-        if self.at_kw("for") { return self.parse_for(); }
+        if self.at_kw("for") || self.at_kw("foreach") { return self.parse_for(); }
         if self.at_kw("return") {
             self.i += 1;
             let e = if self.at_op(";") || self.at_op("}") { Expr::Int(0) } else { self.expr()? };
@@ -707,10 +725,23 @@ impl P {
     }
 
     fn parse_for(&mut self) -> Result<Stmt, String> {
+        // `foreach (T x in coll) body` (C#) — handled as a for-each directly.
+        if self.at_kw("foreach") {
+            self.i += 1;
+            self.eat_op("(")?;
+            return self.parse_foreach_header();
+        }
         self.i += 1; // for
         // Go-style `for` has NO parentheses: `for cond { }` or `for init; cond; post { }`.
         if !self.at_op("(") {
+            // Go range: `for _, x := range coll { }` / `for x := range coll { }`
+            if let Some(r) = self.try_parse_range()? { return Ok(r); }
             return self.parse_for_go();
+        }
+        // `for (T x : coll)` (Java) / `for (x in coll)` (Kotlin/JS) — inside parens.
+        if self.looks_like_foreach_paren() {
+            self.eat_op("(")?;
+            return self.parse_foreach_header();
         }
         self.eat_op("(")?;
         // init is a declaration/assignment or empty; it must NOT consume the ';' separator.
@@ -736,6 +767,93 @@ impl P {
 
     /// Go `for`: either `for cond { }` (a while), `for { }` (infinite), or
     /// `for init; cond; post { }` (three-clause).
+    /// True if the upcoming `for (...)` is a for-each: `( [Type] x : coll)` or `(x in coll)`.
+    fn looks_like_foreach_paren(&self) -> bool {
+        // scan tokens from '(' up to the matching ')'; look for a top-level ':' or 'in' before ';'.
+        let mut j = self.i; // at '('
+        let mut depth = 0i32;
+        while j < self.t.len() {
+            match &self.t[j] {
+                Tk::Op("(") => depth += 1,
+                Tk::Op(")") => { depth -= 1; if depth == 0 { break; } }
+                Tk::Op(";") if depth == 1 => return false,
+                Tk::Op(":") if depth == 1 => return true,
+                Tk::Id(w) if depth == 1 && (w == "in" || w == ":") => return true,
+                _ => {}
+            }
+            j += 1;
+        }
+        false
+    }
+
+    /// Parse `( [Type] x : coll) body` or `(x in coll) body`; consumes the trailing `)` already eaten
+    /// by the caller (the caller consumed the opening `(`). Also used by `foreach`.
+    fn parse_foreach_header(&mut self) -> Result<Stmt, String> {
+        // Skip an optional element type (`int`, `var`, `String`, user type).
+        // Pattern: [Type] name (':' | 'in') coll ')'
+        // If two Ids in a row, the first is the type; else the first Id is the variable.
+        let save = self.i;
+        let mut var: Option<String> = None;
+        if let Tk::Id(a) = self.peek().clone() {
+            // `Type name` only when the SECOND token is an identifier that is NOT the `in` separator.
+            let second_is_var = matches!(self.peek_n(1), Tk::Id(n) if n != "in" && n != "range");
+            if second_is_var {
+                self.i += 1; // skip type
+                if let Tk::Id(n) = self.peek().clone() { var = Some(n); self.i += 1; }
+            } else {
+                var = Some(a); self.i += 1;
+            }
+            let _ = save;
+        }
+        // optional `:=` / `:` / `in`
+        if self.at_op(":") || self.at_op(":=") { self.i += 1; }
+        else if self.at_kw("in") { self.i += 1; }
+        self.no_brace_lit = true;
+        let coll = self.expr();
+        self.no_brace_lit = false;
+        let coll = coll?;
+        self.eat_op(")")?;
+        let body = self.parse_block_as_stmts()?;
+        Ok(Stmt::ForEach(var.unwrap_or_else(|| String::from("_")), coll, body))
+    }
+
+    /// Go `for _, x := range coll { }` / `for x := range coll { }`. Returns None if not this form.
+    fn try_parse_range(&mut self) -> Result<Option<Stmt>, String> {
+        let save = self.i;
+        // scan for `range` before the block's `{`
+        let mut j = self.i;
+        let mut saw_range = false;
+        while j < self.t.len() {
+            match &self.t[j] {
+                Tk::Op("{") => break,
+                Tk::Id(w) if w == "range" => { saw_range = true; break; }
+                _ => {}
+            }
+            j += 1;
+        }
+        if !saw_range { self.i = save; return Ok(None); }
+        // [key,] value := range coll — take the LAST var before `:=`/`range` as the element.
+        let mut var: Option<String> = None;
+        while let Tk::Id(n) = self.peek().clone() {
+            if n == "range" { break; }
+            var = if n == "_" { None } else { Some(n) };
+            self.i += 1;
+            if self.at_op(",") { self.i += 1; continue; } else { break; }
+        }
+        // `:=` or `=`
+        if self.at_op(":=") || self.at_op("=") { self.i += 1; }
+        // `range`
+        if self.at_kw("range") { self.i += 1; }
+        // The block `{` follows the collection; disable composite-literal parsing so `a {` isn't
+        // read as `a{...}`.
+        self.no_brace_lit = true;
+        let coll = self.expr();
+        self.no_brace_lit = false;
+        let coll = coll?;
+        let body = self.parse_block_as_stmts()?;
+        Ok(Some(Stmt::ForEach(var.unwrap_or_else(|| String::from("_")), coll, body)))
+    }
+
     fn parse_for_go(&mut self) -> Result<Stmt, String> {
         // `for { }` — infinite loop: while true
         if self.at_op("{") {

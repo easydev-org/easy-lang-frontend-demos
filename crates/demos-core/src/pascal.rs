@@ -362,7 +362,7 @@ impl P {
             for n in names { fields.push((n, Ty::I64)); }
             if self.at_op(";") { self.i += 1; }
         }
-        Ok(Some(crate::StructDecl { name, tparams: alloc::vec::Vec::new(), base: None, fields, methods }))
+        Ok(Some(crate::StructDecl { name, tparams: alloc::vec::Vec::new(), base: None, ifaces: Vec::new(), fields, methods }))
     }
 
     /// postfix: `o.f` field access and `a[i]` indexing (Object Pascal records/arrays).

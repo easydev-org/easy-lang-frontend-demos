@@ -221,9 +221,25 @@ impl P {
                 Ok(Stmt::While(cond, body))
             }
             "for" => {
-                // for x in range(e):  -> x = 0; while x < e: body; x = x + 1
+                // for x in range(e):  -> counted loop
+                // for x in coll:      -> ForEach over a list
                 self.pos += 1;
                 let var = match toks.get(1) { Some(Tok::Id(n)) => n.clone(), _ => return Err("py: for var".into()) };
+                // If the iterable is NOT `range(...)`, it is a collection: `for x in coll:`.
+                let is_range = toks.iter().any(|t| matches!(t, Tok::Id(w) if w == "range"));
+                let has_in = toks.get(2).map_or(false, |t| matches!(t, Tok::Id(w) if w == "in"));
+                if has_in && !is_range {
+                    // collect tokens between `in` and the trailing `:`
+                    let mut coll_toks: Vec<Tok> = Vec::new();
+                    for t in toks.iter().skip(3) {
+                        if matches!(t, Tok::Op(o) if o == ":") { break; }
+                        coll_toks.push(t.clone());
+                    }
+                    let coll = self.expr_tokens(&coll_toks)?;
+                    let bi = self.body_indent(indent)?;
+                    let body = self.block(bi)?;
+                    return Ok(Stmt::ForEach(var, coll, body));
+                }
                 // expect 'in' 'range' '(' e ')'
                 let mut it = toks.iter().skip(2);
                 // skip to '('

@@ -250,7 +250,7 @@ impl P {
         // de-duplicate fields (prescan may have added them before the real pass)
         let mut seen = alloc::collections::BTreeSet::new();
         fields.retain(|(n, _)| seen.insert(n.clone()));
-        Ok(StructDecl { name, tparams, base: None, fields, methods })
+        Ok(StructDecl { name, tparams, base: None, ifaces: Vec::new(), fields, methods })
     }
 
     /// parse statements until the matching `}` (consumes it).
