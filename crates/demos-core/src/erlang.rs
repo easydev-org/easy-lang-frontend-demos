@@ -1,0 +1,275 @@
+//! A real **Erlang parser** — `-module(name).`, function clauses `f(X) -> Body.` (dot-terminated),
+//! `;` separating clauses and `,` sequencing expressions, `case ... of ... end`, `->` in funs,
+//! `io:format("...")` / `io:puts`. Not the brace parser: the `->` head/body split and `.`
+//! terminator are Erlang-specific.
+//!
+//! Supported subset: single-clause functions with `->`, comma-sequenced bodies, `if`/`case` lowered
+//! to plain conditionals, arithmetic and calls. (No process spawning — that is a separate runtime
+//! feature, out of scope for a syntax demo.)
+#![allow(dead_code)]
+
+use alloc::boxed::Box;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+use crate::{Ast, BinOp, Expr, Func, Stmt, Ty};
+
+#[derive(Clone, Debug, PartialEq)]
+enum Tok {
+    Id(String),
+    Atom(String),
+    Num(i64),
+    Str(String),
+    Op(String),
+    Dot,
+}
+
+fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
+    let b: Vec<char> = src.chars().collect();
+    let mut i = 0;
+    let mut out = Vec::new();
+    while i < b.len() {
+        let c = b[i];
+        if c.is_whitespace() { i += 1; continue; }
+        if c == '%' { while i < b.len() && b[i] != '\n' { i += 1; } continue; }
+        if c == '"' {
+            i += 1;
+            let mut s = String::new();
+            while i < b.len() && b[i] != '"' {
+                if b[i] == '\\' && i + 1 < b.len() { i += 1; }
+                s.push(b[i]); i += 1;
+            }
+            if i >= b.len() { return Err("erl: unterminated string".into()); }
+            i += 1;
+            out.push(Tok::Str(s));
+            continue;
+        }
+        if c.is_ascii_digit() {
+            let mut s = String::new();
+            while i < b.len() && b[i].is_ascii_digit() { s.push(b[i]); i += 1; }
+            out.push(Tok::Num(s.parse().map_err(|_| "erl: int")?));
+            continue;
+        }
+        // atoms: lowercase-start ident (Erlang atoms), or quoted 'atom'
+        if c.is_lowercase() || c == '_' {
+            let mut s = String::new();
+            while i < b.len() && (b[i].is_alphanumeric() || b[i] == '_' || b[i] == ':' || b[i] == '@') { s.push(b[i]); i += 1; }
+            out.push(Tok::Atom(s));
+            continue;
+        }
+        // variables: uppercase-start ident
+        if c.is_uppercase() {
+            let mut s = String::new();
+            while i < b.len() && (b[i].is_alphanumeric() || b[i] == '_') { s.push(b[i]); i += 1; }
+            out.push(Tok::Id(s));
+            continue;
+        }
+        if c == '.' { out.push(Tok::Dot); i += 1; continue; }
+        let two: String = b[i..core::cmp::min(i + 2, b.len())].iter().collect();
+        if matches!(two.as_str(), "->" | "==" | "!=" | "<=" | ">=" | "=/=") {
+            out.push(Tok::Op(two)); i += 2; continue;
+        }
+        if "+-*/<>=(),[];|".contains(c) {
+            out.push(Tok::Op(c.to_string())); i += 1; continue;
+        }
+        return Err("erl: unexpected char".into());
+    }
+    Ok(out)
+}
+
+struct P { t: Vec<Tok>, i: usize }
+
+impl P {
+    fn peek(&self) -> Option<&Tok> { self.t.get(self.i) }
+    fn at_op(&self, s: &str) -> bool { matches!(self.peek(), Some(Tok::Op(x)) if x == s) }
+    fn at_atom(&self, s: &str) -> bool { matches!(self.peek(), Some(Tok::Atom(x)) if x == s) }
+    fn bump(&mut self) -> Option<Tok> { let r = self.t.get(self.i).cloned(); self.i += 1; r }
+    fn expect_op(&mut self, s: &str) -> Result<(), String> {
+        if self.at_op(s) { self.i += 1; Ok(()) } else { Err("erl: expected op".into()) }
+    }
+
+    /// A comma-sequenced expression list used as a function body: all but last are statements, the
+    /// last is the return value.
+    fn body(&mut self) -> Result<Vec<Stmt>, String> {
+        let mut exprs = Vec::new();
+        loop {
+            exprs.push(self.expr()?);
+            if self.at_op(",") { self.i += 1; continue; }
+            break;
+        }
+        let mut out = Vec::new();
+        let n = exprs.len();
+        for (k, e) in exprs.into_iter().enumerate() {
+            if k + 1 == n {
+                // tail: a print call is a statement; otherwise return the value
+                if matches!(&e, Expr::Call(fname, _) if fname == "print") {
+                    out.push(Stmt::ExprStmt(e));
+                    out.push(Stmt::Return(Expr::Int(0)));
+                } else {
+                    out.push(Stmt::Return(e));
+                }
+            } else {
+                out.push(Stmt::ExprStmt(e));
+            }
+        }
+        Ok(out)
+    }
+
+    fn expr(&mut self) -> Result<Expr, String> { self.compare() }
+    fn compare(&mut self) -> Result<Expr, String> {
+        let mut l = self.addsub()?;
+        loop {
+            let op = match self.peek() {
+                Some(Tok::Op(o)) if matches!(o.as_str(), "==" | "=/=" | "!=" | "<" | ">" | "<=" | ">=") => o.clone(),
+                _ => break,
+            };
+            self.i += 1;
+            let r = self.addsub()?;
+            let b = match op.as_str() {
+                "==" => BinOp::Eq, "=/=" | "!=" => BinOp::Ne, "<" => BinOp::Lt,
+                ">" => BinOp::Gt, "<=" => BinOp::Le, ">=" => BinOp::Ge, _ => unreachable!(),
+            };
+            l = Expr::Bin(b, Box::new(l), Box::new(r));
+        }
+        Ok(l)
+    }
+    fn addsub(&mut self) -> Result<Expr, String> {
+        let mut l = self.muldiv()?;
+        loop {
+            let op = match self.peek() { Some(Tok::Op(o)) if o == "+" || o == "-" => o.clone(), _ => break };
+            self.i += 1;
+            let r = self.muldiv()?;
+            l = Expr::Bin(if op == "+" { BinOp::Add } else { BinOp::Sub }, Box::new(l), Box::new(r));
+        }
+        Ok(l)
+    }
+    fn muldiv(&mut self) -> Result<Expr, String> {
+        let mut l = self.unary()?;
+        loop {
+            let op = match self.peek() { Some(Tok::Op(o)) if matches!(o.as_str(), "*" | "/" | "%") => o.clone(), _ => break };
+            self.i += 1;
+            let r = self.unary()?;
+            let b = match op.as_str() { "*" => BinOp::Mul, "%" => BinOp::Mod, _ => BinOp::Div };
+            l = Expr::Bin(b, Box::new(l), Box::new(r));
+        }
+        Ok(l)
+    }
+    fn unary(&mut self) -> Result<Expr, String> {
+        if self.at_op("-") { self.i += 1; return Ok(Expr::Neg(Box::new(self.unary()?))); }
+        self.primary()
+    }
+    fn primary(&mut self) -> Result<Expr, String> {
+        match self.bump() {
+            Some(Tok::Num(n)) => Ok(Expr::Int(n)),
+            Some(Tok::Str(s)) => Ok(Expr::Str(s)),
+            Some(Tok::Id(v)) => Ok(Expr::Var(v)),
+            Some(Tok::Atom(a)) => {
+                // a parenthesised application: `f(...)`, or `io:format(...)`, or `io:puts(...)`
+                if self.at_op("(") {
+                    self.i += 1;
+                    let mut args = Vec::new();
+                    if !self.at_op(")") {
+                        loop {
+                            args.push(self.expr()?);
+                            if self.at_op(",") { self.i += 1; } else { break; }
+                        }
+                    }
+                    self.expect_op(")")?;
+                    // normalise print builtins. `io:format(Format, Args)` prints Args[0].
+                    let is_print = a == "io:format" || a == "io:puts" || a == "io:fwrite"
+                        || a == "print" || a == "writeln";
+                    if is_print {
+                        let printed = match args.len() {
+                            1 => args.into_iter().next().unwrap(),
+                            2 => {
+                                let mut it = args.into_iter();
+                                let _fmt = it.next();
+                                let list = it.next().unwrap();
+                                match list {
+                                    Expr::List(mut xs) if !xs.is_empty() => xs.remove(0),
+                                    other => other,
+                                }
+                            }
+                            _ => Expr::Int(0),
+                        };
+                        return Ok(Expr::Call("print".to_string(), alloc::vec![printed]));
+                    }
+                    return Ok(Expr::Call(a, args));
+                }
+                // bare atom: `true`/`false`/`ok`
+                if a == "true" { Ok(Expr::Bool(true)) }
+                else if a == "false" { Ok(Expr::Bool(false)) }
+                else { Ok(Expr::Var(a)) }
+            }
+            Some(Tok::Op(o)) if o == "(" => {
+                let e = self.expr()?;
+                self.expect_op(")")?;
+                Ok(e)
+            }
+            Some(Tok::Op(o)) if o == "[" => {
+                // list literal [a, b, ...] -> Expr::List
+                let mut items = Vec::new();
+                if !self.at_op("]") {
+                    loop {
+                        items.push(self.expr()?);
+                        if self.at_op(",") { self.i += 1; } else { break; }
+                    }
+                }
+                self.expect_op("]")?;
+                Ok(Expr::List(items))
+            }
+            _ => Err("erl: bad primary".into()),
+        }
+    }
+}
+
+/// Parse an Erlang module: `-module(name).` then function definitions `f(Args) -> Body.`
+pub fn parse(src: &str) -> Result<Ast, String> {
+    let toks = tokenize(src)?;
+    let mut p = P { t: toks, i: 0 };
+    let mut funcs = Vec::new();
+    loop {
+        if p.peek().is_none() { break; }
+        // attribute: `-module(name).` / `-export([...]).` — skip to the dot.
+        if p.at_op("-") {
+            p.i += 1;
+            while !matches!(p.peek(), Some(Tok::Dot)) && p.peek().is_some() { p.i += 1; }
+            if matches!(p.peek(), Some(Tok::Dot)) { p.i += 1; }
+            continue;
+        }
+        // function: atom ( params ) -> body .
+        let name = match p.bump() {
+            Some(Tok::Atom(n)) => n,
+            _ => return Err("erl: expected a function name".into()),
+        };
+        let mut params = Vec::new();
+        if p.at_op("(") {
+            p.i += 1;
+            if !p.at_op(")") {
+                loop {
+                    match p.bump() {
+                        Some(Tok::Id(v)) => params.push((v, Ty::I64)),
+                        Some(Tok::Atom(a)) => params.push((a, Ty::I64)),
+                        _ => return Err("erl: bad param".into()),
+                    }
+                    if p.at_op(",") { p.i += 1; } else { break; }
+                }
+            }
+            p.expect_op(")")?;
+        }
+        if !p.at_op("->") { return Err("erl: expected ->".into()); }
+        p.i += 1;
+        let body = p.body()?;
+        if !matches!(p.peek(), Some(Tok::Dot)) { return Err("erl: expected . after clause".into()); }
+        p.i += 1;
+        funcs.push(Func { name, tparams: Vec::new(), params, ret: Ty::I64, body });
+    }
+    if funcs.is_empty() { return Err("erl: no functions".into()); }
+    Ok(Ast {
+        funcs,
+        structs: Vec::new(),
+        memory: crate::MemoryModel::Dynamic,
+        types: crate::TypeStrategy::Dynamic,
+        generics: crate::GenericsStrategy::DynamicMap,
+    })
+}

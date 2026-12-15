@@ -94,6 +94,7 @@ fn lines_of(src: &str) -> Result<Vec<Line>, String> {
 struct P {
     lines: Vec<Line>,
     pos: usize,
+    print: &'static str,
 }
 
 impl P {
@@ -251,7 +252,7 @@ impl P {
     }
 
     fn expr_tokens(&self, toks: &[Tok]) -> Result<Expr, String> {
-        let mut p = EP { t: toks, i: 0 };
+        let mut p = EP { t: toks, i: 0, print: self.print };
         let e = p.expr()?;
         Ok(e)
     }
@@ -267,7 +268,7 @@ fn compound(op: &str) -> Option<BinOp> {
     })
 }
 
-struct EP<'a> { t: &'a [Tok], i: usize }
+struct EP<'a> { t: &'a [Tok], i: usize, print: &'static str }
 
 impl<'a> EP<'a> {
     fn peek(&self) -> Option<&Tok> { self.t.get(self.i) }
@@ -329,7 +330,7 @@ impl<'a> EP<'a> {
                 let name = name.clone();
                 if name == "True" { return Ok(Expr::Bool(true)); }
                 if name == "False" { return Ok(Expr::Bool(false)); }
-                if name == "print" { return self.call("print"); }
+                if name == self.print { return self.call("print"); }
                 if self.peek() == Some(&Tok::Op("(".to_string())) {
                     return self.call(&name);
                 }
@@ -362,31 +363,67 @@ impl<'a> EP<'a> {
 }
 
 /// Parse a whole Python program.
+/// Surface knobs for an indentation-based dialect.
+pub struct IndentDialect {
+    /// Function-declaration keywords (`def` for Python; `proc`/`func`/`method`/`template` for Nim).
+    pub fn_kws: &'static [&'static str],
+    /// `true` if the signature ends with `:` (Python) vs `=` (Nim `proc f(x) =`).
+    pub colon_sig: bool,
+    /// Print builtin spelling.
+    pub print: &'static str,
+    /// Whether `var x = e` / `let x = e` declarations are used (Nim) vs bare `x = e` (Python).
+    pub decl_kws: &'static [&'static str],
+    pub memory: crate::MemoryModel,
+    pub types: crate::TypeStrategy,
+    pub generics: crate::GenericsStrategy,
+}
+
+pub static PYTHON: IndentDialect = IndentDialect {
+    fn_kws: &["def"], colon_sig: true, print: "print", decl_kws: &[],
+    memory: crate::MemoryModel::Dynamic, types: crate::TypeStrategy::Dynamic,
+    generics: crate::GenericsStrategy::DynamicMap,
+};
+pub static NIM: IndentDialect = IndentDialect {
+    fn_kws: &["proc", "func", "method", "template"], colon_sig: false, print: "echo",
+    decl_kws: &["var", "let", "const"],
+    memory: crate::MemoryModel::Manual, types: crate::TypeStrategy::StaticStrong,
+    generics: crate::GenericsStrategy::Mono,
+};
+
 pub fn parse(src: &str) -> Result<Ast, String> {
+    parse_dialect(src, &PYTHON)
+}
+
+pub fn parse_dialect(src: &str, d: &'static IndentDialect) -> Result<Ast, String> {
     let lines = lines_of(src)?;
     // Top level: collect `def` functions; the entry is `main`.
-    let mut p = P { lines, pos: 0 };
+    let mut p = P { lines, pos: 0, print: d.print };
     let base_indent = p.cur().map(|l| l.indent).unwrap_or(0);
     let mut funcs = Vec::new();
     while let Some(line) = p.cur() {
         let indent = line.indent;
         let toks = line.toks.clone();
-        let is_def = matches!(toks.first(), Some(Tok::Id(n)) if n == "def");
+        let is_def = matches!(toks.first(), Some(Tok::Id(n)) if d.fn_kws.contains(&n.as_str()));
         if !is_def {
-            return Err("py: top level must be def".to_string());
+            return Err("indent: top level must be a function".to_string());
         }
         p.pos += 1;
         let name = match toks.get(1) { Some(Tok::Id(n)) => n.clone(), _ => return Err("py: def name".into()) };
         let mut params = Vec::new();
         {
             let mut k = 2;
-            // skip to '('
+            // skip to '(' (Nim's `proc f(...)` has the name at 1; skip the keyword and name)
             while k < toks.len() && !matches!(&toks[k], Tok::Op(s) if s == "(") { k += 1; }
             k += 1;
+            // Collect comma-separated parameter names; skip `: Type` annotations. Handles both
+            // Python `def f(a, b)` and Nim `proc f(a, b: int)`.
+            let mut want_name = true;
             while k < toks.len() {
                 match &toks[k] {
                     Tok::Op(s) if s == ")" => break,
-                    Tok::Id(param) => params.push((param.clone(), Ty::I64)),
+                    Tok::Op(s) if s == "," => { want_name = true; }
+                    Tok::Op(s) if s == ":" => { want_name = false; } // skip the type
+                    Tok::Id(p) if want_name => { params.push((p.clone(), Ty::I64)); want_name = false; }
                     _ => {}
                 }
                 k += 1;
@@ -397,12 +434,12 @@ pub fn parse(src: &str) -> Result<Ast, String> {
         funcs.push(Func { name, tparams: Vec::new(), params, ret: Ty::I64, body });
         let _ = base_indent;
     }
-    if funcs.is_empty() { return Err("py: no defs".to_string()); }
+    if funcs.is_empty() { return Err("indent: no functions".to_string()); }
     Ok(Ast {
         funcs,
         structs: Vec::new(),
-        memory: crate::MemoryModel::Dynamic,
-        types: crate::TypeStrategy::Dynamic,
-        generics: crate::GenericsStrategy::DynamicMap,
+        memory: d.memory,
+        types: d.types,
+        generics: d.generics,
     })
 }
