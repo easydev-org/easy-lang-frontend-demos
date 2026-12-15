@@ -94,6 +94,49 @@ fn tokenize(src: &str) -> Result<Vec<Tk>, String> {
             if real { out.push(Tk::Str(alloc::format!("#f{}", txt))); } else { out.push(Tk::Num(txt.parse::<i64>().map_err(|_| "int")?)); }
             continue;
         }
+        if c == b'`' {
+            // Template string: `a${e}b` -> ("a" + str(e) + "b").
+            i += 1;
+            let mut parts: Vec<Tk> = Vec::new(); // built as a `+`-joined token sequence
+            let mut lit = String::new();
+            let mut pending_lit = true; // whether the next literal chunk should be emitted
+            let mut started = false;
+            macro_rules! join { () => { if started { parts.push(Tk::Op("+")); } started = true; } }
+            loop {
+                if i >= b.len() { return Err("demo: unterminated template".to_string()); }
+                if b[i] == b'`' { i += 1; break; }
+                if b[i] == b'$' && i + 1 < b.len() && b[i + 1] == b'{' {
+                    if pending_lit && !lit.is_empty() {
+                        join!(); parts.push(Tk::Str(core::mem::take(&mut lit)));
+                    }
+                    pending_lit = true;
+                    i += 2;
+                    let st = i;
+                    let mut depth = 1i32;
+                    while i < b.len() && depth > 0 {
+                        if b[i] == b'{' { depth += 1; }
+                        else if b[i] == b'}' { depth -= 1; if depth == 0 { break; } }
+                        i += 1;
+                    }
+                    let inner = core::str::from_utf8(&b[st..i]).map_err(|_| "utf8")?.to_string();
+                    i += 1;
+                    join!();
+                    parts.push(Tk::Id(String::from("str")));
+                    parts.push(Tk::Op("("));
+                    for t in tokenize(&inner)? { if !matches!(t, Tk::Eof) { parts.push(t); } }
+                    parts.push(Tk::Op(")"));
+                    continue;
+                }
+                lit.push(b[i] as char);
+                i += 1;
+            }
+            if !lit.is_empty() || !started {
+                join!(); parts.push(Tk::Str(lit));
+            }
+            let _ = pending_lit;
+            out.extend(parts);
+            continue;
+        }
         if c == b'"' || c == b'\'' {
             let quote = c;
             i += 1;

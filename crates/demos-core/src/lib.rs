@@ -497,6 +497,11 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
         Expr::Neg(x) => { let v = emit_expr(em, b, x)?; b.neg(v) }
         Expr::Not(x) => { let v = emit_expr(em, b, x)?; b.not(v) }
         Expr::Call(name, args) => {
+            // `str(x)` — stringify a value (template-string interpolation).
+            if name == "str" && args.len() == 1 {
+                let v = emit_expr(em, b, &args[0])?;
+                return Ok(b.builtin(easy_lang_ir::B::Str, &[v], Ty::Str));
+            }
             // `cond ? a : b` (ternary) — lowered to `a*cond + b*(1-cond)` where `cond` is a bool (0/1).
             // Correct for numeric a,b (the common case in these demos).
             if name == "__ternary" && args.len() == 3 {
