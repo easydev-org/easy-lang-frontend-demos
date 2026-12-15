@@ -186,6 +186,7 @@ struct Emitter {
     /// method name -> owning struct name (for `recv.method(...)` desugaring to `Struct__method`).
     methods: BTreeMap<String, String>,
     memory: MemoryModel,
+    generics: GenericsStrategy,
 }
 
 /// Compile an AST to the canonical `easy_lang_ir::Program`.
@@ -204,6 +205,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         structs: BTreeMap::new(),
         methods: BTreeMap::new(),
         memory: ast.memory,
+        generics: ast.generics,
     };
     for s in &ast.structs {
         em.structs.insert(s.name.clone(), s.clone());
@@ -215,7 +217,16 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     let mut ordered: Vec<Func> = Vec::new();
     for f in &ast.funcs {
         if f.tparams.is_empty() { ordered.push(f.clone()); }
-        else { templates.insert(f.name.clone(), f.clone()); }
+        else {
+            templates.insert(f.name.clone(), f.clone());
+            // Erasure / Dictionary: ONE shared implementation — emit the template under its bare
+            // name (type params dropped). Mono: only per-instantiation copies (below).
+            if matches!(ast.generics, GenericsStrategy::Erasure | GenericsStrategy::Dictionary) {
+                let mut erased = f.clone();
+                erased.tparams.clear();
+                ordered.push(erased);
+            }
+        }
     }
     // Struct methods: become free functions `Struct__method` whose FIRST parameter is the
     // receiver, bound as `this` (methods are just functions with a receiver param — the IR needs
@@ -236,7 +247,9 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     // We do a work-list over `ordered`, discovering `Call("f<...>")`/template-by-name calls.
     let mut budget = 256usize;
     let mut idx = 0;
-    while idx < ordered.len() {
+    // Erasure / Dictionary share ONE impl, so do NOT instantiate per type in the work-list.
+    let instantiate_templates = matches!(ast.generics, GenericsStrategy::Mono);
+    while idx < ordered.len() && instantiate_templates {
         // Collect template instantiations referenced by this function's body.
         let mut needed: Vec<(String, Vec<String>)> = Vec::new();
         collect_template_calls(&ordered[idx].body, &templates, &mut needed);
@@ -495,7 +508,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
             // resolve template instance name
             let target = if let Some((base, targs)) = demangle_call(name) {
-                if em.fns.contains_key(&mangle(&base, &targs)) { mangle(&base, &targs) } else { name.clone() }
+                match em.generics {
+                    // Erasure / Dictionary: all instantiations share the single bare impl.
+                    GenericsStrategy::Erasure | GenericsStrategy::Dictionary => base,
+                    // Mono: a distinct function per instantiation.
+                    _ => if em.fns.contains_key(&mangle(&base, &targs)) { mangle(&base, &targs) } else { name.clone() },
+                }
             } else { name.clone() };
             let mut av = Vec::new();
             for a in args { av.push(emit_expr(em, b, a)?); }
@@ -629,3 +647,28 @@ mod type_tests {
     }
 }
 
+
+#[cfg(test)]
+mod generics_tests {
+    use crate::*;
+    // A template function `twice<T>(a) { return a + a }` and a main calling `twice<i64>(21)`.
+    fn ast(g: GenericsStrategy) -> Ast {
+        let tmpl = Func { name: "twice".into(), tparams: vec!["T".into()],
+            params: vec![("a".into(), Ty::I64)], ret: Ty::I64,
+            body: vec![Stmt::Return(Expr::Bin(BinOp::Add, Box::new(Expr::Var("a".into())), Box::new(Expr::Var("a".into()))))] };
+        let main = Func { name: "main".into(), tparams: vec![], params: vec![], ret: Ty::Unit,
+            body: vec![Stmt::ExprStmt(Expr::Call("twice<i64>".into(), vec![Expr::Int(21)]))] };
+        Ast { funcs: vec![main, tmpl], structs: vec![], memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: g }
+    }
+    #[test]
+    fn mono_produces_per_type_function() {
+        let p = crate::emit_program(&ast(GenericsStrategy::Mono)).expect("emit");
+        assert!(p.funcs.iter().any(|f| f.name == "twice__i64"), "mono: {:?}", p.funcs.iter().map(|f| &f.name).collect::<Vec<_>>());
+    }
+    #[test]
+    fn erasure_produces_one_shared_function() {
+        let p = crate::emit_program(&ast(GenericsStrategy::Erasure)).expect("emit");
+        assert!(p.funcs.iter().any(|f| f.name == "twice"), "erasure: {:?}", p.funcs.iter().map(|f| &f.name).collect::<Vec<_>>());
+        assert!(!p.funcs.iter().any(|f| f.name == "twice__i64"), "erasure must NOT monomorphize");
+    }
+}
