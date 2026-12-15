@@ -326,6 +326,8 @@ impl P {
                 // type keyword, granularly record the declared type; otherwise it is inferred.
                 let decl_ty = type_of_keyword(w);
                 self.i += 1;
+                // C/Java array type: `int[] a` — consume `[]` after the type keyword.
+                while self.at_op("[") { self.i += 1; if self.at_op("]") { self.i += 1; } }
                 // `let x: int = ...` optional type annotation
                 let name = self.ident()?;
                 let ann = if self.at_op(":") { self.i += 1; Some(self.ty()?) } else { None };

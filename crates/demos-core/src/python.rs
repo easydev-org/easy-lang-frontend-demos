@@ -320,7 +320,15 @@ impl<'a> EP<'a> {
         if let Some(Tok::Op(o)) = self.peek() {
             if o == "-" { self.i += 1; return Ok(Expr::Neg(Box::new(self.unary()?))); }
         }
-        self.primary()
+        let mut e = self.primary()?;
+        // postfix index: `e[i]`
+        while matches!(self.peek(), Some(Tok::Op(o)) if o == "[") {
+            self.i += 1;
+            let idx = self.expr()?;
+            if matches!(self.peek(), Some(Tok::Op(p)) if p == "]") { self.i += 1; }
+            e = Expr::Index(Box::new(e), Box::new(idx));
+        }
+        Ok(e)
     }
     fn primary(&mut self) -> Result<Expr, String> {
         match self.bump() {
@@ -340,6 +348,17 @@ impl<'a> EP<'a> {
                 let e = self.expr()?;
                 if matches!(self.peek(), Some(Tok::Op(p)) if p == ")") { self.i += 1; }
                 Ok(e)
+            }
+            Some(Tok::Op(o)) if o == "[" => {
+                let mut items = Vec::new();
+                if !matches!(self.peek(), Some(Tok::Op(p)) if p == "]") {
+                    loop {
+                        items.push(self.expr()?);
+                        if matches!(self.peek(), Some(Tok::Op(c)) if c == ",") { self.i += 1; } else { break; }
+                    }
+                }
+                if matches!(self.peek(), Some(Tok::Op(p)) if p == "]") { self.i += 1; }
+                Ok(Expr::List(items))
             }
             _ => Err("py: bad expression".to_string()),
         }
