@@ -502,6 +502,15 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if target == "print" {
                 if let Some(a) = av.first() { b.print(*a); }
                 b.const_i64(0)
+            } else if target == "send" && av.len() >= 2 {
+                // BEAM-style actor messaging: `send(tag, value)` -> SendMsg (mailbox enqueue).
+                b.send_msg(av[0], av[1]);
+                b.const_i64(0)
+            } else if target == "receive" && !av.is_empty() {
+                // `receive(tag)` -> RecvTag: pops the message with that tag, or `none`.
+                b.recv_tag(av[0])
+            } else if target == "receive_any" {
+                b.recv_any()
             } else if let Some(&fi) = em.fns.get(&target) {
                 b.call(fi, &av, Ty::I64)
             } else if let Some(owner) = em.methods.get(&target) {
