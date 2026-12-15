@@ -176,17 +176,29 @@ impl<'a> Ex<'a> {
     }
 
     fn starts_atom(&self) -> bool {
-        // Juxtaposition continues on a literal, name, constructor, or a parenthesised group.
-        // (A leading '-' is unary, handled by atom(), but not an *argument* starter here.)
-        matches!(self.peek(),
+        // Juxtaposition continues on a literal, name, constructor, or a parenthesised group — but
+        // NOT on the layout keywords `then`/`else`/`in`/`of`, which delimit an expression.
+        match self.peek() {
+            Some(Tok::Id(w)) if matches!(w.as_str(), "then" | "else" | "in" | "of" | "where" | "do") => false,
             Some(Tok::Num(_)) | Some(Tok::Str(_)) | Some(Tok::Id(_))
-            | Some(Tok::Con(_)) | Some(Tok::LParen))
+            | Some(Tok::Con(_)) | Some(Tok::LParen) => true,
+            _ => false,
+        }
     }
 
     fn atom(&mut self) -> Result<Expr, String> {
         match self.bump() {
             Some(Tok::Num(n)) => Ok(Expr::Int(n)),
             Some(Tok::Str(s)) => Ok(Expr::Str(s)),
+            Some(Tok::Id(name)) if name == "if" => {
+                let cond = self.expr()?;
+                // expect `then`
+                if matches!(self.peek(), Some(Tok::Id(w)) if w == "then") { self.i += 1; }
+                let a = self.expr()?;
+                if matches!(self.peek(), Some(Tok::Id(w)) if w == "else") { self.i += 1; }
+                let b = self.expr()?;
+                Ok(Expr::Call(alloc::string::String::from("__ternary"), alloc::vec![cond, a, b]))
+            }
             Some(Tok::Id(name)) => {
                 if self.prints.contains(&name.as_str()) {
                     return Ok(Expr::Var("print".to_string()));
@@ -361,8 +373,15 @@ pub fn parse_dialect(src: &str, d: &'static MlDialect) -> Result<Ast, String> {
             body.push(cur);
         } else {
             let rhs = parse_expr(rhs_toks)?;
-            // a bare call like `print x` should be a statement, then return it; simpler: return rhs.
-            if matches!(&rhs, Expr::Call(f, _) if f == "print") {
+            // `if c then a else b` in body position must be a real branch (both arms evaluated by
+            // the arithmetic ternary would break recursion). Lower to an If statement with returns.
+            let ternary = match &rhs {
+                Expr::Call(f, a) if f == "__ternary" && a.len() == 3 => Some((a[0].clone(), a[1].clone(), a[2].clone())),
+                _ => None,
+            };
+            if let Some((cond, ta, eb)) = ternary {
+                body.push(Stmt::If(cond, alloc::vec![Stmt::Return(ta)], alloc::vec![Stmt::Return(eb)]));
+            } else if matches!(&rhs, Expr::Call(f, _) if f == "print") {
                 body.push(Stmt::ExprStmt(rhs));
                 body.push(Stmt::Return(Expr::Int(0)));
             } else {
