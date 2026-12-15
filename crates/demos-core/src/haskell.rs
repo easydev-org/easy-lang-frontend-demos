@@ -285,7 +285,11 @@ pub fn parse_dialect(src: &str, d: &'static MlDialect) -> Result<Ast, String> {
         // Strip a leading definition keyword (`let` for F#/OCaml).
         if !d.def_leading.is_empty() {
             if let Some(Tok::Id(w)) = line_toks.first() {
-                if w == d.def_leading { line_toks.remove(0); }
+                if w == d.def_leading {
+                    line_toks.remove(0);
+                    // OCaml/F#  — drop the  keyword.
+                    if matches!(line_toks.first(), Some(Tok::Id(r)) if r == "rec") { line_toks.remove(0); }
+                }
             }
         }
         // A `let () = ...` / `let main () = ...` OCaml entry: drop the `()` unit param pattern.
