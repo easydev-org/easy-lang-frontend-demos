@@ -190,6 +190,11 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
             ast.structs.push(p.parse_kotlin_data_class()?);
             continue;
         }
+        // Kotlin `class X(val a: T) { fun m() {..} }` (primary ctor, no `data`)
+        if p.at_kw("class") && matches!(p.peek_n(1), Tk::Id(_)) && matches!(p.peek_n(2), Tk::Op("(")) {
+            ast.structs.push(p.parse_kotlin_data_class()?);
+            continue;
+        }
         if syn.class_keyword != "" && p.at_kw(syn.class_keyword) { ast.structs.push(p.parse_class()?); }
         else { ast.funcs.push(p.parse_func()?); }
     }
@@ -362,7 +367,7 @@ impl P {
 
     /// Kotlin `data class X(val a: T, val b: T)` — primary constructor becomes fields.
     fn parse_kotlin_data_class(&mut self) -> Result<StructDecl, String> {
-        self.i += 1; // data
+        if self.at_kw("data") { self.i += 1; }
         self.i += 1; // class
         let name = self.ident()?;
         let mut fields = Vec::new();
