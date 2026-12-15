@@ -79,6 +79,11 @@ pub enum Stmt {
     Continue,
     /// A sequence of statements (used to desugar `for` into init + while).
     Block(Vec<Stmt>),
+    /// `try { body } catch (e) { handler }` — exception handling. `catch_var` receives the thrown
+    /// value (or a generic error marker if the language has no value).
+    Try(Vec<Stmt>, Option<String>, Vec<Stmt>),
+    /// `throw e` — raise `e` to the innermost enclosing try (or propagate as a stop).
+    Throw(Expr),
 }
 
 #[derive(Clone, Debug)]
@@ -380,6 +385,8 @@ fn walk_stmts_for_calls(s: &Stmt, f: &mut impl FnMut(&str, &[Expr])) {
         Stmt::While(c, b) => { walk_expr_for_calls(c, f); for s in b { walk_stmts_for_calls(s, f); } }
         Stmt::Break | Stmt::Continue => {}
         Stmt::Block(b) => for s in b { walk_stmts_for_calls(s, f); }
+        Stmt::Try(t, _, c) => { for s in t { walk_stmts_for_calls(s, f); } for s in c { walk_stmts_for_calls(s, f); } }
+        Stmt::Throw(e) => walk_expr_for_calls(e, f),
     }
 }
 fn walk_expr_for_calls(e: &Expr, f: &mut impl FnMut(&str, &[Expr])) {
@@ -601,6 +608,19 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
         Stmt::Break => { b.break_loop().map_err(|e| alloc::format!("{}", e))?; }
         Stmt::Block(stmts) => { emit_block(em, b, stmts)?; }
         Stmt::Continue => { b.continue_loop().map_err(|e| alloc::format!("{}", e))?; }
+        Stmt::Try(body, cvar, handler) => {
+            let tb = clone_stmts(body);
+            let hb = clone_stmts(handler);
+            let cvar = cvar.clone();
+            b.try_catch(
+                |bb| emit_block(em, bb, &tb).map_err(SsaError::Msg),
+                |bb, exc| {
+                    if let Some(n) = &cvar { bb.define(n, exc); }
+                    emit_block(em, bb, &hb).map_err(SsaError::Msg)
+                },
+            ).map_err(|e| alloc::format!("{}", e))?;
+        }
+        Stmt::Throw(e) => { let v = emit_expr(em, b, e)?; b.throw(v).map_err(|er| alloc::format!("{}", er))?; }
     }
     Ok(())
 }

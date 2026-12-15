@@ -72,6 +72,8 @@ fn consumes_move(e: &Expr, env: &mut BTreeMap<String, State>) -> Result<(), Stri
 
 fn check_stmt(s: &Stmt, env: &mut BTreeMap<String, State>) -> Result<(), String> {
     match s {
+        Stmt::Try(t, _, c) => { let mut e2 = env.clone(); for st in t { check_stmt(st, &mut e2)?; } for st in c { check_stmt(st, &mut e2)?; } Ok(()) }
+        Stmt::Throw(e) => read_value(e, env),
         Stmt::Let(n, _ty, e) => {
             // Binding `let y = x` MOVES a bare variable; `let y = x + 1` only reads.
             if matches!(e, Expr::Var(_)) { consumes_move(e, env)?; } else { read_value(e, env)?; }

@@ -159,6 +159,35 @@ impl P {
                 let _ = (name, params, body);
                 return Err("py: nested def unsupported".to_string());
             }
+            "try" => {
+                self.pos += 1;
+                let bi = self.body_indent(indent)?;
+                let body = self.block(bi)?;
+                let mut cvar: Option<String> = None;
+                let mut handler: Vec<Stmt> = Vec::new();
+                if let Some(l) = self.cur() {
+                    if l.indent == indent {
+                        if let Some(Tok::Id(w)) = l.toks.first() {
+                            if w == "except" {
+                                self.pos += 1;
+                                // optional `as name`
+                                let toks = self.cur().map(|l| l.toks.clone()).unwrap_or_default();
+                                if let Some(i) = toks.iter().position(|t| matches!(t, Tok::Id(x) if x == "as")) {
+                                    if let Some(Tok::Id(n)) = toks.get(i + 1) { cvar = Some(n.clone()); }
+                                }
+                                let hbi = self.body_indent(indent)?;
+                                handler = self.block(hbi)?;
+                            }
+                        }
+                    }
+                }
+                return Ok(Stmt::Try(body, cvar, handler));
+            }
+            "raise" => {
+                self.pos += 1;
+                let e = if toks.len() > 1 { self.expr_tokens(&toks[1..])? } else { Expr::Int(1) };
+                return Ok(Stmt::Throw(e));
+            }
             "if" | "elif" => {
                 self.pos += 1;
                 let cond = self.expr_until_colon(&toks[1..])?;

@@ -563,6 +563,35 @@ impl P {
             let body = self.parse_block_as_stmts()?;
             return Ok(Stmt::While(c, body));
         }
+        // try { ... } catch (e) { ... } [finally { ... }]   (finally runs inline after)
+        if self.at_kw("try") {
+            self.i += 1;
+            let body = self.parse_block_as_stmts()?;
+            let mut cvar: Option<String> = None;
+            let mut handler: Vec<Stmt> = Vec::new();
+            if self.at_kw("catch") {
+                self.i += 1;
+                if self.at_op("(") {
+                    self.i += 1;
+                    if let Tk::Id(n) = self.peek().clone() { cvar = Some(n); self.i += 1; }
+                    // skip an optional type or extra params until `)`
+                    while !self.at_op(")") && !matches!(self.peek(), Tk::Eof) { self.i += 1; }
+                    self.eat_op(")")?;
+                }
+                handler = self.parse_block_as_stmts()?;
+            }
+            let mut finally: Vec<Stmt> = Vec::new();
+            if self.at_kw("finally") { self.i += 1; finally = self.parse_block_as_stmts()?; }
+            let mut out = alloc::vec![Stmt::Try(body, cvar, handler)];
+            out.extend(finally);
+            return Ok(Stmt::Block(out));
+        }
+        if self.at_kw("throw") {
+            self.i += 1;
+            let e = self.expr()?;
+            self.end_stmt()?;
+            return Ok(Stmt::Throw(e));
+        }
         if self.at_kw("for") { return self.parse_for(); }
         if self.at_kw("return") {
             self.i += 1;
