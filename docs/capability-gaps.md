@@ -40,7 +40,7 @@ still cannot express, so "write a frontend and you're done" is measured, not ass
 | **Exact stack roots / stack maps** | a faithful JVM/.NET/Go GC that scans the native stack | collector needs compiler-generated liveness |
 | **Handle-based (moving) GC** | generational/compacting collectors (JVM, V8, Go) | `Handle` is a non-moving slab index today |
 | **Preemptive scheduling** | BEAM-accurate Erlang/Elixir preemption | only cooperative `Tick`/`CtxSwitch` exist |
-| **True lazy evaluation** | ✅ **interpreter** (`MakeThunk`/`Force`, `tests/laziness.rs`); ⚠️ native `Force` emits a deferred call but its cross-boundary value is wrong — needs memo/apply fix | residual: native dynamic-apply value |
+| **True lazy evaluation** | ✅ **interpreter and native** (`MakeThunk`/`Force`, `tests/laziness.rs`); native emits a direct call to the thunk target (or dynamic apply across a boundary). Missing only *sharing* (call-by-name, not call-by-need) | residual: memoization |
 | **First-class type-class dictionaries at runtime** | Haskell/Swift witness tables (currently config-only) | dictionary must be a real value passed at runtime |
 | **Exceptions / unwind** | Kotlin/Java/C# `try/catch` (currently `Result` only) | no unwind in the IR |
 | **Generic type *parameters on IR functions*** | erasure that inspects `T` at runtime (reified generics) | `Func` has no type-parameter slot |
@@ -61,8 +61,9 @@ syntax-only: a `rumo` program is *move-checked*, a `cimo` class is *refcounted*,
   does not run). Native lowered from stub to a deferred `call_indirect`; **`ProgramBuilder::build`
   now remaps `MakeThunk`/`SpawnTask`/`GenNew`/`FnAddr` targets** (a real bug: previously only
   `Call`/`MakeClosure` were remapped, so a reordered thunk called the wrong function and recursed).
-  Remaining native gap: the forced value across a dynamic-apply boundary is wrong (returns 0); the
-  interpreter value is correct and tested.
+  Native now evaluates thunks correctly too (a direct call to the target for same-function forces,
+  the dynamic-apply path across boundaries); the reachability scan follows `MakeThunk` targets.
+  Residual: no sharing/memoization (call-by-name, not call-by-need).
 - **BEAM-style messaging** (`SendMsg`/`RecvTag`): already real in backend; demos now use it
   (`send`/`receive`), verified `ping=42`.
 
