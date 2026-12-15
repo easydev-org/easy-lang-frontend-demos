@@ -1,0 +1,45 @@
+name: demos
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout demos
+        uses: actions/checkout@v4
+
+      # The demos depend on ../easy-compiler by path (easy-lang-ir, easy-lang-sdk).
+      - name: Checkout easy-compiler (sibling)
+        run: |
+          git clone --depth 1 https://github.com/easydev-org/easy-lang-compiler.git ../easy-compiler
+
+      - name: Install Rust + wasm target
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add wasm32-unknown-unknown
+
+      - name: Build all 29 demo plugins to wasm
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --release --target wasm32-unknown-unknown
+          n=$(ls target/wasm32-unknown-unknown/release/*.wasm | wc -l)
+          echo "built $n wasm plugins"
+          test "$n" -eq 29
+
+      - name: demos-core unit tests (parser, generics strategies, ARC, typecheck)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test -p demos-core
+
+      # The end-to-end proof (interpreter + native ELF output vs interpreter) lives in the
+      # easy-compiler test suite, because it drives the real backends.
+      - name: Full-pipeline demo tests (easy-compiler)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cd ../easy-compiler
+          cargo test --test demo_semantics --test demo_all_native --test demo_cimo --test laziness
