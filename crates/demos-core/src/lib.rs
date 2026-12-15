@@ -649,17 +649,15 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
             let fb = clone_stmts(fin);
             let cvar = cvar.clone();
             let cty = cty.clone();
-            // Primitive/object exception types (Int, Integer, String, Exception, Error, Throwable…)
-            // are treated as catch-all in this subset — the demo cannot model the full class
-            // hierarchy of exceptions. A user-named type acts as a tag and matches a `throw "Tag"`.
-            // A base exception type catches itself and all its (user-defined) subtypes: match a
-            // SET of tags. Primitive/standard names stay catch-all (subset limit).
+            // A catch clause of type `T` matches a throw whose exception tag is `T` or any of its
+            // (user-declared) subtypes — the tag SET is `subtype_closure(T)`. There is NO blanket
+            // catch-all for arbitrary standard names: `catch (RuntimeException)` only matches a
+            // throw tagged RuntimeException (or a subtype), and `catch (Int)` only a tag "Int".
+            // A universal base (`Exception`/`Throwable`/`Error`, when classes extend it) naturally
+            // captures every such subclass because they appear in its closure.
             let tags: Vec<u32> = match &cty {
-                Some(t) if !matches!(t.as_str(),
-                    "Int"|"Integer"|"int"|"Long"|"String"|"string"|"Exception"|"Throwable"|"Error"|"RuntimeException"|"ValueError"|"TypeError") => {
-                    subtype_closure(em, t).iter().map(|n| b.const_str(n)).collect()
-                }
-                _ => Vec::new(),
+                Some(t) => subtype_closure(em, t).iter().map(|n| b.const_str(n)).collect(),
+                None => Vec::new(),
             };
             let has_catch = !handler.is_empty();
             b.try_catch_finally(
