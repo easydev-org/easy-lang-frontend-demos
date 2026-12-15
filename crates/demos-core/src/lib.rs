@@ -79,9 +79,10 @@ pub enum Stmt {
     Continue,
     /// A sequence of statements (used to desugar `for` into init + while).
     Block(Vec<Stmt>),
-    /// `try { body } catch (e) { handler }` — exception handling. `catch_var` receives the thrown
-    /// value (or a generic error marker if the language has no value).
-    Try(Vec<Stmt>, Option<String>, Vec<Stmt>),
+    /// `try { body } catch (e) { handler } finally { fin }` — exception handling.
+    /// `catch_var` receives the thrown value; `catch_ty` is the caught exception type name
+    /// (matched by tag); `finally` runs on every path, including a throw.
+    Try(Vec<Stmt>, Option<String>, Option<String>, Vec<Stmt>, Vec<Stmt>),
     /// `throw e` — raise `e` to the innermost enclosing try (or propagate as a stop).
     Throw(Expr),
     /// `for (x : coll) body` / `for x in coll:` / `for _, x := range coll` / `foreach (x in coll)`
@@ -399,7 +400,7 @@ fn walk_stmts_for_calls(s: &Stmt, f: &mut impl FnMut(&str, &[Expr])) {
         Stmt::While(c, b) => { walk_expr_for_calls(c, f); for s in b { walk_stmts_for_calls(s, f); } }
         Stmt::Break | Stmt::Continue => {}
         Stmt::Block(b) => for s in b { walk_stmts_for_calls(s, f); }
-        Stmt::Try(t, _, c) => { for s in t { walk_stmts_for_calls(s, f); } for s in c { walk_stmts_for_calls(s, f); } }
+        Stmt::Try(t, _, _, c, fin) => { for s in t { walk_stmts_for_calls(s, f); } for s in c { walk_stmts_for_calls(s, f); } for s in fin { walk_stmts_for_calls(s, f); } }
         Stmt::Throw(e) => walk_expr_for_calls(e, f),
         Stmt::ForEach(_, coll, b) => { walk_expr_for_calls(coll, f); for s in b { walk_stmts_for_calls(s, f); } }
     }
@@ -624,19 +625,39 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
         Stmt::Break => { b.break_loop().map_err(|e| alloc::format!("{}", e))?; }
         Stmt::Block(stmts) => { emit_block(em, b, stmts)?; }
         Stmt::Continue => { b.continue_loop().map_err(|e| alloc::format!("{}", e))?; }
-        Stmt::Try(body, cvar, handler) => {
+        Stmt::Try(body, cvar, cty, handler, fin) => {
             let tb = clone_stmts(body);
             let hb = clone_stmts(handler);
+            let fb = clone_stmts(fin);
             let cvar = cvar.clone();
-            b.try_catch(
+            let cty = cty.clone();
+            // Primitive/object exception types (Int, Integer, String, Exception, Error, Throwable…)
+            // are treated as catch-all in this subset — the demo cannot model the full class
+            // hierarchy of exceptions. A user-named type acts as a tag and matches a `throw "Tag"`.
+            let tag = match &cty {
+                Some(t) if !matches!(t.as_str(),
+                    "Int"|"Integer"|"int"|"Long"|"String"|"string"|"Exception"|"Throwable"|"Error"|"RuntimeException"|"ValueError"|"TypeError") => Some(b.const_str(t)),
+                _ => None,
+            };
+            let has_catch = !handler.is_empty();
+            b.try_catch_finally(
                 |bb| emit_block(em, bb, &tb).map_err(SsaError::Msg),
+                tag,
+                has_catch,
                 |bb, exc| {
                     if let Some(n) = &cvar { bb.define(n, exc); }
                     emit_block(em, bb, &hb).map_err(SsaError::Msg)
                 },
+                |bb| emit_block(em, bb, &fb).map_err(SsaError::Msg),
             ).map_err(|e| alloc::format!("{}", e))?;
         }
-        Stmt::Throw(e) => { let v = emit_expr(em, b, e)?; b.throw(v).map_err(|er| alloc::format!("{}", er))?; }
+        Stmt::Throw(e) => {
+            // Attach a tag so `catch (T e)` matches: a string value is its own tag; otherwise a
+            // generic "Exception" tag (so a catch-all handler matches).
+            let v = emit_expr(em, b, e)?;
+            let tag = match e { Expr::Str(t) => b.const_str(t), _ => b.const_str("Exception") };
+            b.throw_tagged(v, tag).map_err(|er| alloc::format!("{}", er))?;
+        }
         Stmt::ForEach(var, coll, body) => emit_foreach(em, b, var, coll, body)?,
     }
     Ok(())

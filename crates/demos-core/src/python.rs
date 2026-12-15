@@ -163,25 +163,36 @@ impl P {
                 self.pos += 1;
                 let bi = self.body_indent(indent)?;
                 let body = self.block(bi)?;
-                let mut cvar: Option<String> = None;
-                let mut handler: Vec<Stmt> = Vec::new();
-                if let Some(l) = self.cur() {
-                    if l.indent == indent {
-                        if let Some(Tok::Id(w)) = l.toks.first() {
-                            if w == "except" {
-                                self.pos += 1;
-                                // optional `as name`
-                                let toks = self.cur().map(|l| l.toks.clone()).unwrap_or_default();
-                                if let Some(i) = toks.iter().position(|t| matches!(t, Tok::Id(x) if x == "as")) {
-                                    if let Some(Tok::Id(n)) = toks.get(i + 1) { cvar = Some(n.clone()); }
-                                }
-                                let hbi = self.body_indent(indent)?;
-                                handler = self.block(hbi)?;
-                            }
-                        }
+                // One or more `except [Type] [as name]:` clauses; chain them like nested trys.
+                let mut stmt = Stmt::Try(body, None, None, Vec::new(), Vec::new());
+                loop {
+                    let except_hdr = match self.cur() {
+                        Some(l) if l.indent == indent && matches!(l.toks.first(), Some(Tok::Id(w)) if w == "except") => l.toks.clone(),
+                        _ => break,
+                    };
+                    self.pos += 1;
+                    // `except [Type] [as name] [:]` — Type is the first Id after `except`.
+                    let mut ctype: Option<String> = None;
+                    let mut cvar: Option<String> = None;
+                    let mut rest: Vec<Tok> = except_hdr.into_iter().skip(1).collect();
+                    // drop trailing ':'
+                    rest.retain(|t| !matches!(t, Tok::Op(o) if o == ":"));
+                    if let Some(Tok::Id(tname)) = rest.first().cloned() {
+                        ctype = Some(tname);
                     }
+                    if let Some(i) = rest.iter().position(|t| matches!(t, Tok::Id(x) if x == "as")) {
+                        if let Some(Tok::Id(n)) = rest.get(i + 1) { cvar = Some(n.clone()); }
+                    }
+                    let hbi = self.body_indent(indent)?;
+                    let hbody = self.block(hbi)?;
+                    stmt = Stmt::Try(alloc::vec![stmt], cvar, ctype, hbody, Vec::new());
                 }
-                return Ok(Stmt::Try(body, cvar, handler));
+                let is_finally = self.cur().map_or(false, |l| l.indent == indent
+                    && matches!(l.toks.first(), Some(Tok::Id(w)) if w == "finally"));
+                let mut fin = Vec::new();
+                if is_finally { self.pos += 1; let fbi = self.body_indent(indent)?; fin = self.block(fbi)?; }
+                if let Stmt::Try(_, _, _, _, ref mut f) = stmt { *f = fin; }
+                return Ok(stmt);
             }
             "raise" => {
                 self.pos += 1;

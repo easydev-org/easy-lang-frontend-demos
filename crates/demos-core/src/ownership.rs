@@ -72,7 +72,7 @@ fn consumes_move(e: &Expr, env: &mut BTreeMap<String, State>) -> Result<(), Stri
 
 fn check_stmt(s: &Stmt, env: &mut BTreeMap<String, State>) -> Result<(), String> {
     match s {
-        Stmt::Try(t, _, c) => { let mut e2 = env.clone(); for st in t { check_stmt(st, &mut e2)?; } for st in c { check_stmt(st, &mut e2)?; } Ok(()) }
+        Stmt::Try(t, _, _, c, fin) => { let mut e2 = env.clone(); for st in t { check_stmt(st, &mut e2)?; } for st in c { check_stmt(st, &mut e2)?; } for st in fin { check_stmt(st, &mut e2)?; } Ok(()) }
         Stmt::Throw(e) => read_value(e, env),
         Stmt::ForEach(_, coll, b) => { read_value(coll, env)?; let mut e2 = env.clone(); for st in b { check_stmt(st, &mut e2)?; } Ok(()) }
         Stmt::Let(n, _ty, e) => {

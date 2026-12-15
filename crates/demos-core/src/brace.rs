@@ -587,28 +587,58 @@ impl P {
             let body = self.parse_block_as_stmts()?;
             return Ok(Stmt::While(c, body));
         }
-        // try { ... } catch (e) { ... } [finally { ... }]   (finally runs inline after)
+        // try { .. } catch (T e) { .. } catch (e: T) { .. } [finally { .. }]
         if self.at_kw("try") {
             self.i += 1;
             let body = self.parse_block_as_stmts()?;
             let mut cvar: Option<String> = None;
+            let mut ctype: Option<String> = None;
             let mut handler: Vec<Stmt> = Vec::new();
             if self.at_kw("catch") {
                 self.i += 1;
                 if self.at_op("(") {
                     self.i += 1;
-                    if let Tk::Id(n) = self.peek().clone() { cvar = Some(n); self.i += 1; }
-                    // skip an optional type or extra params until `)`
-                    while !self.at_op(")") && !matches!(self.peek(), Tk::Eof) { self.i += 1; }
+                    // Gather the parameter tokens up to `)`.
+                    let mut toks: Vec<Tk> = Vec::new();
+                    while !self.at_op(")") && !matches!(self.peek(), Tk::Eof) { toks.push(self.peek().clone()); self.i += 1; }
                     self.eat_op(")")?;
+                    // `T e` (Java/C#) or `e: T` (Kotlin) or `e` alone.
+                    let ids: Vec<String> = toks.iter().filter_map(|t| if let Tk::Id(n) = t { Some(n.clone()) } else { None }).collect();
+                    let has_colon = toks.iter().any(|t| matches!(t, Tk::Op(o) if *o == ":"));
+                    if has_colon && ids.len() >= 2 { cvar = Some(ids[0].clone()); ctype = Some(ids[1].clone()); }
+                    else if ids.len() >= 2 { ctype = Some(ids[0].clone()); cvar = Some(ids[1].clone()); }
+                    else if let Some(n) = ids.first() { cvar = Some(n.clone()); }
                 }
                 handler = self.parse_block_as_stmts()?;
             }
-            let mut finally: Vec<Stmt> = Vec::new();
-            if self.at_kw("finally") { self.i += 1; finally = self.parse_block_as_stmts()?; }
-            let mut out = alloc::vec![Stmt::Try(body, cvar, handler)];
-            out.extend(finally);
-            return Ok(Stmt::Block(out));
+            // Additional catch clauses nest: `try{..}catch(A){..}catch(B){..}`
+            //   => try { try{..} catch(A){..} } catch(B) {..}
+            let mut try_stmt = Stmt::Try(body, cvar, ctype, handler, Vec::new());
+            let mut saw_finally: Option<Vec<Stmt>> = None;
+            loop {
+                if self.at_kw("catch") {
+                    self.i += 1;
+                    let mut cvar2: Option<String> = None;
+                    let mut ctype2: Option<String> = None;
+                    if self.at_op("(") {
+                        self.i += 1;
+                        let mut toks: Vec<Tk> = Vec::new();
+                        while !self.at_op(")") && !matches!(self.peek(), Tk::Eof) { toks.push(self.peek().clone()); self.i += 1; }
+                        self.eat_op(")")?;
+                        let ids: Vec<String> = toks.iter().filter_map(|t| if let Tk::Id(n) = t { Some(n.clone()) } else { None }).collect();
+                        let has_colon = { let mut c = false; for t in &toks { if let Tk::Op(o) = t { if *o == ":" { c = true; } } } c };
+                        if has_colon && ids.len() >= 2 { cvar2 = Some(ids[0].clone()); ctype2 = Some(ids[1].clone()); }
+                        else if ids.len() >= 2 { ctype2 = Some(ids[0].clone()); cvar2 = Some(ids[1].clone()); }
+                        else if let Some(n) = ids.first() { cvar2 = Some(n.clone()); }
+                    }
+                    let h2 = self.parse_block_as_stmts()?;
+                    try_stmt = Stmt::Try(alloc::vec![try_stmt], cvar2, ctype2, h2, Vec::new());
+                } else { break; }
+            }
+            if self.at_kw("finally") { self.i += 1; saw_finally = Some(self.parse_block_as_stmts()?); }
+            // attach finally to the OUTERMOST try
+            if let Stmt::Try(_, _, _, _, ref mut fin) = try_stmt { *fin = saw_finally.unwrap_or_default(); }
+            return Ok(try_stmt);
         }
         if self.at_kw("throw") {
             self.i += 1;
