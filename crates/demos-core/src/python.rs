@@ -196,7 +196,15 @@ impl P {
             }
             "raise" => {
                 self.pos += 1;
-                let e = if toks.len() > 1 { self.expr_tokens(&toks[1..])? } else { Expr::Int(1) };
+                let rest = &toks[1..];
+                // `raise ClassName` / `raise ClassName(...)` — the exception's type name is its
+                // tag (so `except Base` catches a raised `Sub`). A string literal is used as-is.
+                let e = match rest.first() {
+                    Some(Tok::Id(n)) if rest.len() == 1 => Expr::Str(n.clone()),
+                    Some(Tok::Id(n)) if matches!(rest.get(1), Some(Tok::Op(o)) if o == "(") => Expr::Str(n.clone()),
+                    _ if !rest.is_empty() => self.expr_tokens(rest)?,
+                    _ => Expr::Int(1),
+                };
                 return Ok(Stmt::Throw(e));
             }
             "if" | "elif" => {
@@ -539,9 +547,66 @@ pub fn parse_dialect(src: &str, d: &'static IndentDialect) -> Result<Ast, String
     let mut p = P { lines, pos: 0, print: d.print };
     let base_indent = p.cur().map(|l| l.indent).unwrap_or(0);
     let mut funcs = Vec::new();
+    let mut structs: Vec<crate::StructDecl> = Vec::new();
     while let Some(line) = p.cur() {
         let indent = line.indent;
         let toks = line.toks.clone();
+        // `class Name:` / `class Name(Base[, ...]):` — a class declaration. Body may be `pass`,
+        // methods, or fields; we record the base so exception subtype matching works.
+        if matches!(toks.first(), Some(Tok::Id(n)) if n == "class") {
+            p.pos += 1;
+            let name = match toks.get(1) { Some(Tok::Id(n)) => n.clone(), _ => return Err("py: class name".into()) };
+            let mut base: Option<String> = None;
+            // optional `(Base, ...)` — keep the first as the base (single inheritance).
+            if let Some(Tok::Op(lp)) = toks.iter().find(|t| matches!(t, Tok::Op(o) if o == "(")) {
+                let _ = lp;
+                if let Some(i) = toks.iter().position(|t| matches!(t, Tok::Op(o) if o == "(")) {
+                    if let Some(Tok::Id(b)) = toks.get(i + 1) { base = Some(b.clone()); }
+                }
+            }
+            // Body: either `pass` (no members) or indented methods/fields.
+            let mut fields = Vec::new();
+            let mut methods = Vec::new();
+            let bi = p.body_indent(indent)?;
+            // skip leading `pass` if present
+            if let Some(l) = p.cur() {
+                if matches!(l.toks.first(), Some(Tok::Id(w)) if w == "pass") { p.pos += 1; }
+            }
+            while let Some(l) = p.cur() {
+                if l.indent != bi { break; }
+                let lt = l.toks.clone();
+                if matches!(lt.first(), Some(Tok::Id(w)) if w == "def") {
+                    p.pos += 1;
+                    let mname = match lt.get(1) { Some(Tok::Id(n)) => n.clone(), _ => return Err("py: method name".into()) };
+                    let mut params = Vec::new();
+                    let mut k = 2;
+                    while k < lt.len() && !matches!(&lt[k], Tok::Op(s) if s == "(") { k += 1; }
+                    k += 1;
+                    let mut want = true;
+                    while k < lt.len() {
+                        match &lt[k] {
+                            Tok::Op(s) if s == ")" => break,
+                            Tok::Op(s) if s == "," => want = true,
+                            Tok::Op(s) if s == ":" => want = false,
+                            Tok::Id(pn) if want => { if pn != "self" { params.push((pn.clone(), Ty::I64)); } want = false; }
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    let mbi = p.body_indent(bi)?;
+                    let body = p.block(mbi)?;
+                    methods.push(Func { name: mname, tparams: Vec::new(), params, ret: Ty::I64, body });
+                } else if matches!(lt.first(), Some(Tok::Id(w)) if w == "pass") {
+                    p.pos += 1;
+                } else {
+                    // `name = value` field or `name: Type` — record a field.
+                    if let Some(Tok::Id(fname)) = lt.first().cloned() { fields.push((fname, Ty::I64)); }
+                    p.pos += 1;
+                }
+            }
+            structs.push(crate::StructDecl { name, tparams: Vec::new(), base, ifaces: Vec::new(), fields, methods });
+            continue;
+        }
         let is_def = matches!(toks.first(), Some(Tok::Id(n)) if d.fn_kws.contains(&n.as_str()));
         if !is_def {
             return Err("indent: top level must be a function".to_string());
@@ -576,7 +641,7 @@ pub fn parse_dialect(src: &str, d: &'static IndentDialect) -> Result<Ast, String
     if funcs.is_empty() { return Err("indent: no functions".to_string()); }
     Ok(Ast {
         funcs,
-        structs: Vec::new(),
+        structs,
         memory: d.memory,
         types: d.types,
         generics: d.generics,
