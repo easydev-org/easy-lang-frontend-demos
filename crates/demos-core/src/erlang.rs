@@ -163,6 +163,36 @@ impl P {
             Some(Tok::Num(n)) => Ok(Expr::Int(n)),
             Some(Tok::Str(s)) => Ok(Expr::Str(s)),
             Some(Tok::Id(v)) => Ok(Expr::Var(v)),
+            Some(Tok::Atom(a)) if a == "if" => {
+                // Erlang `if Cond1 -> E1; Cond2 -> E2; true -> E end`
+                //  -> nested ternary  (Cond1 ? E1 : (Cond2 ? E2 : E))
+                let mut clauses: Vec<(Expr, Expr)> = Vec::new();
+                loop {
+                    if self.at_atom("end") { self.i += 1; break; }
+                    if self.at_atom("true") {
+                        self.i += 1;
+                        self.expect_op("->")?;
+                        let e = self.expr()?;
+                        clauses.push((Expr::Bool(true), e));
+                    } else {
+                        let cond = self.compare()?;
+                        self.expect_op("->")?;
+                        let e = self.expr()?;
+                        clauses.push((cond, e));
+                    }
+                    if self.at_op(";") { self.i += 1; } else {
+                        if self.at_atom("end") { self.i += 1; }
+                        break;
+                    }
+                }
+                // fold right into nested __ternary
+                let mut it = clauses.into_iter().rev();
+                let mut acc = match it.next() { Some((_, e)) => e, None => Expr::Int(0) };
+                for (c, e) in it {
+                    acc = Expr::Call("__ternary".to_string(), alloc::vec![c, e, acc]);
+                }
+                Ok(acc)
+            }
             Some(Tok::Atom(a)) => {
                 // a parenthesised application: `f(...)`, or `io:format(...)`, or `io:puts(...)`
                 if self.at_op("(") {

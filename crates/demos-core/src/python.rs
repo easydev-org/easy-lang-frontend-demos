@@ -69,7 +69,7 @@ fn tokenize_line(text: &str) -> Result<Vec<Tok>, String> {
             i += 2;
             continue;
         }
-        if "+-*/%<>=(),:[]{}".contains(c) {
+        if "+-*/%<>=(),:[]{}&".contains(c) {
             out.push(Tok::Op(c.to_string()));
             i += 1;
             continue;
@@ -389,10 +389,11 @@ impl<'a> EP<'a> {
     fn addsub(&mut self) -> Result<Expr, String> {
         let mut l = self.muldiv()?;
         loop {
-            let op = match self.peek() { Some(Tok::Op(o)) if o == "+" || o == "-" => o.clone(), _ => break };
+            let op = match self.peek() { Some(Tok::Op(o)) if o == "+" || o == "-" || o == "&" => o.clone(), _ => break };
             self.i += 1;
             let r = self.muldiv()?;
-            let b = if op == "+" { BinOp::Add } else { BinOp::Sub };
+            // Nim `&` is string concatenation -> Add (runtime concatenates strings).
+            let b = if op == "-" { BinOp::Sub } else { BinOp::Add };
             l = Expr::Bin(b, Box::new(l), Box::new(r));
         }
         Ok(l)

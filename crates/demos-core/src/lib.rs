@@ -582,7 +582,25 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
         }
         Stmt::Assign(n, e) => { let v = emit_expr(em, b, e)?; b.define(n, v); record_var_class(em, n, e); }
         Stmt::ExprStmt(e) => { let _ = emit_expr(em, b, e)?; }
-        Stmt::Return(e) => { let v = emit_expr(em, b, e)?; b.ret(v); }
+        Stmt::Return(e) => {
+            // `return (c ? a : b)` — lower to a REAL value branch so only the taken arm runs
+            // (recursion-safe; e.g. Erlang `if N<2 -> 1; true -> N*fact(N-1) end`).
+            if let Expr::Call(f, args) = e {
+                if f == "__ternary" && args.len() == 3 {
+                    let c = emit_expr(em, b, &args[0])?;
+                    let a = args[1].clone();
+                    let bb = args[2].clone();
+                    let to_ssa = |r: Result<u32, alloc::string::String>| r.map_err(easy_lang_ir::SsaError::Msg);
+                    let v = b.if_else_value(c,
+                        |b| to_ssa(emit_expr(em, b, &a)),
+                        |b| to_ssa(emit_expr(em, b, &bb)),
+                    ).map_err(|er| alloc::format!("{}", er))?;
+                    b.ret(v);
+                    return Ok(());
+                }
+            }
+            let v = emit_expr(em, b, e)?; b.ret(v);
+        }
         Stmt::IndexAssign(a, i, v) => {
             // a[i] = v  -> CollOp::DictSet, which the runtime/backends handle as a list index-store
             // (and a dict key-set) in place.

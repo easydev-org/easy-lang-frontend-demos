@@ -87,7 +87,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
             }
             _ => {
                 let two: String = b[i..core::cmp::min(i + 2, b.len())].iter().collect();
-                if matches!(two.as_str(), "==" | "!=" | "<=" | ">=" | "+=" | "-=" | "*=" | "/=" | "->" | "|>") {
+                if matches!(two.as_str(), "==" | "!=" | "<=" | ">=" | "+=" | "-=" | "*=" | "/=" | "->" | "|>" | "..") {
                     out.push(Tok::Op(two)); i += 2; continue;
                 }
                 if "+-*/%<>=(),[]|:".contains(c) {
@@ -288,10 +288,11 @@ impl P {
     fn addsub(&mut self) -> Result<Expr, String> {
         let mut l = self.muldiv()?;
         loop {
-            let op = match self.peek() { Some(Tok::Op(o)) if o == "+" || o == "-" => o.clone(), _ => break };
+            let op = match self.peek() { Some(Tok::Op(o)) if o == "+" || o == "-" || o == ".." => o.clone(), _ => break };
             self.i += 1;
             let r = self.muldiv()?;
-            l = Expr::Bin(if op == "+" { BinOp::Add } else { BinOp::Sub }, Box::new(l), Box::new(r));
+            // `..` is Lua string concatenation -> Add (runtime concatenates strings).
+            l = Expr::Bin(if op == "-" { BinOp::Sub } else { BinOp::Add }, Box::new(l), Box::new(r));
         }
         Ok(l)
     }
