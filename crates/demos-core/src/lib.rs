@@ -395,6 +395,23 @@ fn is_object_expr(e: &Expr) -> bool {
 fn emit_stmt_arc(em: &Emitter, b: &mut FnBuilder, s: &Stmt, owned: &mut Vec<String>) -> Result<(), String> {
     match s {
         Stmt::Let(n, _ty, e) => {
+            // `let x = if c then a else b` -> a REAL value branch (`if_else_value`): only the taken
+            // arm runs (recursion-safe), the value joins through a block parameter, and variables
+            // defined before the branch stay live after it.
+            if let Expr::Call(f, args) = e {
+                if f == "__ternary" && args.len() == 3 {
+                    let c = emit_expr(em, b, &args[0])?;
+                    let a = args[1].clone();
+                    let bb = args[2].clone();
+                    let to_ssa = |r: Result<u32, alloc::string::String>| r.map_err(easy_lang_ir::SsaError::Msg);
+                    let v = b.if_else_value(c,
+                        |b| to_ssa(emit_expr(em, b, &a)),
+                        |b| to_ssa(emit_expr(em, b, &bb)),
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    b.define(n, v);
+                    return Ok(());
+                }
+            }
             let v = emit_expr(em, b, e)?;
             // Copying from an owning variable into a new one needs +1 (two owners now).
             if let Expr::Var(src) = e {
