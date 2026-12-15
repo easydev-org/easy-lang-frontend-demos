@@ -1,0 +1,408 @@
+//! A **real Python parser** — indentation-based blocks, `def name(x):`, `if/elif/else:`, `while:`,
+//! `for x in range(n):`, `=` assignment, `+ - * / % // ` operators. Not the brace parser: Python's
+//! block structure is *indentation*, which a token-stream brace parser cannot represent.
+//!
+//! Produces the shared `demos_core::Ast`; AST→IR and semantics are reused.
+#![allow(dead_code)]
+
+use alloc::boxed::Box;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+use crate::{Ast, BinOp, Expr, Func, Stmt, Ty};
+
+#[derive(Clone, Debug, PartialEq)]
+enum Tok {
+    Id(String),
+    Num(i64),
+    Str(String),
+    Op(String),
+    Newline,
+    Indent,
+    Dedent,
+}
+
+#[derive(Clone)]
+struct Line {
+    indent: usize,
+    toks: Vec<Tok>,
+}
+
+fn tokenize_line(text: &str) -> Result<Vec<Tok>, String> {
+    let b: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    let mut out = Vec::new();
+    while i < b.len() {
+        let c = b[i];
+        if c == ' ' || c == '\t' || c == '\r' { i += 1; continue; }
+        if c == '#' { break; }
+        if c == '"' || c == '\'' {
+            let q = c;
+            i += 1;
+            let mut s = String::new();
+            while i < b.len() && b[i] != q {
+                if b[i] == '\\' && i + 1 < b.len() { i += 1; }
+                s.push(b[i]);
+                i += 1;
+            }
+            if i >= b.len() { return Err("py: unterminated string".to_string()); }
+            i += 1;
+            out.push(Tok::Str(s));
+            continue;
+        }
+        if c.is_ascii_digit() {
+            let mut s = String::new();
+            while i < b.len() && b[i].is_ascii_digit() { s.push(b[i]); i += 1; }
+            out.push(Tok::Num(s.parse().map_err(|_| "py: big int")?));
+            continue;
+        }
+        if c.is_alphabetic() || c == '_' {
+            let mut s = String::new();
+            while i < b.len() && (b[i].is_alphanumeric() || b[i] == '_') { s.push(b[i]); i += 1; }
+            out.push(Tok::Id(s));
+            continue;
+        }
+        // operators (two-char first)
+        let two: String = b[i..core::cmp::min(i + 2, b.len())].iter().collect();
+        if matches!(two.as_str(), "==" | "!=" | "<=" | ">=" | "//" | "**" | "+=" | "-=" | "*=" | "/=") {
+            out.push(Tok::Op(two));
+            i += 2;
+            continue;
+        }
+        if "+-*/%<>=(),:[]".contains(c) {
+            out.push(Tok::Op(c.to_string()));
+            i += 1;
+            continue;
+        }
+        return Err("py: unexpected char".to_string());
+    }
+    Ok(out)
+}
+
+/// Split source into indentation-aware lines (skip blank / comment-only).
+fn lines_of(src: &str) -> Result<Vec<Line>, String> {
+    let mut out = Vec::new();
+    for raw in src.split('\n') {
+        let indent = raw.len() - raw.trim_start_matches([' ', '\t']).len();
+        let toks = tokenize_line(raw)?;
+        if toks.is_empty() { continue; }
+        out.push(Line { indent, toks });
+    }
+    Ok(out)
+}
+
+struct P {
+    lines: Vec<Line>,
+    pos: usize,
+}
+
+impl P {
+    /// The indentation of the block body that follows the current line: the next line's indent,
+    /// which MUST be greater than `parent`. (Python indentation is arbitrary, not a fixed +1.)
+    fn body_indent(&self, parent: usize) -> Result<usize, String> {
+        match self.cur() {
+            Some(l) if l.indent > parent => Ok(l.indent),
+            Some(_) => Err("py: expected an indented block".to_string()),
+            None => Err("py: expected a block, hit EOF".to_string()),
+        }
+    }
+
+    fn cur(&self) -> Option<&Line> { self.lines.get(self.pos) }
+
+    /// Parse a block of statements that all share `indent`. Stops when a line's indent < `indent`.
+    fn block(&mut self, indent: usize) -> Result<Vec<Stmt>, String> {
+        let mut out = Vec::new();
+        while let Some(line) = self.cur() {
+            if line.indent < indent { break; }
+            if line.indent > indent { return Err("py: unexpected indent".to_string()); }
+            let stmt = self.stmt(indent)?;
+            out.push(stmt);
+        }
+        Ok(out)
+    }
+
+    fn stmt(&mut self, indent: usize) -> Result<Stmt, String> {
+        let line = self.cur().cloned().ok_or("py: eof")?;
+        let toks = line.toks.clone();
+        let first = match toks.first() {
+            Some(Tok::Id(n)) => n.clone(),
+            _ => return self.simple_stmt(&toks),
+        };
+        match first.as_str() {
+            "def" => {
+                // def name(params):
+                self.pos += 1;
+                let name = match toks.get(1) { Some(Tok::Id(n)) => n.clone(), _ => return Err("py: def name".into()) };
+                // params between ( )
+                let mut params = Vec::new();
+                let mut k = 3; // after def, name, (
+                while k < toks.len() {
+                    match &toks[k] {
+                        Tok::Op(s) if s == ")" => break,
+                        Tok::Id(p) => { params.push((p.clone(), Ty::I64)); }
+                        Tok::Op(s) if s == "," => {}
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                // expect trailing ':'
+                if !toks.iter().any(|t| matches!(t, Tok::Op(o) if o == ":")) {
+                    return Err("py: def needs :".into());
+                }
+                let bi = self.body_indent(indent)?;
+                let body = self.block(bi)?;
+                // The Python "main" entry: a function named main. Wrap into a Func — but block()
+                // returns Stmts, and a Func needs to be collected. We instead RETURN a marker via
+                // a sentinel: nested defs are handled in `parse` (top level only).
+                // For simplicity: def inside a body is unsupported (documented subset).
+                let _ = (name, params, body);
+                return Err("py: nested def unsupported".to_string());
+            }
+            "if" => {
+                self.pos += 1;
+                let cond = self.expr_until_colon(&toks[1..])?;
+                let bi = self.body_indent(indent)?;
+                let then = self.block(bi)?;
+                let mut els = Vec::new();
+                if let Some(l) = self.cur() {
+                    if l.indent == indent {
+                        if let Some(Tok::Id(w)) = l.toks.first() {
+                            if w == "else" || w == "elif" {
+                                // treat elif as else-if
+                                if w == "else" {
+                                    self.pos += 1;
+                                    let ei = self.body_indent(indent)?;
+                                    els = self.block(ei)?;
+                                } else {
+                                    let sub = self.stmt(indent)?;
+                                    els = alloc::vec![sub];
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(Stmt::If(cond, then, els))
+            }
+            "while" => {
+                self.pos += 1;
+                let cond = self.expr_until_colon(&toks[1..])?;
+                let bi = self.body_indent(indent)?;
+                let body = self.block(bi)?;
+                Ok(Stmt::While(cond, body))
+            }
+            "for" => {
+                // for x in range(e):  -> x = 0; while x < e: body; x = x + 1
+                self.pos += 1;
+                let var = match toks.get(1) { Some(Tok::Id(n)) => n.clone(), _ => return Err("py: for var".into()) };
+                // expect 'in' 'range' '(' e ')'
+                let mut it = toks.iter().skip(2);
+                // skip to '('
+                let mut args: Vec<Tok> = Vec::new();
+                let mut seen_paren = false;
+                for t in it.by_ref() {
+                    match t {
+                        Tok::Op(s) if s == "(" => seen_paren = true,
+                        Tok::Op(s) if s == ")" => break,
+                        _ => if seen_paren { args.push(t.clone()); },
+                    }
+                }
+                // args holds the range() argument tokens
+                let hi = self.expr_tokens(&args)?;
+                let bi = self.body_indent(indent)?;
+                let body = self.block(bi)?;
+                let zero = Stmt::Let(var.clone(), None, Expr::Int(0));
+                let cond = Expr::Bin(BinOp::Lt, Box::new(Expr::Var(var.clone())), Box::new(hi));
+                let mut b2 = body;
+                let one = Expr::Bin(BinOp::Add, Box::new(Expr::Var(var.clone())), Box::new(Expr::Int(1)));
+                b2.push(Stmt::Assign(var.clone(), one));
+                Ok(Stmt::Block(alloc::vec![zero, Stmt::While(cond, b2)]))
+            }
+            "return" => {
+                self.pos += 1;
+                let e = self.expr_tokens(&toks[1..])?;
+                Ok(Stmt::Return(e))
+            }
+            _ => self.simple_stmt(&toks),
+        }
+    }
+
+    /// `expr :` -> expr from tokens before the colon.
+    fn expr_until_colon(&self, toks: &[Tok]) -> Result<Expr, String> {
+        let end = toks.iter().position(|t| matches!(t, Tok::Op(o) if o == ":")).unwrap_or(toks.len());
+        self.expr_tokens(&toks[..end])
+    }
+
+    fn simple_stmt(&mut self, toks: &[Tok]) -> Result<Stmt, String> {
+        self.pos += 1;
+        // assignment: ID = expr  (or += etc.)
+        if let (Some(Tok::Id(name)), Some(Tok::Op(op))) = (toks.first(), toks.get(1)) {
+            if op == "=" {
+                let e = self.expr_tokens(&toks[2..])?;
+                return Ok(Stmt::Let(name.clone(), None, e));
+            }
+            if let Some(base) = compound(op) {
+                let e = self.expr_tokens(&toks[2..])?;
+                let cur = Expr::Var(name.clone());
+                return Ok(Stmt::Assign(name.clone(), Expr::Bin(base, Box::new(cur), Box::new(e))));
+            }
+        }
+        let e = self.expr_tokens(toks)?;
+        Ok(Stmt::ExprStmt(e))
+    }
+
+    fn expr_tokens(&self, toks: &[Tok]) -> Result<Expr, String> {
+        let mut p = EP { t: toks, i: 0 };
+        let e = p.expr()?;
+        Ok(e)
+    }
+}
+
+fn compound(op: &str) -> Option<BinOp> {
+    Some(match op {
+        "+=" => BinOp::Add,
+        "-=" => BinOp::Sub,
+        "*=" => BinOp::Mul,
+        "/=" => BinOp::Div,
+        _ => return None,
+    })
+}
+
+struct EP<'a> { t: &'a [Tok], i: usize }
+
+impl<'a> EP<'a> {
+    fn peek(&self) -> Option<&Tok> { self.t.get(self.i) }
+    fn bump(&mut self) -> Option<&Tok> { let r = self.t.get(self.i); self.i += 1; r }
+
+    fn expr(&mut self) -> Result<Expr, String> {
+        self.compare()
+    }
+    fn compare(&mut self) -> Result<Expr, String> {
+        let mut l = self.addsub()?;
+        loop {
+            let op = match self.peek() {
+                Some(Tok::Op(o)) if matches!(o.as_str(), "==" | "!=" | "<" | ">" | "<=" | ">=") => o.clone(),
+                _ => break,
+            };
+            self.i += 1;
+            let r = self.addsub()?;
+            let b = match op.as_str() {
+                "==" => BinOp::Eq, "!=" => BinOp::Ne, "<" => BinOp::Lt,
+                ">" => BinOp::Gt, "<=" => BinOp::Le, ">=" => BinOp::Ge, _ => unreachable!(),
+            };
+            l = Expr::Bin(b, Box::new(l), Box::new(r));
+        }
+        Ok(l)
+    }
+    fn addsub(&mut self) -> Result<Expr, String> {
+        let mut l = self.muldiv()?;
+        loop {
+            let op = match self.peek() { Some(Tok::Op(o)) if o == "+" || o == "-" => o.clone(), _ => break };
+            self.i += 1;
+            let r = self.muldiv()?;
+            let b = if op == "+" { BinOp::Add } else { BinOp::Sub };
+            l = Expr::Bin(b, Box::new(l), Box::new(r));
+        }
+        Ok(l)
+    }
+    fn muldiv(&mut self) -> Result<Expr, String> {
+        let mut l = self.unary()?;
+        loop {
+            let op = match self.peek() { Some(Tok::Op(o)) if matches!(o.as_str(), "*" | "/" | "%" | "//") => o.clone(), _ => break };
+            self.i += 1;
+            let r = self.unary()?;
+            let b = match op.as_str() { "*" => BinOp::Mul, "%" => BinOp::Mod, _ => BinOp::Div };
+            l = Expr::Bin(b, Box::new(l), Box::new(r));
+        }
+        Ok(l)
+    }
+    fn unary(&mut self) -> Result<Expr, String> {
+        if let Some(Tok::Op(o)) = self.peek() {
+            if o == "-" { self.i += 1; return Ok(Expr::Neg(Box::new(self.unary()?))); }
+        }
+        self.primary()
+    }
+    fn primary(&mut self) -> Result<Expr, String> {
+        match self.bump() {
+            Some(Tok::Num(n)) => Ok(Expr::Int(*n)),
+            Some(Tok::Str(s)) => Ok(Expr::Str(s.clone())),
+            Some(Tok::Id(name)) => {
+                let name = name.clone();
+                if name == "True" { return Ok(Expr::Bool(true)); }
+                if name == "False" { return Ok(Expr::Bool(false)); }
+                if name == "print" { return self.call("print"); }
+                if self.peek() == Some(&Tok::Op("(".to_string())) {
+                    return self.call(&name);
+                }
+                Ok(Expr::Var(name))
+            }
+            Some(Tok::Op(o)) if o == "(" => {
+                let e = self.expr()?;
+                if matches!(self.peek(), Some(Tok::Op(p)) if p == ")") { self.i += 1; }
+                Ok(e)
+            }
+            _ => Err("py: bad expression".to_string()),
+        }
+    }
+    fn call(&mut self, name: &str) -> Result<Expr, String> {
+        // consume '('
+        if self.peek() == Some(&Tok::Op("(".to_string())) { self.i += 1; }
+        let mut args = Vec::new();
+        if !matches!(self.peek(), Some(Tok::Op(p)) if p == ")") {
+            loop {
+                args.push(self.expr()?);
+                match self.peek() {
+                    Some(Tok::Op(c)) if c == "," => { self.i += 1; }
+                    _ => break,
+                }
+            }
+        }
+        if matches!(self.peek(), Some(Tok::Op(p)) if p == ")") { self.i += 1; }
+        Ok(Expr::Call(name.to_string(), args))
+    }
+}
+
+/// Parse a whole Python program.
+pub fn parse(src: &str) -> Result<Ast, String> {
+    let lines = lines_of(src)?;
+    // Top level: collect `def` functions; the entry is `main`.
+    let mut p = P { lines, pos: 0 };
+    let base_indent = p.cur().map(|l| l.indent).unwrap_or(0);
+    let mut funcs = Vec::new();
+    while let Some(line) = p.cur() {
+        let indent = line.indent;
+        let toks = line.toks.clone();
+        let is_def = matches!(toks.first(), Some(Tok::Id(n)) if n == "def");
+        if !is_def {
+            return Err("py: top level must be def".to_string());
+        }
+        p.pos += 1;
+        let name = match toks.get(1) { Some(Tok::Id(n)) => n.clone(), _ => return Err("py: def name".into()) };
+        let mut params = Vec::new();
+        {
+            let mut k = 2;
+            // skip to '('
+            while k < toks.len() && !matches!(&toks[k], Tok::Op(s) if s == "(") { k += 1; }
+            k += 1;
+            while k < toks.len() {
+                match &toks[k] {
+                    Tok::Op(s) if s == ")" => break,
+                    Tok::Id(param) => params.push((param.clone(), Ty::I64)),
+                    _ => {}
+                }
+                k += 1;
+            }
+        }
+        let bi = p.body_indent(indent)?;
+        let body = p.block(bi)?;
+        funcs.push(Func { name, tparams: Vec::new(), params, ret: Ty::I64, body });
+        let _ = base_indent;
+    }
+    if funcs.is_empty() { return Err("py: no defs".to_string()); }
+    Ok(Ast {
+        funcs,
+        structs: Vec::new(),
+        memory: crate::MemoryModel::Dynamic,
+        types: crate::TypeStrategy::Dynamic,
+        generics: crate::GenericsStrategy::DynamicMap,
+    })
+}
