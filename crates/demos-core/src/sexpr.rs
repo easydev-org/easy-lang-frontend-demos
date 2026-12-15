@@ -289,17 +289,28 @@ fn sexpr_stmt(s: &Sexp, cx: &Cx, last: bool, out: &mut Vec<Stmt>) -> Result<(), 
     if is_special(s, "while") {
         if let Sexp::List(items) = s {
             let cond = sexpr_expr(&items[1], cx)?;
-            let body = sexpr_body(&items[2..], cx)?;
+            // Loop body: every form is a statement (no implicit return), so `(define x e)` inside
+            // becomes a `Let` and a bare expression becomes an `ExprStmt`.
+            let mut body = Vec::new();
+            for form in &items[2..] {
+                sexpr_stmt(form, cx, false, &mut body)?;
+            }
             out.push(Stmt::While(cond, body));
             return Ok(());
         }
     }
     // (print x) as a statement
     let e = sexpr_expr(s, cx)?;
-    if last {
+    // A call in tail position: `(print x)` is a side-effecting statement (its value is unused), so
+    // treat it as ExprStmt and return 0; any other tail expression is the function's value.
+    let is_call_head_print = matches!(&e, Expr::Call(n, _) if n == "print");
+    if last && !is_call_head_print {
         out.push(Stmt::Return(e));
     } else {
         out.push(Stmt::ExprStmt(e));
+        if last {
+            out.push(Stmt::Return(Expr::Int(0)));
+        }
     }
     Ok(())
 }

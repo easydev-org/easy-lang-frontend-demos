@@ -1,0 +1,466 @@
+//! A real **`end`-terminated block parser** for the Ruby / Lua / Julia / Elixir family.
+//!
+//! These languages share a shape a brace parser cannot model: blocks open with `def`/`function`/
+//! `if`/`while`/`for` and close with a bare `end` (Julia/Lua/Elixir), or `end`/`end`-word. A
+//! `Dialect` descriptor carries the per-language keywords and small syntactic differences, the way
+//! a real frontend would specialise its grammar; the block *structure* is genuinely end-delimited.
+//!
+//! Produces the shared `demos_core::Ast`; AST→IR and semantics are reused.
+#![allow(dead_code)]
+
+use alloc::boxed::Box;
+use alloc::string::{String, ToString};
+use alloc::format;
+use alloc::vec::Vec;
+
+use crate::{Ast, BinOp, Expr, Func, Stmt, Ty};
+
+/// Per-language surface knobs for the `end`-block family.
+pub struct Dialect {
+    /// `def` (Ruby/Elixir), `function` (Lua/Julia).
+    pub fn_kw: &'static str,
+    /// `if` keyword (all of them use `if`).
+    pub if_kw: &'static str,
+    /// `elif`/`elseif` spelling, if any (Elixir: `else`; Ruby: `elsif`; Lua: `elseif`; Julia: `elseif`).
+    pub elif_kw: &'static str,
+    /// `else` keyword.
+    pub else_kw: &'static str,
+    /// `end` keyword.
+    pub end_kw: &'static str,
+    /// `while` keyword (Lua: `while`; Ruby: `while`; Julia: `while`).
+    pub while_kw: &'static str,
+    /// `for` keyword.
+    pub for_kw: &'static str,
+    /// `in`/`=` spelling for the loop header, and whether `range`/`in` style is used.
+    pub for_in: &'static str,
+    /// `return` keyword.
+    pub ret_kw: &'static str,
+    /// Print builtin spelling.
+    pub print: &'static str,
+    /// Does the language use `&` for "block/closure" or a pipe for chaining? (Elixir `|>`).
+    pub pipe: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Tok {
+    Id(String),
+    Num(i64),
+    Str(String),
+    Op(String),
+    Newline,
+}
+
+fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
+    let b: Vec<char> = src.chars().collect();
+    let mut i = 0;
+    let mut out = Vec::new();
+    while i < b.len() {
+        let c = b[i];
+        match c {
+            '\n' => { out.push(Tok::Newline); i += 1; }
+            ' ' | '\t' | '\r' => { i += 1; }
+            '#' => { while i < b.len() && b[i] != '\n' { i += 1; } }
+            '"' | '\'' => {
+                let q = c; i += 1;
+                let mut s = String::new();
+                while i < b.len() && b[i] != q {
+                    if b[i] == '\\' && i + 1 < b.len() { i += 1; }
+                    s.push(b[i]); i += 1;
+                }
+                if i >= b.len() { return Err("end: unterminated string".into()); }
+                i += 1;
+                out.push(Tok::Str(s));
+            }
+            c if c.is_ascii_digit() => {
+                let mut s = String::new();
+                while i < b.len() && b[i].is_ascii_digit() { s.push(b[i]); i += 1; }
+                out.push(Tok::Num(s.parse().map_err(|_| "end: int")?));
+            }
+            c if c.is_alphabetic() || c == '_' => {
+                let mut s = String::new();
+                // module-qualified names (Elixir `IO.puts`) keep the dot in the identifier.
+                while i < b.len() && (b[i].is_alphanumeric() || b[i] == '_' || b[i] == '.') {
+                    s.push(b[i]);
+                    i += 1;
+                }
+                out.push(Tok::Id(s));
+            }
+            _ => {
+                let two: String = b[i..core::cmp::min(i + 2, b.len())].iter().collect();
+                if matches!(two.as_str(), "==" | "!=" | "<=" | ">=" | "+=" | "-=" | "*=" | "/=" | "->" | "|>") {
+                    out.push(Tok::Op(two)); i += 2; continue;
+                }
+                if "+-*/%<>=(),[]|:".contains(c) {
+                    out.push(Tok::Op(c.to_string())); i += 1; continue;
+                }
+                return Err("end: unexpected char".into());
+            }
+        }
+    }
+    Ok(out)
+}
+
+struct P {
+    t: Vec<Tok>,
+    i: usize,
+    d: &'static Dialect,
+    /// Collected top-level functions.
+    funcs: Vec<Func>,
+}
+
+impl P {
+    fn peek(&self) -> Option<&Tok> { self.t.get(self.i) }
+    fn bump(&mut self) -> Option<Tok> { let r = self.t.get(self.i).cloned(); self.i += 1; r }
+    fn at_id(&self, s: &str) -> bool { matches!(self.peek(), Some(Tok::Id(x)) if x == s) }
+    fn skip_newlines(&mut self) { while matches!(self.peek(), Some(Tok::Newline)) { self.i += 1; } }
+
+    /// Parse statements until we hit `end` (consumed by caller) or EOF.
+    fn block(&mut self) -> Result<Vec<Stmt>, String> {
+        let mut out = Vec::new();
+        loop {
+            self.skip_newlines();
+            let Some(tok) = self.peek() else { break };
+            if let Tok::Id(w) = tok {
+                if w == self.d.end_kw || w == self.d.else_kw || w == self.d.elif_kw { break; }
+            }
+            // a new `def`/`function` at statement level is actually a top-level function only in the
+            // outer parse; inside a block it's unsupported.
+            let st = self.stmt()?;
+            out.push(st);
+        }
+        Ok(out)
+    }
+
+    /// Some dialects spell the block opener: Lua `if c then` / `while c do` / `for ... do`.
+    /// Skip an optional `then`/`do` token before parsing the body.
+    fn skip_then_do(&mut self) {
+        if self.at_id("then") || self.at_id("do") { self.i += 1; }
+    }
+
+    fn expect_end(&mut self) -> Result<(), String> {
+        self.skip_newlines();
+        if self.at_id(self.d.end_kw) { self.i += 1; Ok(()) } else { Err("end: expected end".into()) }
+    }
+
+    fn stmt(&mut self) -> Result<Stmt, String> {
+        self.skip_newlines();
+        let tok = self.peek().cloned().ok_or("end: eof")?;
+        if let Tok::Id(w) = &tok {
+            match w.as_str() {
+                x if x == self.d.if_kw => return self.if_stmt(),
+                x if x == self.d.while_kw => return self.while_stmt(),
+                x if x == self.d.for_kw => return self.for_stmt(),
+                x if x == self.d.ret_kw => {
+                    self.i += 1;
+                    let e = self.expr()?;
+                    self.eat_newline();
+                    return Ok(Stmt::Return(e));
+                }
+                _ => {}
+            }
+        }
+        // expression statement or assignment
+        let e = self.expr()?;
+        // assignment if next is `=`
+        if let (Expr::Var(name), Some(Tok::Op(op))) = (&e, self.peek()) {
+            if op == "=" {
+                self.i += 1;
+                let rhs = self.expr()?;
+                self.eat_newline();
+                return Ok(Stmt::Assign(name.clone(), rhs));
+            }
+        }
+        self.eat_newline();
+        Ok(Stmt::ExprStmt(e))
+    }
+
+    fn eat_newline(&mut self) {
+        // consume a trailing newline if present; semicolons/`;` too
+        while matches!(self.peek(), Some(Tok::Newline)) || matches!(self.peek(), Some(Tok::Op(o)) if o == ";") {
+            self.i += 1;
+        }
+    }
+
+    fn if_stmt(&mut self) -> Result<Stmt, String> {
+        self.i += 1; // if
+        let cond = self.expr()?;
+        self.skip_then_do();
+        self.eat_newline();
+        let then = self.block()?;
+        self.skip_newlines();
+        let mut els = Vec::new();
+        if self.at_id(self.d.elif_kw) {
+            // treat as nested if in else branch
+            let sub = self.if_stmt()?; // consumes its own end
+            els = alloc::vec![sub];
+            return Ok(Stmt::If(cond, then, els));
+        }
+        if self.at_id(self.d.else_kw) {
+            self.i += 1;
+            self.eat_newline();
+            els = self.block()?;
+            self.skip_newlines();
+        }
+        self.expect_end()?;
+        Ok(Stmt::If(cond, then, els))
+    }
+
+    fn while_stmt(&mut self) -> Result<Stmt, String> {
+        self.i += 1;
+        let cond = self.expr()?;
+        self.skip_then_do();
+        self.eat_newline();
+        let body = self.block()?;
+        self.expect_end()?;
+        Ok(Stmt::While(cond, body))
+    }
+
+    fn for_stmt(&mut self) -> Result<Stmt, String> {
+        // for x in range(e)  /  for i = a, b  (Lua numeric for)  /  for x in list
+        self.i += 1;
+        let var = match self.bump() { Some(Tok::Id(v)) => v, _ => return Err("end: for var".into()) };
+        // skip `in` or `=`
+        if self.at_id("in") { self.i += 1; }
+        else if matches!(self.peek(), Some(Tok::Op(o)) if o == "=") { self.i += 1; }
+        // Lua numeric for: `for i = a, b do` — we support the `range(n)` / `in <expr>` forms here.
+        let hi = if self.at_id("range") {
+            self.i += 1;
+            self.expect_op("(")?;
+            let e = self.expr()?;
+            self.expect_op(")")?;
+            e
+        } else {
+            self.expr()?
+        };
+        // optional `do` (Lua)
+        if self.at_id("do") { self.i += 1; }
+        self.eat_newline();
+        let body = self.block()?;
+        self.expect_end()?;
+        // desugar into index loop
+        let zero = Stmt::Let(var.clone(), None, Expr::Int(0));
+        let cond = Expr::Bin(BinOp::Lt, Box::new(Expr::Var(var.clone())), Box::new(hi));
+        let mut b2 = body;
+        let one = Expr::Bin(BinOp::Add, Box::new(Expr::Var(var.clone())), Box::new(Expr::Int(1)));
+        b2.push(Stmt::Assign(var.clone(), one));
+        Ok(Stmt::Block(alloc::vec![zero, Stmt::While(cond, b2)]))
+    }
+
+    fn expect_op(&mut self, s: &str) -> Result<(), String> {
+        if matches!(self.peek(), Some(Tok::Op(o)) if o == s) { self.i += 1; Ok(()) }
+        else { Err("end: expected op".into()) }
+    }
+
+    // ---- expressions ----
+    fn expr(&mut self) -> Result<Expr, String> { self.compare() }
+    fn compare(&mut self) -> Result<Expr, String> {
+        let mut l = self.addsub()?;
+        loop {
+            let op = match self.peek() {
+                Some(Tok::Op(o)) if matches!(o.as_str(), "==" | "!=" | "<" | ">" | "<=" | ">=") => o.clone(),
+                Some(Tok::Id(w)) if w == "and" || w == "or" => format!("kw:{}", w),
+                _ => break,
+            };
+            self.i += 1;
+            let r = self.addsub()?;
+            let b = match op.as_str() {
+                "==" => BinOp::Eq, "!=" => BinOp::Ne, "<" => BinOp::Lt, ">" => BinOp::Gt,
+                "<=" => BinOp::Le, ">=" => BinOp::Ge, "kw:and" => BinOp::And, "kw:or" => BinOp::Or,
+                _ => unreachable!(),
+            };
+            l = Expr::Bin(b, Box::new(l), Box::new(r));
+        }
+        Ok(l)
+    }
+    fn addsub(&mut self) -> Result<Expr, String> {
+        let mut l = self.muldiv()?;
+        loop {
+            let op = match self.peek() { Some(Tok::Op(o)) if o == "+" || o == "-" => o.clone(), _ => break };
+            self.i += 1;
+            let r = self.muldiv()?;
+            l = Expr::Bin(if op == "+" { BinOp::Add } else { BinOp::Sub }, Box::new(l), Box::new(r));
+        }
+        Ok(l)
+    }
+    fn muldiv(&mut self) -> Result<Expr, String> {
+        let mut l = self.unary()?;
+        loop {
+            let op = match self.peek() { Some(Tok::Op(o)) if matches!(o.as_str(), "*" | "/" | "%") => o.clone(), _ => break };
+            self.i += 1;
+            let r = self.unary()?;
+            let b = match op.as_str() { "*" => BinOp::Mul, "%" => BinOp::Mod, _ => BinOp::Div };
+            l = Expr::Bin(b, Box::new(l), Box::new(r));
+        }
+        Ok(l)
+    }
+    fn unary(&mut self) -> Result<Expr, String> {
+        if matches!(self.peek(), Some(Tok::Op(o)) if o == "-") { self.i += 1; return Ok(Expr::Neg(Box::new(self.unary()?))); }
+        self.primary()
+    }
+    fn primary(&mut self) -> Result<Expr, String> {
+        match self.bump() {
+            Some(Tok::Num(n)) => Ok(Expr::Int(n)),
+            Some(Tok::Str(s)) => Ok(Expr::Str(s)),
+            Some(Tok::Id(name)) => {
+                if name == "true" || name == "True" { return Ok(Expr::Bool(true)); }
+                if name == "false" || name == "False" { return Ok(Expr::Bool(false)); }
+                let is_print = name == self.d.print;
+                if self.peek() == Some(&Tok::Op("(".to_string())) {
+                    self.i += 1;
+                    let mut args = Vec::new();
+                    if !matches!(self.peek(), Some(Tok::Op(p)) if p == ")") {
+                        loop {
+                            args.push(self.expr()?);
+                            if matches!(self.peek(), Some(Tok::Op(c)) if c == ",") { self.i += 1; } else { break; }
+                        }
+                    }
+                    self.expect_op(")")?;
+                    let fname = if is_print { "print".to_string() } else { name };
+                    return Ok(Expr::Call(fname, args));
+                }
+                // Ruby method call without parens `puts x` -> print
+                if is_print {
+                    // treat a following expression as its argument
+                    if matches!(self.peek(), Some(Tok::Id(_)) | Some(Tok::Str(_)) | Some(Tok::Num(_))) {
+                        let a = self.expr()?;
+                        return Ok(Expr::Call("print".to_string(), alloc::vec![a]));
+                    }
+                }
+                Ok(Expr::Var(name))
+            }
+            Some(Tok::Op(o)) if o == "(" => {
+                let e = self.expr()?;
+                self.expect_op(")")?;
+                Ok(e)
+            }
+            _ => Err("end: bad primary".into()),
+        }
+    }
+}
+
+/// Parse a program with the given dialect; the `main` function is the entry.
+pub fn parse(src: &str, d: &'static Dialect) -> Result<Ast, String> {
+    let toks = tokenize(src)?;
+    let mut p = P { t: toks, i: 0, d, funcs: Vec::new() };
+    // Top level: sequences of `def`/`function name(params) ... end`.
+    loop {
+        p.skip_newlines();
+        if p.peek().is_none() { break; }
+        let Some(Tok::Id(w)) = p.peek().cloned() else { return Err("end: top-level must be a function".into()) };
+        if w != d.fn_kw {
+            // allow top-level `main` body without a fn keyword? no — require fn_kw.
+            return Err("end: expected a function definition".into());
+        }
+        p.i += 1;
+        let name = match p.bump() { Some(Tok::Id(n)) => n, _ => return Err("end: fn name".into()) };
+        let mut params = Vec::new();
+        // optional `(params)` ; Ruby allows `def f(x)` or `def f x`
+        if matches!(p.peek(), Some(Tok::Op(o)) if o == "(") {
+            p.i += 1;
+            while !matches!(p.peek(), Some(Tok::Op(o)) if o == ")") {
+                match p.peek().cloned() {
+                    Some(Tok::Id(param)) => { params.push((param, Ty::I64)); p.i += 1; }
+                    Some(Tok::Op(o)) if o == "," => { p.i += 1; }
+                    _ => break,
+                }
+            }
+            p.expect_op(")")?;
+        } else {
+            // Ruby `def f a, b`
+            while let Some(Tok::Id(param)) = p.peek().cloned() {
+                // stop at newline
+                params.push((param, Ty::I64));
+                p.i += 1;
+                if matches!(p.peek(), Some(Tok::Op(o)) if o == ",") { p.i += 1; } else { break; }
+            }
+        }
+        p.eat_newline();
+        let body = p.block()?;
+        p.expect_end()?;
+        p.funcs.push(Func { name, tparams: Vec::new(), params, ret: Ty::I64, body });
+    }
+    if p.funcs.is_empty() { return Err("end: no functions".into()); }
+    Ok(Ast {
+        funcs: p.funcs,
+        structs: Vec::new(),
+        memory: crate::MemoryModel::Dynamic,
+        types: crate::TypeStrategy::Dynamic,
+        generics: crate::GenericsStrategy::DynamicMap,
+    })
+}
+
+// ---- dialect definitions ----
+
+pub static RUBY: Dialect = Dialect {
+    fn_kw: "def", if_kw: "if", elif_kw: "elsif", else_kw: "else", end_kw: "end",
+    while_kw: "while", for_kw: "for", for_in: "in", ret_kw: "return", print: "puts", pipe: false,
+};
+pub static LUA: Dialect = Dialect {
+    fn_kw: "function", if_kw: "if", elif_kw: "elseif", else_kw: "else", end_kw: "end",
+    while_kw: "while", for_kw: "for", for_in: "=", ret_kw: "return", print: "print", pipe: false,
+};
+pub static JULIA: Dialect = Dialect {
+    fn_kw: "function", if_kw: "if", elif_kw: "elseif", else_kw: "else", end_kw: "end",
+    while_kw: "while", for_kw: "for", for_in: "in", ret_kw: "return", print: "println", pipe: false,
+};
+pub static ELIXIR: Dialect = Dialect {
+    fn_kw: "def", if_kw: "if", elif_kw: "elseif", else_kw: "else", end_kw: "end",
+    while_kw: "while", for_kw: "for", for_in: "in", ret_kw: "return", print: "IO.puts", pipe: true,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ok(src: &str, d: &'static Dialect) -> Ast {
+        parse(src, d).unwrap_or_else(|e| panic!("parse failed: {}", e))
+    }
+
+    #[test]
+    fn ruby_real_syntax() {
+        let src = "def add(a, b)\n  return a + b\nend\ndef main\n  puts add(20, 22)\nend\n";
+        let a = ok(src, &RUBY);
+        assert_eq!(a.funcs.len(), 2);
+        assert_eq!(a.funcs[0].name, "add");
+        assert_eq!(a.funcs[0].params.len(), 2);
+    }
+
+    #[test]
+    fn ruby_if_elsif_else() {
+        let src = "def f(n)\n  if n < 0\n    return 0\n  elsif n < 2\n    return 1\n  else\n    return 2\n  end\nend\n";
+        let a = ok(src, &RUBY);
+        assert_eq!(a.funcs[0].name, "f");
+    }
+
+    #[test]
+    fn julia_function_end() {
+        let src = "function add(a, b)\n  return a + b\nend\nfunction main()\n  println(add(40, 2))\nend\n";
+        let a = ok(src, &JULIA);
+        assert_eq!(a.funcs.len(), 2);
+    }
+
+    #[test]
+    fn while_loop() {
+        let src = "def sum(n)\n  let s = 0\n  let i = 1\n  while i <= n\n    s = s + i\n    i = i + 1\n  end\n  return s\nend\n";
+        let a = ok(src, &RUBY);
+        assert_eq!(a.funcs[0].name, "sum");
+    }
+
+    #[test]
+    fn for_in_range() {
+        let src = "def sum(n)\n  let s = 0\n  for i in range(n)\n    s = s + i\n  end\n  return s\nend\n";
+        let a = ok(src, &RUBY);
+        assert_eq!(a.funcs[0].name, "sum");
+    }
+}
+
+#[cfg(test)]
+mod tests_lua {
+    use super::*;
+    #[test]
+    fn lua_real_syntax_with_then_do() {
+        let src = "function fib(n)\n  if n < 2 then\n    return n\n  end\n  return fib(n-1) + fib(n-2)\nend\nfunction main()\n  print(fib(10))\nend\n";
+        let a = parse(src, &LUA).expect("lua parse");
+        assert_eq!(a.funcs.len(), 2);
+    }
+}

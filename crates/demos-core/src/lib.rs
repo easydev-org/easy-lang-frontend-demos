@@ -18,6 +18,7 @@ extern crate alloc;
 pub mod brace;
 pub mod sexpr;
 pub mod python;
+pub mod endblock;
 pub mod ownership;
 pub mod typecheck;
 
