@@ -121,7 +121,7 @@ fn tokenize(src: &str) -> Result<Vec<Tk>, String> {
             b'+' => "+", b'-' => "-", b'*' => "*", b'/' => "/", b'%' => "%",
             b'<' => "<", b'>' => ">", b'=' => "=", b'(' => "(", b')' => ")",
             b'{' => "{", b'}' => "}", b';' => ";", b',' => ",", b'!' => "!",
-            b'.' => ".", b'[' => "[", b']' => "]", b':' => ":", b'&' => "&", b'|' => "|", b'^' => "^", b'~' => "~",
+            b'.' => ".", b'[' => "[", b']' => "]", b':' => ":", b'&' => "&", b'|' => "|", b'^' => "^", b'~' => "~", b'?' => "?",
             _ => return Err("demo: unexpected char".to_string()),
         };
         out.push(Tk::Op(one));
@@ -347,6 +347,11 @@ impl P {
                 return Ok(Stmt::Let(name, dt, e));
             }
         }
+        // `when (x) { v -> body; ... else -> body }` (Kotlin) and `match x { v => body, _ => body }`
+        // (Rust) and `switch x { case v: body; default: body }` (Go/C) — all desugar to if-else.
+        if self.at_kw("when") || self.at_kw("match") || self.at_kw("switch") {
+            return self.parse_case_stmt();
+        }
         if self.at_kw("if") {
             self.i += 1;
             let c = if self.at_op("(") {
@@ -417,6 +422,56 @@ impl P {
         Ok(()) // newline-tolerant: semicolons optional
     }
 
+    /// `when`/`match`/`switch x { pat => body ... default }` → nested if-else on `x == pat`.
+    fn parse_case_stmt(&mut self) -> Result<Stmt, String> {
+        let _kw = if let Tk::Id(w) = self.peek().clone() { w } else { return Err("demo: case".into()) };
+        self.i += 1; // consume when/match/switch
+        let paren = self.at_op("(");
+        if paren { self.i += 1; }
+        let scrut = self.expr()?;
+        if paren { self.eat_op(")")?; }
+        self.eat_op("{")?;
+        let mut arms: Vec<(Option<Expr>, Vec<Stmt>)> = Vec::new();
+        while !self.at_op("}") && !matches!(self.peek(), Tk::Eof) {
+            if self.at_op(";") || self.at_op(",") { self.i += 1; continue; }
+            // default/wildcard arm: `else`, `default:`, `_ ->`
+            let is_default = self.at_kw("else") || self.at_kw("default") || self.at_kw("_");
+            let pat = if is_default {
+                self.i += 1; // consume else/default/_
+                None
+            } else {
+                if self.at_kw("case") { self.i += 1; } // Go/C `case v:`
+                // Arm pattern is a simple literal (int/string/bool) — parse just the atom so we
+                // don't consume the following `->`/`=>`/`:` as part of an expression.
+                let p = self.primary()?;
+                Some(p)
+            };
+            // arm separator: `->`, `=>`, or `:`
+            if self.at_op("->") || self.at_op("=>") || self.at_op(":") { self.i += 1; }
+            // arm body: braced block or a single statement
+            let body = if self.at_op("{") {
+                self.parse_block_as_stmts()?
+            } else {
+                alloc::vec![self.parse_stmt()?]
+            };
+            arms.push((pat, body));
+            if self.at_op(";") || self.at_op(",") { self.i += 1; }
+        }
+        self.eat_op("}")?;
+        // desugar: fold arms from last to first into nested if-else; default becomes the else.
+        let mut else_branch: Vec<Stmt> = Vec::new();
+        for (pat, body) in arms.into_iter().rev() {
+            match pat {
+                None => else_branch = body,
+                Some(p) => {
+                    let cond = Expr::Bin(BinOp::Eq, Box::new(scrut.clone()), Box::new(p));
+                    else_branch = alloc::vec![Stmt::If(cond, body, else_branch)];
+                }
+            }
+        }
+        Ok(Stmt::Block(else_branch))
+    }
+
     fn parse_for(&mut self) -> Result<Stmt, String> {
         self.i += 1; // for
         // Go-style `for` has NO parentheses: `for cond { }` or `for init; cond; post { }`.
@@ -424,13 +479,23 @@ impl P {
             return self.parse_for_go();
         }
         self.eat_op("(")?;
-        let init = self.parse_stmt()?;
-        let cond = self.expr()?;
+        // init is a declaration/assignment or empty; it must NOT consume the ';' separator.
+        let init = if self.at_op(";") {
+            Stmt::ExprStmt(Expr::Int(0))
+        } else if let Some(w) = matches!(self.peek(), Tk::Id(_)).then(|| if let Tk::Id(w)=self.peek().clone(){Some(w)}else{None}).flatten() {
+            if self.syn.is_decl_kw(&w) || matches!(w.as_str(), "int"|"let"|"var"|"const"|"bool"|"long"|"double"|"float") {
+                self.parse_decl_stmt_nosemi()?
+            } else if matches!(self.peek_n(1), Tk::Op("=") | Tk::Op(":=")) {
+                self.parse_assign_nosemi()?
+            } else { self.parse_expr_stmt_nosemi()? }
+        } else { self.parse_expr_stmt_nosemi()? };
         self.eat_op(";")?;
-        let post = if self.at_op(")") { None } else { Some(self.expr()?) };
+        let cond = if self.at_op(";") { Expr::Bool(true) } else { self.expr()? };
+        self.eat_op(";")?;
+        let post = if self.at_op(")") { None } else { Some(self.parse_expr_stmt_nosemi()?) };
         self.eat_op(")")?;
         let mut body = self.parse_block_as_stmts()?;
-        if let Some(p) = post { body.push(Stmt::ExprStmt(p)); }
+        if let Some(p) = post { body.push(p); }
         // for (init; cond; post) body  ==  { init; while (cond) body }
         Ok(Stmt::Block(alloc::vec![init, Stmt::While(cond, body)]))
     }
@@ -497,6 +562,32 @@ impl P {
     }
 
     /// Go for-init: `i := 0`, `i = 0`, or `var i = 0`.
+    /// `int i = 0` / `let i = 0` without consuming the trailing `;` (for C-style for-init).
+    fn parse_decl_stmt_nosemi(&mut self) -> Result<Stmt, String> {
+        let w = if let Tk::Id(w) = self.peek().clone() { w } else { return Err("demo: decl".into()) };
+        let dt = type_of_keyword(&w);
+        self.i += 1;
+        let name = self.ident()?;
+        let ann = if self.at_op(":") { self.i += 1; Some(self.ty()?) } else { None };
+        let dt = ann.or(dt);
+        let e = if self.at_op("=") || self.at_op(":=") { self.i += 1; self.expr()? } else { Expr::Int(0) };
+        Ok(Stmt::Let(name, dt, e))
+    }
+    /// `i = e` / `i := e` without consuming `;`.
+    fn parse_assign_nosemi(&mut self) -> Result<Stmt, String> {
+        let name = self.ident()?;
+        if self.at_op(":=") { self.i += 1; let e = self.expr()?; return Ok(Stmt::Let(name, None, e)); }
+        self.eat_op("=")?;
+        let e = self.expr()?;
+        Ok(Stmt::Assign(name, e))
+    }
+    fn parse_expr_stmt_nosemi(&mut self) -> Result<Stmt, String> {
+        let e = self.expr()?;
+        if self.at_op(":=") { self.i += 1; let rhs = self.expr()?; if let Expr::Var(n)=e { return Ok(Stmt::Let(n,None,rhs)); } }
+        if self.at_op("=") { self.i += 1; let rhs = self.expr()?; if let Expr::Var(n)=e { return Ok(Stmt::Assign(n,rhs)); } }
+        Ok(Stmt::ExprStmt(e))
+    }
+
     fn parse_go_for_init(&mut self) -> Result<Stmt, String> {
         if let Tk::Id(w) = self.peek().clone() {
             if self.syn.is_decl_kw(&w) { return self.parse_stmt(); }
@@ -519,7 +610,21 @@ impl P {
     }
 
     // expression precedence
-    fn expr(&mut self) -> Result<Expr, String> { self.or() }
+    fn expr(&mut self) -> Result<Expr, String> {
+        let cond = self.or()?;
+        if self.at_op("?") {
+            self.i += 1;
+            let a = self.expr()?;
+            self.eat_op(":")?;
+            let b = self.expr()?;
+            // c ? a : b  ==  if c then a else b — encoded as an If that yields a value is awkward
+            // in this AST, so lower to `(cond ? a : b)` via an arithmetic select: a*cond + b*!cond
+            // is wrong for non-numeric; instead attach as a dedicated conditional expression using
+            // the If stmt is not an expression. We reuse Bin with a sentinel via Call("__ternary").
+            return Ok(Expr::Call(alloc::string::String::from("__ternary"), alloc::vec![cond, a, b]));
+        }
+        Ok(cond)
+    }
     fn or(&mut self) -> Result<Expr, String> {
         let mut l = self.and()?;
         while self.at_op("||") || self.at_kw("or") {

@@ -159,7 +159,7 @@ impl P {
                 let _ = (name, params, body);
                 return Err("py: nested def unsupported".to_string());
             }
-            "if" => {
+            "if" | "elif" => {
                 self.pos += 1;
                 let cond = self.expr_until_colon(&toks[1..])?;
                 let bi = self.body_indent(indent)?;

@@ -494,6 +494,18 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
         Expr::Neg(x) => { let v = emit_expr(em, b, x)?; b.neg(v) }
         Expr::Not(x) => { let v = emit_expr(em, b, x)?; b.not(v) }
         Expr::Call(name, args) => {
+            // `cond ? a : b` (ternary) — lowered to `a*cond + b*(1-cond)` where `cond` is a bool (0/1).
+            // Correct for numeric a,b (the common case in these demos).
+            if name == "__ternary" && args.len() == 3 {
+                let c = emit_expr(em, b, &args[0])?;
+                let a = emit_expr(em, b, &args[1])?;
+                let bb = emit_expr(em, b, &args[2])?;
+                let one = b.const_i64(1);
+                let nc = b.bin(BinOp::Sub, one, c);
+                let t1 = b.bin(BinOp::Mul, a, c);
+                let t2 = b.bin(BinOp::Mul, bb, nc);
+                return Ok(b.bin(BinOp::Add, t1, t2));
+            }
             // `new Type()` -> a default record of that struct's fields (0-initialised).
             if let Some(tyname) = name.strip_prefix("__new_") {
                 if let Some(sd) = em.structs.get(tyname) {

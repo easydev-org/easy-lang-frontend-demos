@@ -86,7 +86,7 @@ fn tokenize(src: &str) -> Result<Vec<Tk>, String> {
             b'+' => "+", b'-' => "-", b'/' => "/", b'%' => "%",
             b'<' => "<", b'>' => ">", b'=' => "=", b'(' => "(", b')' => ")",
             b'{' => "{", b'}' => "}", b';' => ";", b',' => ",", b'!' => "!",
-            b'.' => ".", b'&' => "&", b'*' => "*", b':' => ":",
+            b'.' => ".", b'&' => "&", b'*' => "*", b':' => ":", b'?' => "?",
             _ => return Err("cimo: unexpected char".to_string()),
         };
         out.push(Tk::Op(one));
@@ -291,6 +291,17 @@ impl P {
 
     // expression precedence (comparison < add < mul < unary < postfix < primary)
     fn expr(&mut self) -> Result<Expr, String> {
+        let cond = self.expr_cmp()?;
+        if self.at_op("?") {
+            self.i += 1;
+            let a = self.expr()?;
+            self.eat_op(":")?;
+            let b = self.expr()?;
+            return Ok(Expr::Call(alloc::string::String::from("__ternary"), alloc::vec![cond, a, b]));
+        }
+        Ok(cond)
+    }
+    fn expr_cmp(&mut self) -> Result<Expr, String> {
         let mut l = self.add()?;
         loop {
             let op = if self.at_op("==") { BinOp::Eq } else if self.at_op("!=") { BinOp::Ne }
