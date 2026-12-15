@@ -540,6 +540,7 @@ fn emit_stmt_arc(em: &Emitter, b: &mut FnBuilder, s: &Stmt, owned: &mut Vec<Stri
             // Reassigning an owned var drops the old value.
             if owned.iter().any(|x| x == n) { if let Ok(old) = b.load(n) { b.obj_release(old); } }
             b.define(n, v);
+            record_var_class(em, n, e);
             if rhs_obj { if !owned.iter().any(|x| x == n) { owned.push(n.clone()); } }
             else { owned.retain(|x| x != n); }
             Ok(())
@@ -578,7 +579,7 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
             let v = emit_expr(em, b, e)?; b.define(n, v);
             record_var_class(em, n, e);
         }
-        Stmt::Assign(n, e) => { let v = emit_expr(em, b, e)?; b.define(n, v); }
+        Stmt::Assign(n, e) => { let v = emit_expr(em, b, e)?; b.define(n, v); record_var_class(em, n, e); }
         Stmt::ExprStmt(e) => { let _ = emit_expr(em, b, e)?; }
         Stmt::Return(e) => { let v = emit_expr(em, b, e)?; b.ret(v); }
         Stmt::IndexAssign(a, i, v) => {

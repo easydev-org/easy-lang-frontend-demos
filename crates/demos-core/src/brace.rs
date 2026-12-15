@@ -154,7 +154,7 @@ fn tokenize(src: &str) -> Result<Vec<Tk>, String> {
             match &b[i..i + 2] {
                 b"==" => Some("=="), b"!=" => Some("!="), b"<=" => Some("<="), b">=" => Some(">="),
                 b"&&" => Some("&&"), b"||" => Some("||"), b"+=" => Some("+="), b"-=" => Some("-="),
-                b"->" => Some("->"), b"=>" => Some("=>"), b"::" => Some("::"), b".." => Some(".."),
+                b"->" => Some("->"), b"=>" => Some("=>"), b"<-" => Some("<-"), b"::" => Some("::"), b".." => Some(".."),
                 b":=" => Some(":="),
                 _ => None,
             }
@@ -736,7 +736,22 @@ impl P {
         if !self.at_op("(") {
             // Go range: `for _, x := range coll { }` / `for x := range coll { }`
             if let Some(r) = self.try_parse_range()? { return Ok(r); }
+            // Swift: `for x in coll { }`.
+            if let Some(r) = self.try_parse_swift_for()? { return Ok(r); }
             return self.parse_for_go();
+        }
+        // Scala: `for (x <- coll) { }` — inside parens, `<-` separator.
+        if self.looks_like_scala_for() {
+            self.eat_op("(")?;
+            let var = self.ident()?;
+            if self.at_op("<-") { self.i += 1; } else { self.eat_op("=")?; }
+            self.no_brace_lit = true;
+            let coll = self.expr();
+            self.no_brace_lit = false;
+            let coll = coll?;
+            self.eat_op(")")?;
+            let body = self.parse_block_as_stmts()?;
+            return Ok(Stmt::ForEach(var, coll, body));
         }
         // `for (T x : coll)` (Java) / `for (x in coll)` (Kotlin/JS) — inside parens.
         if self.looks_like_foreach_paren() {
@@ -815,6 +830,39 @@ impl P {
         self.eat_op(")")?;
         let body = self.parse_block_as_stmts()?;
         Ok(Stmt::ForEach(var.unwrap_or_else(|| String::from("_")), coll, body))
+    }
+
+    /// True if the upcoming `for (...)` is Scala's `for (x <- coll)`.
+    fn looks_like_scala_for(&self) -> bool {
+        let mut j = self.i;
+        let mut depth = 0i32;
+        while j < self.t.len() {
+            match &self.t[j] {
+                Tk::Op("(") => depth += 1,
+                Tk::Op(")") => { depth -= 1; if depth == 0 { break; } }
+                Tk::Op("<-") if depth == 1 => return true,
+                Tk::Op(";") if depth == 1 => return false,
+                _ => {}
+            }
+            j += 1;
+        }
+        false
+    }
+
+    /// Swift `for x in coll { }` (no parens). Returns None if not this form.
+    fn try_parse_swift_for(&mut self) -> Result<Option<Stmt>, String> {
+        // require `Id in ... {` (id followed by `in`)
+        if !matches!(self.peek(), Tk::Id(_)) || !matches!(self.peek_n(1), Tk::Id(w) if w == "in") {
+            return Ok(None);
+        }
+        let var = self.ident()?;
+        self.i += 1; // in
+        self.no_brace_lit = true;
+        let coll = self.expr();
+        self.no_brace_lit = false;
+        let coll = coll?;
+        let body = self.parse_block_as_stmts()?;
+        Ok(Some(Stmt::ForEach(var, coll, body)))
     }
 
     /// Go `for _, x := range coll { }` / `for x := range coll { }`. Returns None if not this form.
