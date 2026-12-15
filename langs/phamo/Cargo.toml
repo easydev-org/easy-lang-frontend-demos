@@ -1,0 +1,19 @@
+[package]
+name = "phamo"
+version = "0.1.0"
+edition = "2021"
+description = "phamo — a PHP-like demo frontend for the easy-lang framework (mock)"
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+easy-lang-sdk = { path = "../../../easy-compiler/sdk/easy-lang-sdk" }
+easy-lang-ir = { path = "../../../easy-compiler/crates/easy-lang-ir" }
+demos-core = { path = "../../crates/demos-core" }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
