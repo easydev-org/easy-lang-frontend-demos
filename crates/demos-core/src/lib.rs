@@ -193,8 +193,14 @@ struct Emitter {
     funcs: Vec<Func>,          // flattened: non-template + instantiated template instances
     fns: BTreeMap<String, u16>,
     structs: BTreeMap<String, StructDecl>,
-    /// method name -> owning struct name (for `recv.method(...)` desugaring to `Struct__method`).
+    /// method name -> owning struct name (fallback when the receiver's static type is unknown).
     methods: BTreeMap<String, String>,
+    /// variable name -> concrete class it was constructed as (`X x = new Y()` => x:Y). Used to
+    /// resolve `recv.m()` on the actual class, walking the base chain to the method's declaration.
+    var_types: core::cell::RefCell<BTreeMap<String, String>>,
+    /// method name -> the classes that declare a method of that name (so a chain walk can pick the
+    /// most-derived declaration).
+    meth_owners: BTreeMap<String, Vec<String>>,
     memory: MemoryModel,
     generics: GenericsStrategy,
 }
@@ -214,6 +220,8 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         fns: BTreeMap::new(),
         structs: BTreeMap::new(),
         methods: BTreeMap::new(),
+        var_types: core::cell::RefCell::new(BTreeMap::new()),
+        meth_owners: BTreeMap::new(),
         memory: ast.memory,
         generics: ast.generics,
     };
@@ -237,7 +245,10 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         }
         em.structs.insert(flat.name.clone(), flat.clone());
         // Derived methods override base ones of the same name (later declaration wins).
-        for m in &flat.methods { em.methods.insert(m.name.clone(), flat.name.clone()); }
+        for m in &flat.methods {
+            em.methods.insert(m.name.clone(), flat.name.clone());
+            em.meth_owners.entry(m.name.clone()).or_default().push(flat.name.clone());
+        }
         // Also inherit base methods that are not overridden.
         let mut cur = s.base.clone();
         let mut guard = 0;
@@ -385,7 +396,49 @@ fn walk_expr_for_calls(e: &Expr, f: &mut impl FnMut(&str, &[Expr])) {
     }
 }
 
+/// Walk from concrete class `cls` up its base chain and return the first class that declares
+/// `mname` — i.e. the most-derived declaration (virtual dispatch on the receiver's real class).
+fn resolve_method_owner(em: &Emitter, cls: &str, mname: &str) -> Option<String> {
+    let mut cur = Some(cls.to_string());
+    let mut guard = 0;
+    while let Some(c) = cur {
+        if guard > 32 { break; }
+        guard += 1;
+        let sd = em.structs.get(&c)?;
+        if sd.methods.iter().any(|m| m.name == mname) { return Some(c.clone()); }
+        cur = sd.base.clone();
+    }
+    None
+}
+
+/// If `e` is a call on a receiver whose concrete class we can name, return (class, method).
+/// Recognises `recv.m(args)` / bare implicit `m(args)` compiled as `Call("m", [recv, ...])` where
+/// `recv` is a `Var` whose class we tracked. This drives virtual dispatch without a vtable.
+fn receiver_class_of(em: &Emitter, recv: &Expr) -> Option<String> {
+    match recv {
+        Expr::Var(n) => em.var_types.borrow().get(n).cloned(),
+        Expr::Call(n, _) if n.starts_with("__new_") => Some(n["__new_".len()..].to_string()),
+        _ => None,
+    }
+}
+
+/// Track the concrete class of a variable bound to a `new X` / `X(...)` construction, so later
+/// `v.m()` calls dispatch on the real class.
+fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
+    if let Expr::Call(name, _) = rhs {
+        if let Some(cls) = name.strip_prefix("__new_") {
+            em.var_types.borrow_mut().insert(var.to_string(), cls.to_string());
+            return;
+        }
+        // A bare constructor call `X(...)` where X is a known struct.
+        if em.structs.contains_key(name) {
+            em.var_types.borrow_mut().insert(var.to_string(), name.clone());
+        }
+    }
+}
+
 fn emit_func(em: &Emitter, f: &Func) -> Result<easy_lang_ir::Func, String> {
+    em.var_types.borrow_mut().clear();
     let params: Vec<(&str, Ty)> = f.params.iter().map(|(n, t)| (n.as_str(), *t)).collect();
     let mut b = FnBuilder::new(&f.name, &params);
     for (n, _) in &f.params { let r = b.load(n).map_err(|e| alloc::format!("{}", e))?; let _ = r; }
@@ -441,6 +494,7 @@ fn emit_stmt_arc(em: &Emitter, b: &mut FnBuilder, s: &Stmt, owned: &mut Vec<Stri
                         |b| to_ssa(emit_expr(em, b, &bb)),
                     ).map_err(|e| alloc::format!("{}", e))?;
                     b.define(n, v);
+                    record_var_class(em, n, e);
                     return Ok(());
                 }
             }
@@ -450,6 +504,7 @@ fn emit_stmt_arc(em: &Emitter, b: &mut FnBuilder, s: &Stmt, owned: &mut Vec<Stri
                 if owned.iter().any(|x| x == src) { b.obj_retain(v); }
             }
             b.define(n, v);
+            record_var_class(em, n, e);
             // Own a reference only if the value is a freshly-allocated / borrowed OBJECT.
             if is_object_expr(e) || matches!(e, Expr::Var(src) if owned.iter().any(|x| x == src)) {
                 owned.push(n.clone());
@@ -494,10 +549,12 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
                         |b| to_ssa(emit_expr(em, b, &bb)),
                     ).map_err(|e| alloc::format!("{}", e))?;
                     b.define(n, v);
+                    record_var_class(em, n, e);
                     return Ok(());
                 }
             }
             let v = emit_expr(em, b, e)?; b.define(n, v);
+            record_var_class(em, n, e);
         }
         Stmt::Assign(n, e) => { let v = emit_expr(em, b, e)?; b.define(n, v); }
         Stmt::ExprStmt(e) => { let _ = emit_expr(em, b, e)?; }
@@ -628,13 +685,33 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 b.recv_any()
             } else if let Some(&fi) = em.fns.get(&target) {
                 b.call(fi, &av, Ty::I64)
-            } else if let Some(owner) = em.methods.get(&target) {
-                // `recv.m(args)` desugars to the free function `Owner__m(recv, args)`.
-                let mangled = alloc::format!("{}__{}", owner, target);
-                if let Some(&fi) = em.fns.get(&mangled) {
-                    b.call(fi, &av, Ty::I64)
-                } else {
-                    return Err(alloc::format!("demo: unknown method `{}.{}`", owner, target));
+            } else if em.methods.contains_key(&target) {
+                // An implicit call `m()` inside a method body means `this.m()` — inject the receiver.
+                let implicit_this = args.is_empty();
+                if implicit_this {
+                    let tv = b.load("this").map_err(|e| alloc::format!("{}", e))?;
+                    av.insert(0, tv);
+                }
+                let recv = args.first();
+                // `recv.m(args)` desugars to the free function `Owner__m(recv, args)`. If we know the
+                // receiver's concrete class, resolve the MOST-DERIVED owner along its base chain
+                // (virtual dispatch); otherwise fall back to the global name->class map.
+                // For an implicit-this call we don't know the concrete class, but the owning method
+                // `this` is the enclosing class — resolve through the global map / chain.
+                let chain_owner = recv
+                    .and_then(|r| receiver_class_of(em, r))
+                    .and_then(|cls| resolve_method_owner(em, &cls, &target));
+                let owner = chain_owner.or_else(|| em.methods.get(&target).cloned());
+                match owner {
+                    Some(owner) => {
+                        let mangled = alloc::format!("{}__{}", owner, target);
+                        if let Some(&fi) = em.fns.get(&mangled) {
+                            b.call(fi, &av, Ty::I64)
+                        } else {
+                            return Err(alloc::format!("demo: unknown method `{}.{}`", owner, target));
+                        }
+                    }
+                    None => return Err(alloc::format!("demo: unknown function `{}`", target)),
                 }
             } else if let Some(sd) = em.structs.get(&target).cloned() {
                 // Struct/class constructor call `P(args)`: build a record and set fields in order.
