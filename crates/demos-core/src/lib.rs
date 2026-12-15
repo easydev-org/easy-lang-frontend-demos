@@ -502,6 +502,11 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let v = emit_expr(em, b, &args[0])?;
                 return Ok(b.builtin(easy_lang_ir::B::Str, &[v], Ty::Str));
             }
+            // `len(x)` — length of a string/list/dict (CollOp::Len).
+            if name == "len" && args.len() == 1 {
+                let v = emit_expr(em, b, &args[0])?;
+                return Ok(b.coll_op(easy_lang_ir::CollOp::Len, &[v]));
+            }
             // `cond ? a : b` (ternary) — lowered to `a*cond + b*(1-cond)` where `cond` is a bool (0/1).
             // Correct for numeric a,b (the common case in these demos).
             if name == "__ternary" && args.len() == 3 {
