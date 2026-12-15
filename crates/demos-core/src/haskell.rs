@@ -287,6 +287,7 @@ pub fn parse(src: &str) -> Result<Ast, String> {
 pub fn parse_dialect(src: &str, d: &'static MlDialect) -> Result<Ast, String> {
     let lines = lines_of(src)?;
     let mut funcs: Vec<Func> = Vec::new();
+    let mut toplevel: Vec<(String, Expr)> = Vec::new();
     let mut pos = 0usize;
     while pos < lines.len() {
         let mut line_toks = lines[pos].toks.clone();
@@ -388,12 +389,25 @@ pub fn parse_dialect(src: &str, d: &'static MlDialect) -> Result<Ast, String> {
                 body.push(Stmt::Return(rhs));
             }
         }
-        // merge equations of the same function name into one? For demos, keep separate funcs but
-        // mark later ones uniquely (pattern matching is out of subset). We overwrite same-name.
+        // A zero-parameter binding `let x = expr` (not `main`) is a top-level value evaluated at
+        // program start — store it and inject into `main`'s prologue (OCaml top-level `let`).
+        if params.is_empty() && name != "main" && !d.def_leading.is_empty() {
+            if let Some(Stmt::Return(e)) = body.last().cloned() {
+                toplevel.push((name, e));
+                continue;
+            }
+        }
         if let Some(existing) = funcs.iter_mut().find(|f| f.name == name) {
             existing.body = body;
         } else {
             funcs.push(Func { name, tparams: Vec::new(), params, ret: Ty::I64, body });
+        }
+    }
+    if !toplevel.is_empty() {
+        if let Some(mainf) = funcs.iter_mut().find(|f| f.name == "main") {
+            let mut prologue: alloc::vec::Vec<Stmt> = toplevel.into_iter().map(|(n, e)| Stmt::Let(n, None, e)).collect();
+            prologue.extend(core::mem::take(&mut mainf.body));
+            mainf.body = prologue;
         }
     }
     if funcs.is_empty() { return Err("hs: no definitions".into()); }
