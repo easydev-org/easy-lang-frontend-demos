@@ -135,21 +135,53 @@ impl P {
             let body = self.one_stmt()?;
             return Ok(Stmt::While(cond, alloc::vec![body]));
         }
+        // repeat <stmts> until <cond>  — a do-while: run body, then loop while cond is FALSE.
+        if self.at_id("repeat") {
+            self.i += 1;
+            let mut body = Vec::new();
+            loop {
+                while self.at_op(";") { self.i += 1; }
+                if self.at_id("until") { self.i += 1; break; }
+                if self.peek().is_none() { return Err("pas: unterminated repeat".into()); }
+                body.push(self.stmt()?);
+                if self.at_op(";") { self.i += 1; }
+            }
+            let cond = self.expr()?;
+            // run body once, then while (not cond) run again:  body; while (not cond) body
+            let not_cond = Expr::Not(Box::new(cond));
+            return Ok(Stmt::Block(alloc::vec![
+                Stmt::Block(body.clone()),
+                Stmt::While(not_cond, body),
+            ]));
+        }
+        if self.at_id("case") {
+            return self.parse_case();
+        }
         if self.at_id("for") {
             self.i += 1;
             let var = self.ident()?;
             self.expect_op(":=")?;
             let lo = self.expr()?;
-            self.expect_id("to")?;
+            let down = self.at_id("downto");
+            if down { self.i += 1; } else { self.expect_id("to")?; }
             let hi = self.expr()?;
             self.expect_id("do")?;
             let body = self.one_stmt()?;
-            // for i := lo to hi do body  ->  i := lo; while i <= hi do body; i := i+1
+            // ascending: i:=lo; while i<=hi do body; i:=i+1
+            // descending: i:=lo; while i>=hi do body; i:=i-1
             let init = Stmt::Assign(var.clone(), lo);
-            let cond = Expr::Bin(BinOp::Le, Box::new(Expr::Var(var.clone())), Box::new(hi));
+            let cond = if down {
+                Expr::Bin(BinOp::Ge, Box::new(Expr::Var(var.clone())), Box::new(hi))
+            } else {
+                Expr::Bin(BinOp::Le, Box::new(Expr::Var(var.clone())), Box::new(hi))
+            };
             let mut b2 = vec_or(body);
-            let one = Expr::Bin(BinOp::Add, Box::new(Expr::Var(var.clone())), Box::new(Expr::Int(1)));
-            b2.push(Stmt::Assign(var.clone(), one));
+            let step = Expr::Bin(
+                if down { BinOp::Sub } else { BinOp::Add },
+                Box::new(Expr::Var(var.clone())),
+                Box::new(Expr::Int(1)),
+            );
+            b2.push(Stmt::Assign(var.clone(), step));
             return Ok(Stmt::Block(alloc::vec![init, Stmt::While(cond, b2)]));
         }
         // assignment or call
@@ -157,13 +189,17 @@ impl P {
         if self.at_op(":=") {
             self.i += 1;
             let rhs = self.expr()?;
-            if let Expr::Var(name) = e {
-                if self.result_var.as_deref() == Some(name.as_str()) {
-                    return Ok(Stmt::Return(rhs));
+            match e {
+                Expr::Var(name) => {
+                    if self.result_var.as_deref() == Some(name.as_str()) {
+                        return Ok(Stmt::Return(rhs));
+                    }
+                    return Ok(Stmt::Assign(name, rhs));
                 }
-                return Ok(Stmt::Assign(name, rhs));
+                Expr::Field(b, f) => return Ok(Stmt::FieldAssign(*b, f, rhs)),
+                Expr::Index(a, i) => return Ok(Stmt::IndexAssign(*a, *i, rhs)),
+                _ => return Err("pas: bad assignment target".into()),
             }
-            return Err("pas: bad assignment target".into());
         }
         Ok(Stmt::ExprStmt(e))
     }
@@ -215,7 +251,7 @@ impl P {
     }
     fn unary(&mut self) -> Result<Expr, String> {
         if self.at_op("-") { self.i += 1; return Ok(Expr::Neg(Box::new(self.unary()?))); }
-        self.primary()
+        self.postfix()
     }
     fn primary(&mut self) -> Result<Expr, String> {
         match self.bump() {
@@ -250,6 +286,162 @@ impl P {
             _ => Err("pas: bad primary".into()),
         }
     }
+
+    /// Is the token after the current identifier an `=`?  (detects `TName = class`.)
+    fn at_op_next_eq(&self) -> bool { matches!(self.t.get(self.i + 1), Some(Tok::Op(o)) if o == "=") }
+
+    /// Parse `TName = class|record <fields/methods> end`.  Methods are collected as Func with a
+    /// `__cls__`-free name; fields become StructDecl.fields.  Returns None for non-class decls.
+    fn parse_type_decl(&mut self) -> Result<Option<crate::StructDecl>, String> {
+        let name = self.ident()?;
+        if !self.at_op("=") { return Ok(None); }
+        self.i += 1;
+        let is_class = self.at_id("class") || self.at_id("record") || self.at_id("object");
+        if !is_class {
+            // `TName = integer;` etc. — skip a simple type alias.
+            while !self.at_op(";") && self.peek().is_some() { self.i += 1; }
+            return Ok(None);
+        }
+        self.i += 1; // class/record/object
+        let mut fields = alloc::vec::Vec::new();
+        let mut methods = alloc::vec::Vec::new();
+        // optional `(TBase)` inheritance — skip
+        if self.at_op("(") { while !self.at_op(")") && self.peek().is_some() { self.i += 1; } if self.at_op(")") { self.i += 1; } }
+        while !self.at_id("end") && self.peek().is_some() {
+            while self.at_op(";") { self.i += 1; }
+            if self.at_id("end") { self.i += 1; break; }
+            if self.at_id("private") || self.at_id("public") || self.at_id("protected") || self.at_id("published") {
+                self.i += 1; continue;
+            }
+            if self.at_id("procedure") || self.at_id("function") {
+                self.i += 1;
+                let mname = self.ident()?;
+                // params
+                let mut params = alloc::vec::Vec::new();
+                if self.at_op("(") {
+                    self.i += 1;
+                    while !self.at_op(")") && self.peek().is_some() {
+                        let mut names = alloc::vec::Vec::new();
+                        while let Some(Tok::Id(n)) = self.peek().cloned() {
+                            names.push(n); self.i += 1;
+                            if self.at_op(",") { self.i += 1; } else { break; }
+                        }
+                        if self.at_op(":") { self.i += 1; let _ = self.ident()?; }
+                        for n in names { params.push((n, Ty::I64)); }
+                        if self.at_op(";") { self.i += 1; } else { break; }
+                    }
+                    if self.at_op(")") { self.i += 1; }
+                }
+                if self.at_op(":") { self.i += 1; let _ = self.ident()?; }
+                if self.at_op(";") { self.i += 1; }
+                // forward decl (`procedure X;` in interface) has no body; skip until `begin` or `end`
+                if !self.at_id("begin") {
+                    // This is a forward declaration (common in Delphi interface sections).
+                    methods.push(crate::Func { name: mname, tparams: alloc::vec::Vec::new(), params, ret: Ty::I64, body: alloc::vec::Vec::new() });
+                    continue;
+                }
+                // inline method body (rare) — parse it
+                let saved = self.result_var.take();
+                self.result_var = Some(mname.clone());
+                let body = self.compound()?;
+                self.result_var = saved;
+                if self.at_op(";") { self.i += 1; }
+                methods.push(crate::Func { name: mname, tparams: alloc::vec::Vec::new(), params, ret: Ty::I64, body });
+                continue;
+            }
+            // field declaration: `x, y: integer;`
+            let mut names = alloc::vec::Vec::new();
+            while let Some(Tok::Id(n)) = self.peek().cloned() {
+                names.push(n); self.i += 1;
+                if self.at_op(",") { self.i += 1; } else { break; }
+            }
+            if self.at_op(":") {
+                self.i += 1;
+                while !self.at_op(";") && !self.at_id("end") && self.peek().is_some() { self.i += 1; }
+            }
+            for n in names { fields.push((n, Ty::I64)); }
+            if self.at_op(";") { self.i += 1; }
+        }
+        Ok(Some(crate::StructDecl { name, tparams: alloc::vec::Vec::new(), fields, methods }))
+    }
+
+    /// postfix: `o.f` field access and `a[i]` indexing (Object Pascal records/arrays).
+    fn postfix(&mut self) -> Result<Expr, String> {
+        let mut e = self.primary()?;
+        loop {
+            if self.at_op(".") {
+                self.i += 1;
+                let f = self.ident()?;
+                if self.at_op("(") {
+                    // method call `o.m(args)` -> Call("m", [o, args..])
+                    self.i += 1;
+                    let mut args = alloc::vec![e];
+                    if !self.at_op(")") {
+                        loop { args.push(self.expr()?); if self.at_op(",") { self.i += 1; } else { break; } }
+                    }
+                    self.expect_op(")")?;
+                    e = Expr::Call(f, args);
+                } else {
+                    e = Expr::Field(Box::new(e), f);
+                }
+            } else if self.at_op("[") {
+                self.i += 1;
+                let idx = self.expr()?;
+                self.expect_op("]")?;
+                e = Expr::Index(Box::new(e), Box::new(idx));
+            } else { break; }
+        }
+        Ok(e)
+    }
+
+    /// `case x of v1: s; v2, v3: s; else s end` — desugar to nested if-else on `x = v`.
+    fn parse_case(&mut self) -> Result<Stmt, String> {
+        self.i += 1; // case
+        let scrut = self.expr()?;
+        self.expect_id("of")?;
+        let mut arms: alloc::vec::Vec<(alloc::vec::Vec<Expr>, alloc::vec::Vec<Stmt>)> = alloc::vec::Vec::new();
+        let mut else_branch: alloc::vec::Vec<Stmt> = alloc::vec::Vec::new();
+        loop {
+            while self.at_op(";") { self.i += 1; }
+            if self.at_id("end") { self.i += 1; break; }
+            if self.at_id("else") {
+                self.i += 1;
+                let mut eb = alloc::vec::Vec::new();
+                loop {
+                    while self.at_op(";") { self.i += 1; }
+                    if self.at_id("end") { self.i += 1; break; }
+                    if self.peek().is_none() { return Err("pas: unterminated case else".into()); }
+                    eb.push(self.stmt()?);
+                    if self.at_op(";") { self.i += 1; }
+                }
+                else_branch = eb;
+                break;
+            }
+            // labels: v1, v2: stmt
+            let mut labels = alloc::vec::Vec::new();
+            loop {
+                labels.push(self.expr()?);
+                if self.at_op(",") { self.i += 1; } else { break; }
+            }
+            self.expect_op(":")?;
+            let stmt = self.one_stmt()?;
+            arms.push((labels, vec_or(stmt)));
+            if self.at_op(";") { self.i += 1; }
+        }
+        // fold arms into if-else
+        let mut branch = else_branch;
+        for (labels, body) in arms.into_iter().rev() {
+            let mut cond: Option<Expr> = None;
+            for l in labels {
+                let cmp = Expr::Bin(BinOp::Eq, Box::new(scrut.clone()), Box::new(l));
+                cond = Some(match cond { None => cmp, Some(c) => Expr::Bin(BinOp::Or, Box::new(c), Box::new(cmp)) });
+            }
+            if let Some(c) = cond {
+                branch = alloc::vec![Stmt::If(c, body, branch)];
+            }
+        }
+        Ok(Stmt::Block(branch))
+    }
 }
 
 fn vec_or(s: Stmt) -> Vec<Stmt> {
@@ -261,13 +453,36 @@ pub fn parse(src: &str, print: &'static str) -> Result<Ast, String> {
     let toks = tokenize(src)?;
     let mut p = P { t: toks, i: 0, print, result_var: None };
     let mut funcs = Vec::new();
+    let mut structs = Vec::new();
     loop {
         while p.at_op(";") { p.i += 1; }
         if p.peek().is_none() { break; }
-        // optional `program name;` header
+        // `program name;` — the rest is a main program: optional var/type decls then begin..end.
         if p.at_id("program") {
             p.i += 1;
             let _ = p.ident();
+            if p.at_op(";") { p.i += 1; }
+            // optional `var` section before the main begin
+            if p.at_id("var") {
+                p.i += 1;
+                while !p.at_id("begin") && p.peek().is_some() {
+                    if matches!(p.peek(), Some(Tok::Id(_))) { p.i += 1;
+                        while p.at_op(",") { p.i += 1; if matches!(p.peek(), Some(Tok::Id(_))) { p.i += 1; } } }
+                    if p.at_op(":") { p.i += 1; while !p.at_op(";") && p.peek().is_some() { p.i += 1; } }
+                    if p.at_op(";") { p.i += 1; } else { break; }
+                }
+            }
+            let body = p.compound()?;
+            // trailing `.` (program terminator)
+            if p.at_op(".") { p.i += 1; }
+            funcs.push(crate::Func { name: alloc::string::String::from("main"), tparams: alloc::vec::Vec::new(), params: alloc::vec::Vec::new(), ret: Ty::I64, body });
+            continue;
+        }
+        // `type` section: `TName = class ... end;` / `= record ... end;`
+        if p.at_id("type") { p.i += 1; continue; }
+        // `TName = class|record <members> end ;`  (TName is a type identifier)
+        if matches!(p.peek(), Some(Tok::Id(_))) && p.at_op_next_eq() {
+            if let Some(sd) = p.parse_type_decl()? { structs.push(sd); }
             if p.at_op(";") { p.i += 1; }
             continue;
         }
@@ -336,7 +551,7 @@ pub fn parse(src: &str, print: &'static str) -> Result<Ast, String> {
     if funcs.is_empty() { return Err("pas: no procedures".into()); }
     Ok(Ast {
         funcs,
-        structs: Vec::new(),
+        structs,
         memory: crate::MemoryModel::Manual,
         types: crate::TypeStrategy::WeakStatic,
         generics: crate::GenericsStrategy::Mono,

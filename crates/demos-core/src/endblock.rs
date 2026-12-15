@@ -159,6 +159,19 @@ impl P {
                 _ => {}
             }
         }
+        // declaration keyword: `local x = e` (Lua), `var/let x = e` — treat as a Let.
+        if matches!(&tok, Tok::Id(w) if w == "local" || w == "var" || w == "let" || w == "val") {
+            self.i += 1;
+            let name = match self.bump() { Some(Tok::Id(n)) => n, _ => return Err("end: decl name".into()) };
+            // optional `: Type` annotation (Julia/Elixir/Kotlin)
+            if matches!(self.peek(), Some(Tok::Op(o)) if o == ":") { self.i += 1; let _ = self.bump(); }
+            let e = if matches!(self.peek(), Some(Tok::Op(o)) if o == "=") {
+                self.i += 1;
+                self.expr()?
+            } else { Expr::Int(0) };
+            self.eat_newline();
+            return Ok(Stmt::Let(name, None, e));
+        }
         // expression statement or assignment
         let e = self.expr()?;
         // assignment if next is `=`
