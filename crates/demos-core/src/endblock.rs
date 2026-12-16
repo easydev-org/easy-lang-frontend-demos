@@ -431,7 +431,15 @@ impl P {
                     }
                     self.i = save;
                 }
-                Ok(Expr::Var(name))
+                // Postfix index `name[idx]` (and chained `a[i][j]`): Elixir access via Access.
+                let mut var = Expr::Var(name);
+                while matches!(self.peek(), Some(Tok::Op(o)) if o == "[") {
+                    self.i += 1;
+                    let idx = self.expr()?;
+                    self.expect_op("]")?;
+                    var = Expr::Index(alloc::boxed::Box::new(var), alloc::boxed::Box::new(idx));
+                }
+                Ok(var)
             }
             Some(Tok::Op(o)) if o == "[" => {
                 let mut xs = alloc::vec::Vec::new();

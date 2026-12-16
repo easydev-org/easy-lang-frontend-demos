@@ -1108,7 +1108,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 return Ok(b.coll_op(easy_lang_ir::CollOp::Slice, &[av[0], av[1], av[2]]));
             }
             // `abs(x)` -> B::Abs.
-            if target == "abs" && args.len() == 1 {
+            if target == "abs" && args.len() == 1 && !em.fns.contains_key("abs") {
                 return Ok(b.builtin(easy_lang_ir::B::Abs, &[av[0]], Ty::I64));
             }
             // `x ** y` -> B::Pow ; `x // y` -> B::FloorDiv ; 2-arg max/min -> B::Max/Min.
@@ -1118,10 +1118,11 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if target == "__floordiv" && args.len() == 2 {
                 return Ok(b.builtin(easy_lang_ir::B::FloorDiv, &[av[0], av[1]], Ty::I64));
             }
-            if target == "max" && args.len() == 2 {
+            // 2-arg max/min -> B::Max/Min, UNLESS the user declared their own `max`/`min`.
+            if target == "max" && args.len() == 2 && !em.fns.contains_key("max") {
                 return Ok(b.builtin(easy_lang_ir::B::Max, &[av[0], av[1]], Ty::I64));
             }
-            if target == "min" && args.len() == 2 {
+            if target == "min" && args.len() == 2 && !em.fns.contains_key("min") {
                 return Ok(b.builtin(easy_lang_ir::B::Min, &[av[0], av[1]], Ty::I64));
             }
             // OCaml `String.length s` -> Len.
