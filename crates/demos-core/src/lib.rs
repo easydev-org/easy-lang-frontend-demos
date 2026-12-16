@@ -833,7 +833,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 && !av.is_empty() && args.len() >= 1 {
                 let recv = av[0];
                 if (target == "add" || target == "push" || target == "append" || target == "Add"
-                    || target == "AddLast" || target == "addLast") && av.len() == 2 {
+                    || target == "push_back" || target == "pushBack" || target == "AddLast" || target == "addLast") && av.len() == 2 {
                     return Ok(b.builtin(easy_lang_ir::B::Append, &[recv, av[1]], Ty::Unit));
                 }
                 if (target == "get" || target == "Get" || target == "elementAt") && av.len() == 2 {

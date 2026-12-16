@@ -262,6 +262,35 @@ impl P {
         Ok(out)
     }
 
+    /// Parse a simple statement (declaration or assignment) WITHOUT consuming a trailing ';'
+    /// — used inside a C-style for header.
+    fn parse_simple_nosemi(&mut self) -> Result<Stmt, String> {
+        if self.at_kw("int") || self.at_kw("let") || self.at_kw("var") || self.at_kw("auto")
+            || self.at_kw("bool") || self.at_kw("float") || self.at_kw("double") || self.at_kw("const") {
+            self.i += 1;
+            let name = self.ident()?;
+            if self.at_op("=") {
+                self.i += 1;
+                let e = self.expr()?;
+                return Ok(Stmt::Let(name, None, e));
+            }
+            return Ok(Stmt::Let(name, None, Expr::Int(0)));
+        }
+        // `i = e` / `i += e` / bare increment
+        let name = self.ident()?;
+        let compound = if self.at_op("+=") { Some(BinOp::Add) } else if self.at_op("-=") { Some(BinOp::Sub) } else { None };
+        if self.at_op("=") || compound.is_some() {
+            self.i += 1;
+            let rhs = self.expr()?;
+            let rhs = match compound {
+                Some(op) => Expr::Bin(op, alloc::boxed::Box::new(Expr::Var(name.clone())), alloc::boxed::Box::new(rhs)),
+                None => rhs,
+            };
+            return Ok(Stmt::Assign(name, rhs));
+        }
+        Ok(Stmt::ExprStmt(Expr::Var(name)))
+    }
+
     fn parse_block_as_stmts(&mut self) -> Result<Vec<Stmt>, String> {
         self.eat_op("{")?;
         self.parse_block_body()
@@ -295,6 +324,36 @@ impl P {
             let e = self.expr()?;
             self.eat_op(";")?;
             return Ok(Stmt::Let(name, None, e));
+        }
+        // `vector<T> name;` / `vector<T> name = ...` / `std::vector<T> name` — a growable list.
+        // (`std::` is tokenized as `std :: vector`.)
+        {
+            let is_vec = self.at_kw("vector")
+                || (self.at_kw("std") && matches!(self.peek_n(1), Tk::Op("::"))
+                    && matches!(self.peek_n(2), Tk::Id(w) if w == "vector"));
+            if is_vec {
+                // advance past `vector`
+                while !self.at_kw("vector") && !matches!(self.peek(), Tk::Eof) { self.i += 1; }
+                self.i += 1; // vector
+                if self.at_op("<") {
+                    let mut depth = 0i32;
+                    while !matches!(self.peek(), Tk::Eof) {
+                        if self.at_op("<") { depth += 1; }
+                        else if self.at_op(">") { depth -= 1; if depth == 0 { self.i += 1; break; } }
+                        self.i += 1;
+                    }
+                }
+                let name = self.ident()?;
+                let e = if self.at_op("=") {
+                    self.i += 1;
+                    let e = self.expr()?;
+                    e
+                } else {
+                    Expr::List(Vec::new())
+                };
+                self.eat_op(";")?;
+                return Ok(Stmt::Let(name, None, e));
+            }
         }
         // `struct P p;` / `class P p;` — optional struct/class keyword, then `Type name`.
         if self.at_kw("struct") || self.at_kw("class") {
@@ -332,6 +391,44 @@ impl P {
             return Ok(Stmt::If(c, then, els));
         }
         if self.at_kw("for") {
+            // Detect C-style `for (init; cond; post)` (has a top-level ';' in the header).
+            let has_semi = {
+                let mut j = self.i + 1;
+                let mut depth = 0i32;
+                let mut found = false;
+                while j < self.t.len() {
+                    match &self.t[j] {
+                        Tk::Op("(") => depth += 1,
+                        Tk::Op(")") => { if depth == 0 { break; } depth -= 1; }
+                        Tk::Op(";") if depth == 1 => { found = true; break; }
+                        Tk::Op("{") if depth == 0 => break,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                found
+            };
+            if has_semi {
+                self.i += 1; // for
+                self.eat_op("(")?;
+                // init: `int i = 0` / `i = 0` / empty
+                let init = if self.at_op(";") {
+                    self.i += 1;
+                    Stmt::ExprStmt(Expr::Int(0))
+                } else {
+                    // reuse declaration/assignment parsing up to ';'
+                    let st = self.parse_simple_nosemi()?;
+                    self.eat_op(";")?;
+                    st
+                };
+                let cond = if self.at_op(";") { Expr::Bool(true) } else { self.expr()? };
+                self.eat_op(";")?;
+                let post = if self.at_op(")") { None } else { Some(self.parse_simple_nosemi()?) };
+                self.eat_op(")")?;
+                let mut body = self.parse_block_as_stmts()?;
+                if let Some(p) = post { body.push(p); }
+                return Ok(Stmt::Block(alloc::vec![init, Stmt::While(cond, body)]));
+            }
             // `for (T x : coll) body` — range-based for (C++11).
             self.i += 1;
             self.eat_op("(")?;
