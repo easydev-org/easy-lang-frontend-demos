@@ -825,6 +825,24 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             } else { name.clone() };
             let mut av = Vec::new();
             for a in args { av.push(emit_expr(em, b, a)?); }
+            // Generic-collection API methods (Java ArrayList<T>, C# List<T>, Kotlin MutableList):
+            // `add(v)` -> Append, `get(i)`/`get(idx)` -> ListGet, `size()` -> Len, `push`/`append`.
+            // Only when the name is NOT a user-defined function or method (so `add(40,2)` calls the
+            // user's `add`).
+            if !em.fns.contains_key(&target) && !em.methods.contains_key(&target)
+                && !av.is_empty() && args.len() >= 1 {
+                let recv = av[0];
+                if (target == "add" || target == "push" || target == "append" || target == "Add"
+                    || target == "AddLast" || target == "addLast") && av.len() == 2 {
+                    return Ok(b.builtin(easy_lang_ir::B::Append, &[recv, av[1]], Ty::Unit));
+                }
+                if (target == "get" || target == "Get" || target == "elementAt") && av.len() == 2 {
+                    return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[recv, av[1]]));
+                }
+                if (target == "size" || target == "Size" || target == "count" || target == "Count" || target == "len") && av.len() == 1 {
+                    return Ok(b.coll_op(easy_lang_ir::CollOp::Len, &[recv]));
+                }
+            }
             if target == "print" {
                 if let Some(a) = av.first() { b.print(*a); }
                 b.const_i64(0)

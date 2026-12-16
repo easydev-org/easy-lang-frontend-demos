@@ -525,6 +525,34 @@ impl P {
                 return Ok(Stmt::Let(name, dt, Expr::Int(0)));
             }
         }
+        // Generic type declaration: `ArrayList<Integer> xs = ...` / `List<T> xs;`
+        // Pattern: Id '<' ... '>' Id ('=' expr | ';')
+        if matches!(self.peek(), Tk::Id(_)) && matches!(self.peek_n(1), Tk::Op("<")) {
+            // scan to the matching '>' then expect Id name
+            let mut j = self.i + 2;
+            let mut depth = 1i32;
+            while j < self.t.len() {
+                match &self.t[j] {
+                    Tk::Op("<") => depth += 1,
+                    Tk::Op(">") => { depth -= 1; if depth == 0 { break; } }
+                    _ => {}
+                }
+                j += 1;
+            }
+            // j is at '>'; next is name
+            if matches!(self.t.get(j + 1), Some(Tk::Id(_))) {
+                let varname = match self.t.get(j + 1).cloned() { Some(Tk::Id(n)) => n, _ => unreachable!() };
+                self.i = j + 2; // past '>' and name
+                let e = if self.at_op("=") {
+                    self.i += 1;
+                    self.expr()?
+                } else {
+                    Expr::List(Vec::new())
+                };
+                self.end_stmt()?;
+                return Ok(Stmt::Let(varname, None, e));
+            }
+        }
         // `Type name = expr` / `Type name;` (user/class type declaration): two identifiers, then
         // `=` or `;`. A bare `Type name;` default-constructs (`__new_Type`), so `B b;` works.
         if let (Tk::Id(tn), Tk::Id(_)) = (self.peek().clone(), self.peek_n(1).clone()) {
@@ -1197,7 +1225,21 @@ impl P {
             Tk::Id(w) if w == "null" || w == "nil" || w == "None" => Ok(Expr::Int(0)),
             Tk::Id(w) if w == "new" => {
                 let tyn = self.ident()?;
+                // Optional generic args `new ArrayList<>()` / `new List<T>()` — skip `<...>`.
+                if self.at_op("<") {
+                    let mut depth = 0i32;
+                    while !matches!(self.peek(), Tk::Eof) {
+                        if self.at_op("<") { depth += 1; }
+                        else if self.at_op(">") { depth -= 1; if depth == 0 { self.i += 1; break; } }
+                        self.i += 1;
+                    }
+                }
                 if self.at_op("(") { self.i += 1; self.eat_op(")")?; }
+                // Common generic collections start empty (a list cell) so `.add/.get/.size` work;
+                // other `new T()` stays a struct construction.
+                if matches!(tyn.as_str(), "ArrayList"|"List"|"LinkedList"|"Vector"|"MutableList"|"Array") {
+                    return Ok(Expr::List(Vec::new()));
+                }
                 Ok(Expr::Call(alloc::format!("__new_{}", tyn), Vec::new()))
             }
             Tk::Id(w) => {
