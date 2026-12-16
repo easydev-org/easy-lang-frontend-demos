@@ -704,6 +704,32 @@ fn ref_objects(m: MemoryModel) -> bool {
 /// using only `while_loop` (i and the element are ordinary variables threaded through the loop).
 /// All class names that are `ty` itself or transitively derive from it (for exception-subtype
 /// matching: a base-typed catch also catches its subtypes).
+/// Built-in standard-exception inheritance: subtype -> direct superclass. Lets the tag-set for a
+/// `catch (RuntimeException)` also include its standard subclasses (NumberFormatException, …), so
+/// a handler named for a base standard exception catches a thrown subclass. These mirror the
+/// common Java/Kotlin/C#/Python standard hierarchy (kept minimal, non-niche).
+const STD_EXC_PARENT: &[(&str, &str)] = &[
+    ("RuntimeException", "Exception"),
+    ("IllegalStateException", "RuntimeException"),
+    ("IllegalArgumentException", "RuntimeException"),
+    ("NumberFormatException", "IllegalArgumentException"),
+    ("NullPointerException", "RuntimeException"),
+    ("IndexOutOfBoundsException", "RuntimeException"),
+    ("ArithmeticException", "RuntimeException"),
+    ("ClassCastException", "RuntimeException"),
+    ("IOException", "Exception"),
+    ("FileNotFoundException", "IOException"),
+    ("InterruptedException", "Exception"),
+    ("Error", "Throwable"),
+    ("Exception", "Throwable"),
+    ("ValueError", "Exception"),
+    ("TypeError", "Exception"),
+    ("KeyError", "Exception"),
+    ("IndexError", "Exception"),
+    ("ZeroDivisionError", "ArithmeticError"),
+    ("ArithmeticError", "Exception"),
+];
+
 fn subtype_closure(em: &Emitter, ty: &str) -> alloc::vec::Vec<String> {
     let mut out = alloc::vec![ty.to_string()];
     let mut changed = true;
@@ -715,9 +741,19 @@ fn subtype_closure(em: &Emitter, ty: &str) -> alloc::vec::Vec<String> {
                 if out.iter().any(|x| x == b) { out.push(name.clone()); changed = true; }
             }
         }
+        // standard-exception subclasses
+        for (child, parent) in STD_EXC_PARENT {
+            if out.iter().any(|x| x == name_or(parent)) && !out.iter().any(|x| x == child) {
+                out.push((*child).to_string());
+                changed = true;
+            }
+        }
     }
     out
 }
+
+/// Helper used above (kept trivial); returns the parent name as a str.
+fn name_or(s: &str) -> &str { s }
 
 fn emit_foreach(em: &Emitter, b: &mut FnBuilder, var: &str, coll: &Expr, body: &[Stmt]) -> Result<(), String> {
     let list = emit_expr(em, b, coll)?;
