@@ -180,6 +180,13 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
     let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false, no_brace_lit: false, cur_fields: Vec::new() };
     let mut ast = Ast::new().with_memory(syn.memory).with_types(syn.types).with_generics(syn.generics);
     while !matches!(p.peek(), Tk::Eof) {
+        // Java package/import declarations: `package a.b;` / `import java.util.List;` — skip the
+        // whole statement (names resolve by qualified name at emit; nothing to generate).
+        if p.at_kw("package") || p.at_kw("import") {
+            while !p.at_op(";") && !matches!(p.peek(), Tk::Eof) { p.i += 1; }
+            if p.at_op(";") { p.i += 1; }
+            continue;
+        }
         // Skip top-level class modifiers (`open class`, `abstract class`, `sealed class`, `final class`).
         while p.at_kw("open") || p.at_kw("abstract") || p.at_kw("sealed") || p.at_kw("final")
             || p.at_kw("public") || p.at_kw("private") || p.at_kw("internal") {
