@@ -532,9 +532,22 @@ impl P {
                 let name = self.ident()?;
                 let ann = if self.at_op(":") { self.i += 1; Some(self.ty()?) } else { None };
                 let dt = ann.or(decl_ty);
-                if self.at_op("=") { self.i += 1; let e = self.expr()?; self.end_stmt()?; return Ok(Stmt::Let(name, dt, e)); }
+                // First declarator.
+                let mut decls: Vec<Stmt> = Vec::new();
+                let init0 = if self.at_op("=") { self.i += 1; self.expr()? } else { Expr::Int(0) };
+                decls.push(Stmt::Let(name, dt, init0));
+                // Further declarators after a comma: `, name = expr` / `, name` (C/Java/C# style).
+                while self.at_op(",") {
+                    self.i += 1;
+                    let n2 = self.ident()?;
+                    let init = if self.at_op("=") { self.i += 1; self.expr()? } else { Expr::Int(0) };
+                    decls.push(Stmt::Let(n2, dt, init));
+                }
                 self.end_stmt()?;
-                return Ok(Stmt::Let(name, dt, Expr::Int(0)));
+                if decls.len() == 1 {
+                    return Ok(decls.pop().unwrap());
+                }
+                return Ok(Stmt::Block(decls));
             }
         }
         // Generic type declaration: `ArrayList<Integer> xs = ...` / `List<T> xs;`
