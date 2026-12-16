@@ -57,7 +57,8 @@ fn infer(e: &Expr, env: &BTreeMap<String, CT>) -> CT {
             // comparison/logical -> Bool; else unify arithmetic (Bool/Str with Int is a clash,
             // but we only flag the clearest case below; `Any` disables checks).
             match (ta, tb) {
-                (CT::Str, CT::Str) => CT::Str,
+                // String concatenation is Str when either side is a string (the other is stringified).
+                (CT::Str, _) | (_, CT::Str) => CT::Str,
                 (CT::Float, _) | (_, CT::Float) => CT::Float,
                 _ => CT::Int,
             }
