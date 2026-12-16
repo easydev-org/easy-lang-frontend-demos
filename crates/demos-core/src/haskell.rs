@@ -338,6 +338,32 @@ fn flatten_modules(src: &str) -> String {
         out.push('\n');
     }
     let mut res = out;
+    // Protect string literals: replace "..." with placeholders so the rename below can't touch
+    // words inside strings, then restore them afterwards.
+    let mut strs: alloc::vec::Vec<String> = alloc::vec::Vec::new();
+    let mut proto = String::new();
+    {
+        let bs = res.clone();
+        let bytes = bs.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'"' {
+                let st = i;
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() { i += 1; }
+                    i += 1;
+                }
+                if i < bytes.len() { i += 1; }
+                strs.push(bs[st..i].to_string());
+                proto.push_str(&alloc::format!("\u{1}{}\u{1}", strs.len() - 1));
+            } else {
+                proto.push(bytes[i] as char);
+                i += 1;
+            }
+        }
+    }
+    res = proto;
     for n in &names {
         res = res.replace(&alloc::format!("{}.", n), &alloc::format!("{}__", n.to_lowercase()));
     }
@@ -366,6 +392,10 @@ fn flatten_modules(src: &str) -> String {
                 res = out2;
             }
         }
+    }
+    // Restore protected string literals.
+    for (idx, lit) in strs.iter().enumerate() {
+        res = res.replace(&alloc::format!("\u{1}{}\u{1}", idx), lit);
     }
     res
 }
