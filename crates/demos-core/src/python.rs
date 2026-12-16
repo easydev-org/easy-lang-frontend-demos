@@ -299,6 +299,10 @@ impl P {
 
     fn simple_stmt(&mut self, toks: &[Tok]) -> Result<Stmt, String> {
         self.pos += 1;
+        // local `import x` — no-op (module funcs resolve by qualified name).
+        if matches!(toks.first(), Some(Tok::Id(w)) if w == "import" || w == "from") {
+            return Ok(Stmt::ExprStmt(Expr::Int(0)));
+        }
         // Nim/declaration: `var x = e` / `let x = e` / `const x = e` — strip the keyword.
         if let Some(Tok::Id(kw)) = toks.first() {
             if matches!(kw.as_str(), "var" | "let" | "const")
@@ -575,6 +579,12 @@ pub fn parse_dialect(src: &str, d: &'static IndentDialect) -> Result<Ast, String
     while let Some(line) = p.cur() {
         let indent = line.indent;
         let toks = line.toks.clone();
+        // `import module` / `from module import x` at top level: modules resolve by qualified
+        // name at emit; nothing to generate.
+        if matches!(toks.first(), Some(Tok::Id(w)) if w == "import" || w == "from") {
+            p.pos += 1;
+            continue;
+        }
         // `class Name:` / `class Name(Base[, ...]):` — a class declaration. Body may be `pass`,
         // methods, or fields; we record the base so exception subtype matching works.
         if matches!(toks.first(), Some(Tok::Id(n)) if n == "class") {

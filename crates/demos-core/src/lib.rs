@@ -891,6 +891,14 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     if av.len() == 2 { return Ok(b.call_ind2(fv, av[0], av[1])); }
                 }
             }
+            // `abs(x)` -> B::Abs.
+            if target == "abs" && args.len() == 1 {
+                return Ok(b.builtin(easy_lang_ir::B::Abs, &[av[0]], Ty::I64));
+            }
+            // OCaml `String.length s` -> Len.
+            if target == "String.length" && args.len() == 1 {
+                return Ok(b.coll_op(easy_lang_ir::CollOp::Len, &[av[0]]));
+            }
             // String methods on a receiver: `s.upper()` / `s.lower()`.
             if !av.is_empty() && args.len() == 1 {
                 if target == "upper" { return Ok(b.builtin(easy_lang_ir::B::Upper, &[av[0]], Ty::Str)); }
