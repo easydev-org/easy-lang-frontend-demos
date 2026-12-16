@@ -63,7 +63,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
             i += 2;
             continue;
         }
-        if "+-*/<>=(),;:.".contains(c) {
+        if "+-*/<>=(),;:.[]".contains(c) {
             out.push(Tok::Op(c.to_string()));
             i += 1;
             continue;
@@ -462,17 +462,44 @@ pub fn parse(src: &str, print: &'static str) -> Result<Ast, String> {
             p.i += 1;
             let _ = p.ident();
             if p.at_op(";") { p.i += 1; }
-            // optional `var` section before the main begin
+            // optional `var` section before the main begin. Array vars `a: array[lo..hi] of T`
+            // are initialised to a zeroed List so `a[i] := v` / `a[i]` / for-iteration work.
+            let mut prologue: Vec<Stmt> = Vec::new();
             if p.at_id("var") {
                 p.i += 1;
                 while !p.at_id("begin") && p.peek().is_some() {
-                    if matches!(p.peek(), Some(Tok::Id(_))) { p.i += 1;
-                        while p.at_op(",") { p.i += 1; if matches!(p.peek(), Some(Tok::Id(_))) { p.i += 1; } } }
-                    if p.at_op(":") { p.i += 1; while !p.at_op(";") && p.peek().is_some() { p.i += 1; } }
+                    let mut names: Vec<String> = Vec::new();
+                    while matches!(p.peek(), Some(Tok::Id(_))) {
+                        if let Some(Tok::Id(n)) = p.peek().cloned() { names.push(n); }
+                        p.i += 1;
+                        if p.at_op(",") { p.i += 1; } else { break; }
+                    }
+                    if p.at_op(":") {
+                        p.i += 1;
+                        // `array [ lo .. hi ] of T` ?
+                        if p.at_id("array") {
+                            p.i += 1;
+                            if p.at_op("[") { p.i += 1; }
+                            let lo = match p.peek().cloned() { Some(Tok::Num(n)) => { p.i += 1; n } _ => 1 };
+                            if p.at_op("..") { p.i += 1; }
+                            let hi = match p.peek().cloned() { Some(Tok::Num(n)) => { p.i += 1; n } _ => lo };
+                            while !p.at_op("]") && p.peek().is_some() { p.i += 1; }
+                            if p.at_op("]") { p.i += 1; }
+                            // `of T`
+                            while !p.at_op(";") && !p.at_id("begin") && p.peek().is_some() { p.i += 1; }
+                            let len = if hi >= lo { (hi - lo + 1) as usize } else { 0 };
+                            for n in &names {
+                                prologue.push(Stmt::Let(n.clone(), None, Expr::List(alloc::vec![Expr::Int(0); len])));
+                            }
+                        } else {
+                            while !p.at_op(";") && p.peek().is_some() { p.i += 1; }
+                        }
+                    }
                     if p.at_op(";") { p.i += 1; } else { break; }
                 }
             }
-            let body = p.compound()?;
+            let mut body = p.compound()?;
+            if !prologue.is_empty() { prologue.append(&mut body); body = prologue; }
             // trailing `.` (program terminator)
             if p.at_op(".") { p.i += 1; }
             funcs.push(crate::Func { name: alloc::string::String::from("main"), tparams: alloc::vec::Vec::new(), params: alloc::vec::Vec::new(), ret: Ty::I64, body });
