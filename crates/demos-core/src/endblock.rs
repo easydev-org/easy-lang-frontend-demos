@@ -64,6 +64,7 @@ pub struct Dialect {
 enum Tok {
     Id(String),
     Num(i64),
+    Float(f64),
     Str(String),
     Op(String),
     Newline,
@@ -93,7 +94,14 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
             c if c.is_ascii_digit() => {
                 let mut s = String::new();
                 while i < b.len() && b[i].is_ascii_digit() { s.push(b[i]); i += 1; }
-                out.push(Tok::Num(s.parse().map_err(|_| "end: int")?));
+                // Floating-point literal: digits '.' digits (but not `..` range).
+                if i + 1 < b.len() && b[i] == '.' && b[i + 1].is_ascii_digit() {
+                    s.push('.'); i += 1;
+                    while i < b.len() && b[i].is_ascii_digit() { s.push(b[i]); i += 1; }
+                    out.push(Tok::Float(s.parse().map_err(|_| "end: float")?));
+                } else {
+                    out.push(Tok::Num(s.parse().map_err(|_| "end: int")?));
+                }
             }
             c if c.is_alphabetic() || c == '_' => {
                 let mut s = String::new();
@@ -387,6 +395,7 @@ impl P {
     fn primary(&mut self) -> Result<Expr, String> {
         match self.bump() {
             Some(Tok::Num(n)) => Ok(Expr::Int(n)),
+            Some(Tok::Float(f)) => Ok(Expr::Float(f)),
             Some(Tok::Str(s)) => Ok(Expr::Str(s)),
             Some(Tok::Id(name)) => {
                 // Elixir anonymous function: `fn params -> body end` (single clause).
@@ -434,7 +443,7 @@ impl P {
                 // Ruby method call without parens `puts x` -> print
                 if is_print {
                     // treat a following expression as its argument
-                    if matches!(self.peek(), Some(Tok::Id(_)) | Some(Tok::Str(_)) | Some(Tok::Num(_))) {
+                    if matches!(self.peek(), Some(Tok::Id(_)) | Some(Tok::Str(_)) | Some(Tok::Num(_)) | Some(Tok::Float(_))) {
                         let a = self.expr()?;
                         return Ok(Expr::Call("print".to_string(), alloc::vec![a]));
                     }
