@@ -284,7 +284,100 @@ pub fn parse(src: &str) -> Result<Ast, String> {
     parse_dialect(src, &HASKELL)
 }
 
+/// Rewrite OCaml modules into flat definitions (single-file namespacing):
+///   `module M = struct` ... `end`  keeps the body but renames each inner `let f` to `M__f`;
+///   `open M` is dropped; `M.f` references become `M__f`. This lets a module's functions be
+/// called both qualified (`M.f`) and unqualified after `open M`, verified against real ocaml.
+fn flatten_modules(src: &str) -> String {
+    let mut out = String::new();
+    let mut module_stack: Vec<String> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    // (module name) -> its function names, and which modules are `open`ed.
+    let mut mod_fns: alloc::collections::BTreeMap<String, alloc::vec::Vec<String>> = alloc::collections::BTreeMap::new();
+    let mut opened: alloc::vec::Vec<String> = alloc::vec::Vec::new();
+    for raw in src.lines() {
+        let line = raw.trim();
+        if line.starts_with("module ") && line.contains("struct") {
+            let name = line["module ".len()..]
+                .split(|c: char| c.is_whitespace() || c == '=')
+                .find(|w| !w.is_empty())
+                .unwrap_or("")
+                .to_string();
+            if !name.is_empty() { names.push(name.clone()); }
+            module_stack.push(name);
+            continue;
+        }
+        if line == "end" && !module_stack.is_empty() {
+            module_stack.pop();
+            continue;
+        }
+        if line.starts_with("open ") {
+            let m = line["open ".len()..].trim().to_string();
+            opened.push(m);
+            continue;
+        }
+        let mut l = raw.to_string();
+        if let Some(m) = module_stack.last() {
+            let t = line;
+            if t.starts_with("let ") {
+                let rest = &t[4..];
+                let rest2 = rest.strip_prefix("rec ").unwrap_or(rest);
+                let name: String = rest2
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if !name.is_empty() {
+                    mod_fns.entry(m.clone()).or_default().push(name.clone());
+                    let old_head = alloc::format!("let {}", &rest[..name.len() + (rest.len() - rest2.len())]);
+                    let new_head = alloc::format!("let {}__{}", m.to_lowercase(), name);
+                    l = l.replacen(&old_head, &new_head, 1);
+                }
+            }
+        }
+        out.push_str(&l);
+        out.push('\n');
+    }
+    let mut res = out;
+    for n in &names {
+        res = res.replace(&alloc::format!("{}.", n), &alloc::format!("{}__", n.to_lowercase()));
+    }
+    // `open M` makes M's functions available unqualified: rewrite bare `f` calls to `m__f`.
+    for m in &opened {
+        if let Some(fns) = mod_fns.get(m) {
+            for f in fns {
+                // Replace whole-word `f` with `m__f` (avoid touching `m__f` or `M.f` already rewritten).
+                let prefix = alloc::format!("{}__", m.to_lowercase());
+                let mut out2 = String::new();
+                let bytes = res.as_bytes();
+                let mut i = 0;
+                while i < bytes.len() {
+                    let c = bytes[i] as char;
+                    if c.is_alphanumeric() || c == '_' {
+                        let st = i;
+                        while i < bytes.len() && ((bytes[i] as char).is_alphanumeric() || bytes[i] == b'_') { i += 1; }
+                        let word = &res[st..i];
+                        if word == f { out2.push_str(&alloc::format!("{}{}", prefix, f)); }
+                        else { out2.push_str(word); }
+                    } else {
+                        out2.push(c);
+                        i += 1;
+                    }
+                }
+                res = out2;
+            }
+        }
+    }
+    res
+}
+
 pub fn parse_dialect(src: &str, d: &'static MlDialect) -> Result<Ast, String> {
+    let owned;
+    let src = if d.def_leading == "let" && src.contains("module ") && src.contains("struct") {
+        owned = flatten_modules(src);
+        owned.as_str()
+    } else {
+        src
+    };
     let lines = lines_of(src)?;
     let mut funcs: Vec<Func> = Vec::new();
     let mut toplevel: Vec<(String, Expr)> = Vec::new();
