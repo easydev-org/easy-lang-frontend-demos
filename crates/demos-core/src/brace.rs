@@ -1271,6 +1271,14 @@ impl P {
                     }
                     self.eat_op(")")?;
                 }
+                // Java/C# array allocation: `new int[N]` / `new long[n]` -> N zero-initialised
+                // elements. Represented as a list of N zeros (a real array value on every target).
+                if self.at_op("[") {
+                    self.i += 1;
+                    let n = self.expr()?;
+                    self.eat_op("]")?;
+                    return Ok(Expr::Call(String::from("__zeros"), alloc::vec![n]));
+                }
                 // Common generic collections start empty (a list cell) so `.add/.get/.size` work;
                 // other `new T()` stays a struct construction.
                 if matches!(tyn.as_str(), "ArrayList"|"List"|"LinkedList"|"Vector"|"MutableList"|"Array") {

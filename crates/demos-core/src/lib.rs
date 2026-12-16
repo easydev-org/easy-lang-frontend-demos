@@ -314,9 +314,10 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         for m in &s.methods {
             let mut m2 = m.clone();
             m2.name = alloc::format!("{}__{}", s.name, m.name);
-            // Prepend the receiver as `this`, typed as an opaque i64 handle (record base address).
+            // Prepend the receiver as `this`. It is a REFERENCE to the object instance (Unit maps
+            // to a reference slot on typed backends: a long[]/int64[]/map handle), not an i64.
             if !m2.params.iter().any(|(n, _)| n == "this") {
-                m2.params.insert(0, (String::from("this"), Ty::I64));
+                m2.params.insert(0, (String::from("this"), Ty::Unit));
             }
             if m2.tparams.is_empty() { ordered.push(m2); } else { templates.insert(m2.name.clone(), m2); }
         }
@@ -679,7 +680,12 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
         Stmt::Throw(e) => {
             // Attach a tag so `catch (T e)` matches: a string value is its own tag; otherwise a
             // generic "Exception" tag (so a catch-all handler matches).
-            let v = emit_expr(em, b, e)?;
+            let v0 = emit_expr(em, b, e)?;
+            // The exception PAYLOAD register (`__exc`) is an i64 in the IR model. When the thrown
+            // expression is a string (e.g. `throw "X"`), the payload is not meaningful to the
+            // handler — only the TAG is — so carry 0 to keep register types consistent across
+            // backends (a string payload would make `__exc`'s declared i64 type wrong).
+            let v = if matches!(b.ty_of(v0), easy_lang_ir::Ty::Str) { b.const_i64(0) } else { v0 };
             // The tag names the thrown exception's type: a string value, a `new Type()` /
             // `Type(...)` construction, or a bare class name; else a generic "Exception".
             let tag_name: String = match e {
@@ -984,10 +990,42 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let v = emit_expr(em, b, &args[0])?;
                 return Ok(b.builtin(easy_lang_ir::B::Str, &[v], Ty::Str));
             }
-            // `len(x)` — length of a string/list/dict (CollOp::Len).
-            if name == "len" && args.len() == 1 {
+            // `len(x)` / `x.length()` / `x.size()` — length of a string/list (CollOp::Len).
+            if (name == "len" || name == "length" || name == "size") && args.len() == 1 {
                 let v = emit_expr(em, b, &args[0])?;
                 return Ok(b.coll_op(easy_lang_ir::CollOp::Len, &[v]));
+            }
+            // `__zeros(n)` — a new list of `n` zero elements (`new int[n]`). Built by a loop:
+            //   lst = []; i = 0; while i < n { lst = push(lst, 0); i++ }
+            if name == "__zeros" && args.len() == 1 {
+                let n = emit_expr(em, b, &args[0])?;
+                let lst = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                b.define("__z_lst", lst);
+                let zero = b.const_i64(0);
+                b.define("__z_i", zero);
+                let nc = n;
+                b.while_loop(
+                    |bb| {
+                        let i = bb.load("__z_i")?;
+                        let nv = bb.const_i64(0);
+                        let _ = nv;
+                        let limit = nc;
+                        Ok(bb.bin(BinOp::Lt, i, limit))
+                    },
+                    |bb| {
+                        let l = bb.load("__z_lst")?;
+                        let z = bb.const_i64(0);
+                        // push a zero: Append mutates in place and returns the list.
+                        let pushed = bb.builtin(easy_lang_ir::B::Append, &[l, z], Ty::Unit);
+                        bb.define("__z_lst", pushed);
+                        let i = bb.load("__z_i")?;
+                        let one = bb.const_i64(1);
+                        let ni = bb.bin(BinOp::Add, i, one);
+                        bb.define("__z_i", ni);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return b.load("__z_lst").map_err(|e| alloc::format!("{}", e));
             }
             // `cond ? a : b` (ternary) — lowered to `a*cond + b*(1-cond)` where `cond` is a bool (0/1).
             // Correct for numeric a,b (the common case in these demos).
