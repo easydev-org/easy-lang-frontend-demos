@@ -109,7 +109,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                 if matches!(two.as_str(), "==" | "!=" | "<=" | ">=" | "+=" | "-=" | "*=" | "/=" | "->" | "|>" | "..") {
                     out.push(Tok::Op(two)); i += 2; continue;
                 }
-                if "+-*/%<>=(),[]|:{}".contains(c) {
+                if "+-*/%<>=(),[]|:{}.".contains(c) {
                     out.push(Tok::Op(c.to_string())); i += 1; continue;
                 }
                 return Err("end: unexpected char".into());
@@ -445,6 +445,25 @@ impl P {
             Some(Tok::Op(o)) if o == "(" => {
                 let e = self.expr()?;
                 self.expect_op(")")?;
+                // `(expr).call(args)` — invoking a parenthesised function value.
+                if matches!(self.peek(), Some(Tok::Op(o)) if o == ".") {
+                    let save = self.i;
+                    self.i += 1;
+                    if matches!(self.peek(), Some(Tok::Id(m)) if m == "call") {
+                        self.i += 1;
+                        if self.expect_op("(").is_ok() {
+                            let mut args = alloc::vec::Vec::new();
+                            if !matches!(self.peek(), Some(Tok::Op(o)) if o == ")") {
+                                loop { args.push(self.expr()?); if matches!(self.peek(), Some(Tok::Op(o)) if o == ",") { self.i += 1; } else { break; } }
+                            }
+                            let _ = self.expect_op(")");
+                            // e is either FnRef(name) or Var(name)
+                            if let Expr::FnRef(nm) | Expr::Var(nm) = e { return Ok(Expr::Call(nm, args)); }
+                            return Ok(e);
+                        }
+                    }
+                    self.i = save;
+                }
                 Ok(e)
             }
             Some(Tok::Op(o)) if o == "->" => {
