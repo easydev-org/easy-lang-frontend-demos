@@ -349,6 +349,36 @@ impl P {
                 methods.push(crate::Func { name: mname, tparams: alloc::vec::Vec::new(), params, ret: Ty::I64, body });
                 continue;
             }
+            // variant-record part: `case [tag:] TagType of 0: (w: integer); 1: (h: integer);`
+            if self.at_id("case") {
+                // skip `case [tagname :] tagtype of`
+                self.i += 1;
+                while !self.at_id("of") && self.peek().is_some() { self.i += 1; }
+                if self.at_id("of") { self.i += 1; }
+                // parse variant arms: `const[: (fields)] ;`  — collect the `(fields)` groups
+                while !self.at_id("end") && self.peek().is_some() {
+                    // skip the case label up to '(' or ';'
+                    while !self.at_op("(") && !self.at_op(";") && !self.at_id("end") && self.peek().is_some() { self.i += 1; }
+                    if self.at_id("end") { break; }
+                    if self.at_op("(") {
+                        self.i += 1;
+                        // fields inside `(a, b: T; ...)` until ')'
+                        while !self.at_op(")") && self.peek().is_some() {
+                            if self.at_op(";") { self.i += 1; continue; }
+                            let mut names = alloc::vec::Vec::new();
+                            while let Some(Tok::Id(n)) = self.peek().cloned() {
+                                names.push(n); self.i += 1;
+                                if self.at_op(",") { self.i += 1; } else { break; }
+                            }
+                            if self.at_op(":") { self.i += 1; while !self.at_op(";") && !self.at_op(")") && self.peek().is_some() { self.i += 1; } }
+                            for n in names { fields.push((n, Ty::I64)); }
+                        }
+                        if self.at_op(")") { self.i += 1; }
+                    }
+                    if self.at_op(";") { self.i += 1; }
+                }
+                continue;
+            }
             // field declaration: `x, y: integer;`
             let mut names = alloc::vec::Vec::new();
             while let Some(Tok::Id(n)) = self.peek().cloned() {
@@ -462,6 +492,19 @@ pub fn parse(src: &str, print: &'static str) -> Result<Ast, String> {
             p.i += 1;
             let _ = p.ident();
             if p.at_op(";") { p.i += 1; }
+            // optional `type` section (before var): parse record/class type decls.
+            if p.at_id("type") {
+                p.i += 1;
+                while !p.at_id("var") && !p.at_id("begin") && p.peek().is_some() {
+                    if p.at_op(";") { p.i += 1; continue; }
+                    if matches!(p.peek(), Some(Tok::Id(_))) && p.at_op_next_eq() {
+                        if let Some(sd) = p.parse_type_decl()? { structs.push(sd); }
+                        if p.at_op(";") { p.i += 1; }
+                    } else {
+                        p.i += 1;
+                    }
+                }
+            }
             // optional `var` section before the main begin. Array vars `a: array[lo..hi] of T`
             // are initialised to a zeroed List so `a[i] := v` / `a[i]` / for-iteration work.
             let mut prologue: Vec<Stmt> = Vec::new();
@@ -490,6 +533,18 @@ pub fn parse(src: &str, print: &'static str) -> Result<Ast, String> {
                             let len = if hi >= lo { (hi - lo + 1) as usize } else { 0 };
                             for n in &names {
                                 prologue.push(Stmt::Let(n.clone(), None, Expr::List(alloc::vec![Expr::Int(0); len])));
+                            }
+                        } else if let Some(Tok::Id(tyname)) = p.peek().cloned() {
+                            p.i += 1;
+                            let is_record = structs.iter().any(|sd| sd.name.eq_ignore_ascii_case(&tyname));
+                            let is_builtin = matches!(tyname.to_ascii_lowercase().as_str(),
+                                "integer"|"int"|"longint"|"shortint"|"byte"|"word"|"cardinal"
+                                |"real"|"double"|"single"|"boolean"|"char"|"string"|"ansistring");
+                            while !p.at_op(";") && p.peek().is_some() { p.i += 1; }
+                            if is_record && !is_builtin {
+                                for n in &names {
+                                    prologue.push(Stmt::Let(n.clone(), None, Expr::Call(alloc::format!("__new_{}", tyname), alloc::vec::Vec::new())));
+                                }
                             }
                         } else {
                             while !p.at_op(";") && p.peek().is_some() { p.i += 1; }

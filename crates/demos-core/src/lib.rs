@@ -849,7 +849,8 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &av));
             }
             if target == "print" {
-                if let Some(a) = av.first() { b.print(*a); }
+                // Multiple arguments: print each in order (Pascal writeln(a, b) etc.).
+                for a in &av { b.print(*a); }
                 b.const_i64(0)
             } else if target == "send" && av.len() >= 2 {
                 // BEAM-style actor messaging: `send(tag, value)` -> SendMsg (mailbox enqueue).
