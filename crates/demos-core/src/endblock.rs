@@ -121,7 +121,7 @@ impl P {
             self.skip_newlines();
             let Some(tok) = self.peek() else { break };
             if let Tok::Id(w) = tok {
-                if w == self.d.end_kw || w == self.d.else_kw || w == self.d.elif_kw { break; }
+                if w == self.d.end_kw || w == self.d.else_kw || w == self.d.elif_kw || w == "rescue" { break; }
             }
             // a new `def`/`function` at statement level is actually a top-level function only in the
             // outer parse; inside a block it's unsupported.
@@ -150,6 +150,29 @@ impl P {
                 x if x == self.d.if_kw => return self.if_stmt(),
                 x if x == self.d.while_kw => return self.while_stmt(),
                 x if x == self.d.for_kw => return self.for_stmt(),
+                "begin" => {
+                    // Crystal/Ruby `begin ... rescue e ... end` -> Stmt::Try.
+                    self.i += 1;
+                    let body = self.block()?;
+                    let mut cvar: Option<String> = None;
+                    let mut handler: Vec<Stmt> = Vec::new();
+                    self.skip_newlines();
+                    if self.at_id("rescue") {
+                        self.i += 1;
+                        if matches!(self.peek(), Some(Tok::Id(_))) { if let Some(Tok::Id(n)) = self.peek().cloned() { cvar = Some(n); self.i += 1; } }
+                        self.skip_newlines();
+                        handler = self.block()?;
+                    }
+                    self.expect_end()?;
+                    self.eat_newline();
+                    return Ok(Stmt::Try(body, cvar, None, handler, alloc::vec::Vec::new()));
+                }
+                "raise" => {
+                    self.i += 1;
+                    let e = self.expr()?;
+                    self.eat_newline();
+                    return Ok(Stmt::Throw(e));
+                }
                 x if x == self.d.ret_kw => {
                     self.i += 1;
                     let e = self.expr()?;
