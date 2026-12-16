@@ -179,7 +179,7 @@ impl<'a> Ex<'a> {
         // Juxtaposition continues on a literal, name, constructor, or a parenthesised group — but
         // NOT on the layout keywords `then`/`else`/`in`/`of`, which delimit an expression.
         match self.peek() {
-            Some(Tok::Id(w)) if matches!(w.as_str(), "then" | "else" | "in" | "of" | "where" | "do") => false,
+            Some(Tok::Id(w)) if matches!(w.as_str(), "then" | "else" | "in" | "of" | "where" | "do" | "with") => false,
             Some(Tok::Num(_)) | Some(Tok::Str(_)) | Some(Tok::Id(_))
             | Some(Tok::Con(_)) | Some(Tok::LParen) => true,
             _ => false,
@@ -198,6 +198,60 @@ impl<'a> Ex<'a> {
                 if matches!(self.peek(), Some(Tok::Id(w)) if w == "else") { self.i += 1; }
                 let b = self.expr()?;
                 Ok(Expr::Call(alloc::string::String::from("__ternary"), alloc::vec![cond, a, b]))
+            }
+            // OCaml `try e with P1 -> e1 | P2 -> e2` — an expression-level handler.
+            Some(Tok::Id(name)) if name == "try" => {
+                let body = self.expr()?;
+                if !matches!(self.peek(), Some(Tok::Id(w)) if w == "with") {
+                    return Err("hs: expected `with` after try body".into());
+                }
+                self.i += 1;
+                let mut arms: Vec<(String, Option<String>, Expr)> = Vec::new();
+                loop {
+                    // Pattern: a constructor/identifier name, optionally followed by a binder.
+                    let pat = match self.bump() {
+                        Some(Tok::Con(c)) => c,
+                        Some(Tok::Id(n)) => n,
+                        _ => return Err("hs: bad try-with pattern".into()),
+                    };
+                    // Optional binder: `Pattern x` -> the next token is an identifier before `->`.
+                    let mut binder = None;
+                    if let Some(Tok::Id(v)) = self.peek().cloned() {
+                        // Only if the token after it is the arrow (so it's a binder, not a call).
+                        self.i += 1;
+                        if matches!(self.peek(), Some(Tok::Arrow)) {
+                            binder = Some(v);
+                        } else {
+                            self.i -= 1;
+                        }
+                    }
+                    if matches!(self.peek(), Some(Tok::Arrow)) { self.i += 1; }
+                    let handler = self.expr()?;
+                    arms.push((pat, binder, handler));
+                    // A `|` starts the next arm — but `|` is also our Pipe token used for
+                    // alternatives; only consume it if another arm really follows.
+                    if matches!(self.peek(), Some(Tok::Pipe)) {
+                        // Peek: a valid arm starts with a Con or Id followed eventually by `->`.
+                        self.i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                Ok(Expr::TryWith(alloc::boxed::Box::new(body), arms))
+            }
+            // OCaml `raise E` — raise exception `E` (optionally `raise (E arg)`).
+            Some(Tok::Id(name)) if name == "raise" => {
+                let tag = match self.bump() {
+                    Some(Tok::Con(c)) => c,
+                    Some(Tok::Id(n)) => n,
+                    Some(Tok::LParen) => match self.bump() {
+                        Some(Tok::Con(c)) => c,
+                        Some(Tok::Id(n)) => n,
+                        _ => return Err("hs: bad raise".into()),
+                    },
+                    _ => return Err("hs: bad raise".into()),
+                };
+                Ok(Expr::Raise(tag))
             }
             Some(Tok::Id(name)) => {
                 if self.prints.contains(&name.as_str()) {

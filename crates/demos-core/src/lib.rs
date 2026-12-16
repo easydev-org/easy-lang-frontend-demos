@@ -59,6 +59,12 @@ pub enum Expr {
     Field(Box<Expr>, String),
     /// A first-class reference to a named function (`apply(sq, x)`), lowered to a closure value.
     FnRef(String),
+    /// `try body with P1 [x] -> h1 | P2 -> h2` (OCaml) — an EXPRESSION-level exception handler.
+    /// When `body` raises an exception whose tag matches an arm's pattern head, the arm runs with
+    /// the payload bound to its optional variable; otherwise the exception propagates.
+    TryWith(Box<Expr>, Vec<(String, Option<String>, Expr)>),
+    /// `raise E` (OCaml) / `throw` in expression position: an exception with tag `tag`.
+    Raise(String),
 }
 
 #[derive(Clone, Debug)]
@@ -680,6 +686,10 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
                 Expr::Str(t) => t.clone(),
                 Expr::Call(n, _) if n.starts_with("__new_") => n["__new_".len()..].to_string(),
                 Expr::Call(n, _) if em.structs.contains_key(n) => n.clone(),
+                // Standard-class constructor call `throw ValueError()` -> tag = class name.
+                Expr::Call(n, _) if is_std_class(n) => n.clone(),
+                // A bare capitalised (or known-standard) name is itself the tag.
+                Expr::Var(n) if is_std_class(n) || n.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) => n.clone(),
                 _ => String::from("Exception"),
             };
             let tag = b.const_str(&tag_name);
@@ -771,6 +781,26 @@ fn subtype_closure(em: &Emitter, ty: &str) -> alloc::vec::Vec<String> {
 /// Helper used above (kept trivial); returns the parent name as a str.
 fn name_or(s: &str) -> &str { s }
 
+/// True for a standard library class name we know how to construct (the standard exception
+/// hierarchy plus a few ubiquitous runtime types). Lets `new IllegalArgumentException()` work
+/// without a user declaration, and `throw ValueError()` carry the right tag.
+fn is_std_class(name: &str) -> bool {
+    matches!(
+        name,
+        "Exception" | "RuntimeException" | "Throwable" | "Error"
+            | "IllegalArgumentException" | "IllegalStateException" | "NullPointerException"
+            | "NumberFormatException" | "IndexOutOfBoundsException" | "ArithmeticException"
+            | "ClassCastException" | "UnsupportedOperationException" | "NoSuchElementException"
+            | "ConcurrentModificationException" | "SecurityException"
+            | "IOException" | "FileNotFoundException" | "InterruptedException"
+            | "OutOfMemoryError" | "StackOverflowError" | "ArrayIndexOutOfBoundsException"
+            | "ValueError" | "TypeError" | "KeyError" | "IndexError" | "ZeroDivisionError"
+            | "ArithmeticError" | "LookupError" | "RuntimeError" | "StopIteration"
+            | "AttributeError" | "NotImplementedError" | "OSError" | "IOError" | "EOFError"
+            | "Object" | "String" | "Integer" | "Long" | "Double" | "Boolean" | "Character"
+    )
+}
+
 fn emit_foreach(em: &Emitter, b: &mut FnBuilder, var: &str, coll: &Expr, body: &[Stmt]) -> Result<(), String> {
     let list = emit_expr(em, b, coll)?;
     let n = b.coll_op(easy_lang_ir::CollOp::Len, &[list]);
@@ -797,6 +827,113 @@ fn emit_foreach(em: &Emitter, b: &mut FnBuilder, var: &str, coll: &Expr, body: &
             Ok(())
         },
     ).map_err(|e| alloc::format!("{}", e))
+}
+
+    /// Lower `try body with P0 [x] -> h0 | P1 -> h1 …` as nested `try`/`catch`.
+    ///
+    /// An exception is tested against the FIRST arm before later ones, and an unmatched exception
+    /// is rethrown to the *enclosing* try. So arm 0 must be the INNERMOST try: `chain(0) = try {
+    /// body } catch P0`, `chain(i) = try { chain(i-1) } catch Pi`. A body raise hits P0's catch;
+    /// if its tag does not match it rethrows to `chain(1)`'s catch (P1), and so on.
+    fn emit_try_with(
+        em: &Emitter,
+        b: &mut FnBuilder,
+        body: &Expr,
+        arms: &[(String, Option<String>, Expr)],
+        res: &str,
+        _i: usize,
+    ) -> Result<(), String> {
+        use easy_lang_ir::SsaError;
+        // One `try_pending` covering ALL arms: the catch tag set is every arm's tag, and after a
+        // match we dispatch on the actual exception tag to the right handler. This avoids nesting
+        // pending checks (which would each capture the flag at different points).
+        let res_body = String::from(res);
+        let res_arm = String::from(res);
+        let body_c = body.clone();
+        let arms_c = arms.to_vec();
+        let mut tagregs = Vec::new();
+        for (tag, _, _) in arms {
+            let r = b.const_str(tag);
+            tagregs.push(r);
+        }
+        b.try_pending(
+            |bb| {
+                let v = emit_expr(em, bb, &body_c)?;
+                bb.define(&res_body, v);
+                Ok(())
+            },
+            &tagregs,
+            |bb, exc| {
+                // Dispatch: compare the handler's tag against each arm and run the first match.
+                // Build nested if-else on string equality via `B` is unavailable, so use the
+                // `__exc_tag_dispatch` helper that emits a compare chain and returns the arm index.
+                emit_arm_dispatch(em, bb, &arms_c, exc, &res_arm).map_err(SsaError::Msg)
+            },
+            |_bb| Ok(()),
+        )
+        .map_err(|e| alloc::format!("{}", e))
+    }
+
+/// Inside a `try_pending` catch handler, route to the arm whose tag equals the pending tag.
+/// The catch already verified the tag is one of the arm tags, so a linear compare chain runs the
+/// matching handler (first match wins) and binds its optional variable to `exc`.
+fn emit_arm_dispatch(
+    em: &Emitter,
+    b: &mut FnBuilder,
+    arms: &[(String, Option<String>, Expr)],
+    exc: u32,
+    res: &str,
+) -> Result<(), String> {
+    use easy_lang_ir::SsaError;
+    // The catch block carries the exception tag as `__etag` (set by try_pending).
+    let etag = b.load("__etag").map_err(|e| alloc::format!("{}", e))?;
+    // Build handlers as closures over indices.
+    let arms_c = arms.to_vec();
+    let res_c = String::from(res);
+    let mut run_arm = |bb: &mut FnBuilder, idx: usize| -> Result<(), SsaError> {
+        let (_, var, handler) = &arms_c[idx];
+        if let Some(n) = var { bb.define(n, exc); }
+        let v = emit_expr(em, bb, handler)?;
+        bb.define(&res_c, v);
+        Ok(())
+    };
+    // Recursively: if etag == arms[idx].tag { run idx } else { try idx+1 }.
+    fn go(
+        em: &Emitter,
+        b: &mut FnBuilder,
+        arms: &[(String, Option<String>, Expr)],
+        exc: u32,
+        res: &str,
+        etag: u32,
+        idx: usize,
+    ) -> Result<(), SsaError> {
+        if idx + 1 >= arms.len() {
+            // Last arm (tags were pre-verified to match one of them).
+            let (_, var, handler) = &arms[idx];
+            if let Some(n) = var { b.define(n, exc); }
+            let v = emit_expr(em, b, handler).map_err(SsaError::Msg)?;
+            b.define(res, v);
+            return Ok(());
+        }
+        let (tag, _, _) = &arms[idx];
+        let tr = b.const_str(tag);
+        let eq = b.bin(BinOp::Eq, etag, tr);
+        let arms_v = arms.to_vec();
+        let res_v = String::from(res);
+        b.if_else(
+            eq,
+            |bb| {
+                let (_, var, handler) = &arms_v[idx];
+                if let Some(n) = var { bb.define(n, exc); }
+                let v = emit_expr(em, bb, handler).map_err(SsaError::Msg)?;
+                bb.define(&res_v, v);
+                Ok(())
+            },
+            |bb| go(em, bb, &arms_v, exc, &res_v, etag, idx + 1),
+        )
+    }
+    let _ = &mut run_arm;
+    go(em, b, arms, exc, res, etag, 0).map_err(|e| alloc::format!("{}", e))
 }
 
 fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
@@ -826,6 +963,21 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             Some(&fi) => b.make_closure(fi, &[]),
             None => return Err(alloc::format!("demo: unknown function ref `{}`", name)),
         },
+        // Expression-position `raise E`: throw with tag E (terminates the current block), then
+        // yield a placeholder for the unreachable continuation.
+        Expr::Raise(tag) => {
+            let zero = b.const_i64(0);
+            let t = b.const_str(tag);
+            b.throw_tagged(zero, t).map_err(|e| alloc::format!("{}", e))?;
+            zero
+        }
+        Expr::TryWith(body, arms) => {
+            let res_name = alloc::format!("__tw{}", b.block_count());
+            let seed = b.const_i64(0);
+            b.define(&res_name, seed);
+            emit_try_with(em, b, body, arms, &res_name, arms.len() - 1)?;
+            b.load(&res_name).map_err(|e| alloc::format!("{}", e))?
+        }
         Expr::Call(name, args) => {
             // `str(x)` — stringify a value (template-string interpolation).
             if name == "str" && args.len() == 1 {
@@ -863,6 +1015,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         _ if ref_objects(em.memory) => { let ns: Vec<&str> = sd.fields.iter().map(|(n,_)| n.as_str()).collect(); let o = b.new_obj(&ns); for (n,_) in &sd.fields { b.obj_set(o, n, zero); } o }
                         _ => b.new_rec(&field_refs),
                     });
+                }
+                // A standard exception (`new IllegalArgumentException()`) or another known
+                // standard class: construct a fieldless object tagged with its class name, so
+                // `throw new X()` carries tag "X" and `catch (Base b)` matches via the hierarchy.
+                if is_std_class(tyname) {
+                    return Ok(b.new_obj(&[]));
                 }
                 return Err(alloc::format!("demo: unknown type `{}`", tyname));
             }
@@ -915,6 +1073,19 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if target == "abs" && args.len() == 1 {
                 return Ok(b.builtin(easy_lang_ir::B::Abs, &[av[0]], Ty::I64));
             }
+            // `x ** y` -> B::Pow ; `x // y` -> B::FloorDiv ; 2-arg max/min -> B::Max/Min.
+            if target == "__pow" && args.len() == 2 {
+                return Ok(b.builtin(easy_lang_ir::B::Pow, &[av[0], av[1]], Ty::I64));
+            }
+            if target == "__floordiv" && args.len() == 2 {
+                return Ok(b.builtin(easy_lang_ir::B::FloorDiv, &[av[0], av[1]], Ty::I64));
+            }
+            if target == "max" && args.len() == 2 {
+                return Ok(b.builtin(easy_lang_ir::B::Max, &[av[0], av[1]], Ty::I64));
+            }
+            if target == "min" && args.len() == 2 {
+                return Ok(b.builtin(easy_lang_ir::B::Min, &[av[0], av[1]], Ty::I64));
+            }
             // OCaml `String.length s` -> Len.
             if target == "String.length" && args.len() == 1 {
                 return Ok(b.coll_op(easy_lang_ir::CollOp::Len, &[av[0]]));
@@ -923,6 +1094,11 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if !av.is_empty() && args.len() == 1 {
                 if target == "upper" { return Ok(b.builtin(easy_lang_ir::B::Upper, &[av[0]], Ty::Str)); }
                 if target == "lower" { return Ok(b.builtin(easy_lang_ir::B::Lower, &[av[0]], Ty::Str)); }
+            }
+            // A call to a standard class name (`ValueError()`, `RuntimeException("x")`) is a
+            // construction: a fieldless object tagged with that class (tag drives catch matching).
+            if is_std_class(&target) && !em.fns.contains_key(&target) && !em.methods.contains_key(&target) {
+                return Ok(b.new_obj(&[]));
             }
             if target == "print" {
                 // Multiple arguments: print each in order (Pascal writeln(a, b) etc.).

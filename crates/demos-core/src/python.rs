@@ -411,20 +411,45 @@ impl<'a> EP<'a> {
         Ok(l)
     }
     fn muldiv(&mut self) -> Result<Expr, String> {
-        let mut l = self.unary()?;
+        let mut l = self.factor()?;
         loop {
             let op = match self.peek() { Some(Tok::Op(o)) if matches!(o.as_str(), "*" | "/" | "%" | "//") => o.clone(), _ => break };
             self.i += 1;
-            let r = self.unary()?;
-            let b = match op.as_str() { "*" => BinOp::Mul, "%" => BinOp::Mod, _ => BinOp::Div };
-            l = Expr::Bin(b, Box::new(l), Box::new(r));
+            let r = self.factor()?;
+            // `//` is FLOOR division (Python/Nim), distinct from true `/`; `%` is modulo.
+            if op == "//" {
+                l = Expr::Call("__floordiv".into(), alloc::vec![l, r]);
+            } else {
+                let b = match op.as_str() { "*" => BinOp::Mul, "%" => BinOp::Mod, _ => BinOp::Div };
+                l = Expr::Bin(b, Box::new(l), Box::new(r));
+            }
         }
         Ok(l)
     }
-    fn unary(&mut self) -> Result<Expr, String> {
-        if let Some(Tok::Op(o)) = self.peek() {
-            if o == "-" { self.i += 1; return Ok(Expr::Neg(Box::new(self.unary()?))); }
+
+    /// Python's `factor`: a run of unary `+`/`-` in front of a `power`. Because the operand of
+    /// unary minus is itself a `factor`, `-2 ** 2` parses as `-(2 ** 2) == -4`, matching Python.
+    fn factor(&mut self) -> Result<Expr, String> {
+        if let Some(Tok::Op(o)) = self.peek().cloned() {
+            if o == "-" { self.i += 1; return Ok(Expr::Neg(Box::new(self.factor()?))); }
+            if o == "+" { self.i += 1; return self.factor(); }
         }
+        self.power()
+    }
+
+    /// `power: postfix ['**' factor]` — right-associative exponentiation.
+    fn power(&mut self) -> Result<Expr, String> {
+        let base = self.postfix()?;
+        if matches!(self.peek(), Some(Tok::Op(o)) if o == "**") {
+            self.i += 1;
+            let exp = self.factor()?;
+            return Ok(Expr::Call("__pow".into(), alloc::vec![base, exp]));
+        }
+        Ok(base)
+    }
+
+    /// A primary followed by any number of `[i]` index and `.name(args)` method suffixes.
+    fn postfix(&mut self) -> Result<Expr, String> {
         let mut e = self.primary()?;
         loop {
             // postfix index: `e[i]`
@@ -459,6 +484,7 @@ impl<'a> EP<'a> {
         }
         Ok(e)
     }
+
     fn primary(&mut self) -> Result<Expr, String> {
         match self.bump() {
             Some(Tok::Num(n)) => Ok(Expr::Int(*n)),

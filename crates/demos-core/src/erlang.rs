@@ -127,16 +127,58 @@ impl P {
                     if self.at_op("=") {
                         self.i += 1;
                         let src = self.expr()?;
+                        // A bit string is the pair `[value, bit_length]` (value is a big-endian
+                        // packed integer). Extract each field by its compile-time bit offset.
                         out.push(Stmt::Let("__bits".to_string(), None, src));
-                        // each pattern field: Name[:W] -> __bits[i]; Name/binary -> __bits[i..]
-                        for (i, (name, w)) in binds.iter().enumerate() {
+                        out.push(Stmt::Let(
+                            "__btot".to_string(),
+                            None,
+                            Expr::Index(Box::new(Expr::Var("__bits".into())), Box::new(Expr::Int(1))),
+                        ));
+                        let mut off: i64 = 0;
+                        for (name, w) in binds.iter() {
+                            let bv = || Expr::Index(Box::new(Expr::Var("__bits".into())), Box::new(Expr::Int(0)));
                             if *w == 0 {
-                                // trailing sub-binary: rest of the list from index i
-                                let rest = Expr::Call("__slice".into(), alloc::vec![Expr::Var("__bits".into()), Expr::Int(i as i64), Expr::Int(-1)]);
-                                out.push(Stmt::Let(name.clone(), None, rest));
+                                // Trailing sub-binary: low `rem` bits, rem = total - offset.
+                                let rem = Expr::Bin(
+                                    BinOp::Sub,
+                                    Box::new(Expr::Var("__btot".into())),
+                                    Box::new(Expr::Int(off)),
+                                );
+                                let mask = Expr::Bin(
+                                    BinOp::Sub,
+                                    Box::new(Expr::Bin(
+                                        BinOp::Shl,
+                                        Box::new(Expr::Int(1)),
+                                        Box::new(rem.clone()),
+                                    )),
+                                    Box::new(Expr::Int(1)),
+                                );
+                                let packed = Expr::List(alloc::vec![
+                                    Expr::Bin(BinOp::BitAnd, Box::new(bv()), Box::new(mask)),
+                                    rem,
+                                ]);
+                                out.push(Stmt::Let(name.clone(), None, packed));
                             } else {
-                                let idx = Expr::Index(Box::new(Expr::Var("__bits".into())), Box::new(Expr::Int(i as i64)));
-                                out.push(Stmt::Let(name.clone(), None, idx));
+                                // field value = (value >> (total - off - w)) & ((1<<w)-1)
+                                let shift = Expr::Bin(
+                                    BinOp::Sub,
+                                    Box::new(Expr::Var("__btot".into())),
+                                    Box::new(Expr::Int(off + *w)),
+                                );
+                                let shift = Expr::Bin(
+                                    BinOp::Shr,
+                                    Box::new(bv()),
+                                    Box::new(shift),
+                                );
+                                let maskv = if *w >= 62 { i64::MAX } else { (1i64 << *w) - 1 };
+                                let val = Expr::Bin(
+                                    BinOp::BitAnd,
+                                    Box::new(shift),
+                                    Box::new(Expr::Int(maskv)),
+                                );
+                                out.push(Stmt::Let(name.clone(), None, val));
+                                off += *w;
                             }
                         }
                         if self.at_op(",") { self.i += 1; continue; }
@@ -231,11 +273,28 @@ impl P {
                 if self.at_op(",") { self.i += 1; } else { break; }
             }
             self.expect_op(">>")?;
-            // Represent a bit string as a LENGTH-CARRYING list of byte values (one element per
-            // 8-bit field). This gives the value real length metadata so `<<A:8, Rest/binary>>`
-            // can match the remaining sub-binary.
-            let elems: Vec<Expr> = parts.into_iter().map(|(e, _w)| e).collect();
-            return Ok(Expr::List(elems));
+            // Represent a bit string as `[value, bit_length]`: a big-endian packed integer plus
+            // its exact bit width. This is bit-accurate for ANY field width (not just whole
+            // bytes), so `<<1000:16>>` followed by `<<A:8,B:8>>` yields 3 and 232 exactly as real
+            // Erlang does, and `<<A:4,B:4>>` splits nibbles correctly.
+            let mut acc: Option<(Expr, i64)> = None;
+            for (e, w) in parts.into_iter() {
+                let maskv = if w >= 62 { i64::MAX } else { (1i64 << w) - 1 };
+                let masked = Expr::Bin(BinOp::BitAnd, Box::new(e), Box::new(Expr::Int(maskv)));
+                acc = Some(match acc {
+                    None => (masked, w),
+                    Some((v0, l0)) => (
+                        Expr::Bin(
+                            BinOp::BitOr,
+                            Box::new(Expr::Bin(BinOp::Shl, Box::new(v0), Box::new(Expr::Int(w)))),
+                            Box::new(masked),
+                        ),
+                        l0 + w,
+                    ),
+                });
+            }
+            let (val, len) = acc.unwrap_or((Expr::Int(0), 0));
+            return Ok(Expr::List(alloc::vec![val, Expr::Int(len)]));
         }
         match self.bump() {
             Some(Tok::Num(n)) => Ok(Expr::Int(n)),

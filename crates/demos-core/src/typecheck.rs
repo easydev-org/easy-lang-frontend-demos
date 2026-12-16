@@ -46,6 +46,11 @@ fn infer(e: &Expr, env: &BTreeMap<String, CT>) -> CT {
         Expr::Bool(_) => CT::Bool,
         Expr::Str(_) => CT::Str,
         Expr::FnRef(_) => CT::Any,
+        // `raise E` diverges (value type is irrelevant); `try…with` yields its last arm's type.
+        Expr::Raise(_) => CT::Any,
+        Expr::TryWith(body, arms) => {
+            if let Some((_, _, last)) = arms.last() { infer(last, env) } else { infer(body, env) }
+        }
         Expr::Var(n) => env.get(n).copied().unwrap_or(CT::Any),
         Expr::Bin(_, a, b) => {
             let ta = infer(a, env); let tb = infer(b, env);

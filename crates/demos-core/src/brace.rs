@@ -1259,7 +1259,18 @@ impl P {
                         self.i += 1;
                     }
                 }
-                if self.at_op("(") { self.i += 1; self.eat_op(")")?; }
+                if self.at_op("(") {
+                    self.i += 1;
+                    // Skip constructor ARGUMENTS (`new RuntimeException("x")`); a fieldless
+                    // construct ignores them, but they must still parse.
+                    let mut depth = 0i32;
+                    while !matches!(self.peek(), Tk::Eof) {
+                        if self.at_op("(") { depth += 1; }
+                        else if self.at_op(")") { if depth == 0 { break; } depth -= 1; }
+                        self.i += 1;
+                    }
+                    self.eat_op(")")?;
+                }
                 // Common generic collections start empty (a list cell) so `.add/.get/.size` work;
                 // other `new T()` stays a struct construction.
                 if matches!(tyn.as_str(), "ArrayList"|"List"|"LinkedList"|"Vector"|"MutableList"|"Array") {
