@@ -216,6 +216,35 @@ impl P {
             self.eat_newline();
             return Ok(Stmt::Let(name, None, e));
         }
+        // Crystal/Ruby block iteration: `xs.each { |x| body }` (or `xs.each do |x| .. end`).
+        if let Tok::Id(n) = tok.clone() {
+            if let Some(recv) = n.strip_suffix(".each") {
+                let save = self.i;
+                self.i += 1;
+                if matches!(self.peek(), Some(Tok::Op(o)) if o == "{") {
+                    self.i += 1;
+                    // optional `|x|` block param
+                    let mut var = String::from("_");
+                    if matches!(self.peek(), Some(Tok::Op(o)) if o == "|") {
+                        self.i += 1;
+                        if let Some(Tok::Id(pn)) = self.peek().cloned() { var = pn; self.i += 1; }
+                        while !matches!(self.peek(), Some(Tok::Op(o)) if o == "|") && self.peek().is_some() { self.i += 1; }
+                        if matches!(self.peek(), Some(Tok::Op(o)) if o == "|") { self.i += 1; }
+                    }
+                    let mut body: alloc::vec::Vec<Stmt> = alloc::vec::Vec::new();
+                    loop {
+                        self.skip_newlines();
+                        if matches!(self.peek(), Some(Tok::Op(o)) if o == "}") { self.i += 1; break; }
+                        if self.peek().is_none() { return Err("end: unterminated block".into()); }
+                        if matches!(self.peek(), Some(Tok::Op(o)) if o == ";") { self.i += 1; continue; }
+                        body.push(self.stmt()?);
+                    }
+                    self.eat_newline();
+                    return Ok(Stmt::ForEach(var, Expr::Var(recv.to_string()), body));
+                }
+                self.i = save;
+            }
+        }
         // expression statement or assignment
         let e = self.expr()?;
         // assignment if next is `=`
@@ -403,6 +432,15 @@ impl P {
                     self.i = save;
                 }
                 Ok(Expr::Var(name))
+            }
+            Some(Tok::Op(o)) if o == "[" => {
+                let mut xs = alloc::vec::Vec::new();
+                while !matches!(self.peek(), Some(Tok::Op(o)) if o == "]") {
+                    xs.push(self.expr()?);
+                    if matches!(self.peek(), Some(Tok::Op(o)) if o == ",") { self.i += 1; } else { break; }
+                }
+                self.expect_op("]")?;
+                Ok(Expr::List(xs))
             }
             Some(Tok::Op(o)) if o == "(" => {
                 let e = self.expr()?;
