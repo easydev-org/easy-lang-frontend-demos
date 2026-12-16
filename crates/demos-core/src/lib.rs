@@ -941,6 +941,11 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
 
 fn clone_stmts(s: &[Stmt]) -> Vec<Stmt> { s.to_vec() }
 
+/// The declared return type of function `fi` (Unit if it returns a reference/aggregate).
+fn ret_ty_of(em: &Emitter, fi: u16) -> Ty {
+    em.funcs.get(fi as usize).map(|f| f.ret).unwrap_or(Ty::I64)
+}
+
 /// Best-effort element type of a list value: a literal's first element, or the tracked type of a
 /// dict/list map field. Returns Ty::Str only when we can see a string element; else Ty::I64.
 /// Whether an expression is a 32-bit `int` (a declared-int variable or integer literals/ops).
@@ -1451,7 +1456,8 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     b.apply(fv, &av)
                 }
             } else if let Some(&fi) = em.fns.get(&target) {
-                b.call(fi, &av, Ty::I64)
+                let rt = ret_ty_of(em, fi);
+                b.call(fi, &av, rt)
             } else if em.methods.contains_key(&target) {
                 // An implicit call `m()` inside a method body means `this.m()` — inject the receiver.
                 let implicit_this = args.is_empty();
@@ -1473,7 +1479,8 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     Some(owner) => {
                         let mangled = alloc::format!("{}__{}", owner, target);
                         if let Some(&fi) = em.fns.get(&mangled) {
-                            b.call(fi, &av, Ty::I64)
+                            let rt = ret_ty_of(em, fi);
+                            b.call(fi, &av, rt)
                         } else {
                             return Err(alloc::format!("demo: unknown method `{}.{}`", owner, target));
                         }
