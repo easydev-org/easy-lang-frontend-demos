@@ -16,6 +16,23 @@ use alloc::vec::Vec;
 use crate::{Ast, BinOp, Expr, Func, Stmt, Ty};
 
 /// Per-language surface knobs for the `end`-block family.
+/// Crystal/Ruby/Julia/Elixir: the last expression of a body (and of each `if` branch) is the
+/// function's value. Convert a trailing `ExprStmt` into `Return`, recursing into `If` arms.
+fn implicit_return_body(body: &mut alloc::vec::Vec<Stmt>) {
+    // Recurse into If branches first so `if ...; 2; elsif ...; 1; else; 0; end` yields return 2/1/0.
+    for st in body.iter_mut() {
+        if let Stmt::If(_, then, els) = st {
+            implicit_return_body(then);
+            implicit_return_body(els);
+        }
+    }
+    if matches!(body.last(), Some(Stmt::ExprStmt(_))) {
+        if let Some(Stmt::ExprStmt(e)) = body.pop() {
+            body.push(Stmt::Return(e));
+        }
+    }
+}
+
 pub struct Dialect {
     /// `def` (Ruby/Elixir), `function` (Lua/Julia).
     pub fn_kw: &'static str,
@@ -39,6 +56,8 @@ pub struct Dialect {
     pub print: &'static str,
     /// Does the language use `&` for "block/closure" or a pipe for chaining? (Elixir `|>`).
     pub pipe: bool,
+    /// Crystal/Ruby/Julia: the last expression of a function (and each branch) is its value.
+    pub implicit_return: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -412,7 +431,8 @@ pub fn parse(src: &str, d: &'static Dialect) -> Result<Ast, String> {
             }
         }
         p.eat_newline();
-        let body = p.block()?;
+        let mut body = p.block()?;
+        if d.implicit_return { implicit_return_body(&mut body); }
         p.expect_end()?;
         p.funcs.push(Func { name, tparams: Vec::new(), params, ret: Ty::I64, body });
     }
@@ -430,23 +450,23 @@ pub fn parse(src: &str, d: &'static Dialect) -> Result<Ast, String> {
 
 pub static RUBY: Dialect = Dialect {
     fn_kw: "def", if_kw: "if", elif_kw: "elsif", else_kw: "else", end_kw: "end",
-    while_kw: "while", for_kw: "for", for_in: "in", ret_kw: "return", print: "puts", pipe: false,
+    while_kw: "while", for_kw: "for", for_in: "in", ret_kw: "return", print: "puts", pipe: false, implicit_return: true,
 };
 pub static LUA: Dialect = Dialect {
     fn_kw: "function", if_kw: "if", elif_kw: "elseif", else_kw: "else", end_kw: "end",
-    while_kw: "while", for_kw: "for", for_in: "=", ret_kw: "return", print: "print", pipe: false,
+    while_kw: "while", for_kw: "for", for_in: "=", ret_kw: "return", print: "print", pipe: false, implicit_return: true,
 };
 pub static JULIA: Dialect = Dialect {
     fn_kw: "function", if_kw: "if", elif_kw: "elseif", else_kw: "else", end_kw: "end",
-    while_kw: "while", for_kw: "for", for_in: "in", ret_kw: "return", print: "println", pipe: false,
+    while_kw: "while", for_kw: "for", for_in: "in", ret_kw: "return", print: "println", pipe: false, implicit_return: true,
 };
 pub static CRYSTAL: Dialect = Dialect {
     fn_kw: "def", if_kw: "if", elif_kw: "elsif", else_kw: "else", end_kw: "end",
-    while_kw: "while", for_kw: "for", for_in: "in", ret_kw: "return", print: "puts", pipe: false,
+    while_kw: "while", for_kw: "for", for_in: "in", ret_kw: "return", print: "puts", pipe: false, implicit_return: true,
 };
 pub static ELIXIR: Dialect = Dialect {
     fn_kw: "def", if_kw: "if", elif_kw: "elseif", else_kw: "else", end_kw: "end",
-    while_kw: "while", for_kw: "for", for_in: "in", ret_kw: "return", print: "IO.puts", pipe: true,
+    while_kw: "while", for_kw: "for", for_in: "in", ret_kw: "return", print: "IO.puts", pipe: true, implicit_return: true,
 };
 
 #[cfg(test)]
