@@ -1160,6 +1160,20 @@ impl P {
         let mut e = self.primary()?;
         loop {
             if self.at_op(".") || self.at_op("->") || self.at_op("::") {
+                // PHP-style string concatenation `$a . $b`: in a dynamic/weak language a bare `.`
+                // between operands (not a `.method(` call) is concatenation -> Bin(Add).
+                if self.at_op(".") && self.syn.memory == MemoryModel::Dynamic {
+                    let save = self.i;
+                    self.i += 1;
+                    // If this is a `.method(` call, keep field/method handling; else concat.
+                    let is_call = matches!(self.peek(), Tk::Id(_)) && matches!(self.peek_n(1), Tk::Op("("));
+                    if !is_call {
+                        let rhs = self.unary()?;
+                        e = Expr::Bin(BinOp::Add, Box::new(e), Box::new(rhs));
+                        continue;
+                    }
+                    self.i = save;
+                }
                 self.i += 1;
                 let f = self.ident()?;
                 // Detect a print builtin written as a dotted path, e.g. `console.log`,
