@@ -83,6 +83,7 @@ impl P {
     fn peek(&self) -> Option<&Tok> { self.t.get(self.i) }
     fn at_op(&self, s: &str) -> bool { matches!(self.peek(), Some(Tok::Op(x)) if x == s) }
     fn at_atom(&self, s: &str) -> bool { matches!(self.peek(), Some(Tok::Atom(x)) if x == s) }
+    fn peek_n(&self, n: usize) -> Option<&Tok> { self.t.get(self.i + n) }
     fn bump(&mut self) -> Option<Tok> { let r = self.t.get(self.i).cloned(); self.i += 1; r }
     fn expect_op(&mut self, s: &str) -> Result<(), String> {
         if self.at_op(s) { self.i += 1; Ok(()) } else { Err("erl: expected op".into()) }
@@ -91,26 +92,74 @@ impl P {
     /// A comma-sequenced expression list used as a function body: all but last are statements, the
     /// last is the return value.
     fn body(&mut self) -> Result<Vec<Stmt>, String> {
-        let mut exprs = Vec::new();
+        let mut out: Vec<Stmt> = Vec::new();
         loop {
-            exprs.push(self.expr()?);
-            if self.at_op(",") { self.i += 1; continue; }
-            break;
-        }
-        let mut out = Vec::new();
-        let n = exprs.len();
-        for (k, e) in exprs.into_iter().enumerate() {
-            if k + 1 == n {
-                // tail: a print call is a statement; otherwise return the value
-                if matches!(&e, Expr::Call(fname, _) if fname == "print") {
-                    out.push(Stmt::ExprStmt(e));
-                    out.push(Stmt::Return(Expr::Int(0)));
-                } else {
-                    out.push(Stmt::Return(e));
+            // Try a binding `Pattern = expr`:
+            //   `X = e`            -> Let X = e
+            //   `<<A:8, B:8>> = e` -> unpack e into A, B (big-endian), as a group of Let
+            if self.at_op("<<") {
+                // binary pattern match
+                let save = self.i;
+                self.i += 1; // <<
+                let mut binds: Vec<(String, i64)> = Vec::new();
+                let mut ok = true;
+                while !self.at_op(">>") && self.peek().is_some() {
+                    let name = match self.peek().cloned() { Some(Tok::Id(n)) => n, _ => { ok = false; break; } };
+                    self.i += 1;
+                    let w = if self.at_op(":") { self.i += 1; match self.bump() { Some(Tok::Num(n)) => n, _ => 8 } } else { 8 };
+                    binds.push((name, w));
+                    if self.at_op(",") { self.i += 1; } else { break; }
                 }
-            } else {
-                out.push(Stmt::ExprStmt(e));
+                if ok && self.at_op(">>") {
+                    self.i += 1;
+                    if self.at_op("=") {
+                        self.i += 1;
+                        let src = self.expr()?;
+                        // assign a temp then extract each field
+                        out.push(Stmt::Let("__bits".to_string(), None, src));
+                        let total: i64 = binds.iter().map(|(_, w)| *w).sum();
+                        let mut off = total; // from most-significant field
+                        for (name, w) in &binds {
+                            off -= *w;
+                            // field = (__bits >> off) & ((1<<w)-1)
+                            let shifted = if off > 0 {
+                                Expr::Bin(BinOp::Div, Box::new(Expr::Var("__bits".into())), Box::new(Expr::Int(1i64 << off)))
+                            } else { Expr::Var("__bits".into()) };
+                            let mask = Expr::Int((1i64 << *w) - 1);
+                            let field = Expr::Bin(BinOp::Mod, Box::new(shifted), Box::new(Expr::Int(1i64 << *w)));
+                            let _ = mask;
+                            out.push(Stmt::Let(name.clone(), None, field));
+                        }
+                        if self.at_op(",") { self.i += 1; continue; }
+                        break;
+                    }
+                }
+                self.i = save; // not a binary-match binding; fall through to expression
             }
+            // simple `var = expr` binding
+            if let Some(Tok::Id(v)) = self.peek().cloned() {
+                if matches!(self.peek_n(1), Some(Tok::Op(o)) if o == "=") {
+                    self.i += 2;
+                    let e = self.expr()?;
+                    out.push(Stmt::Let(v, None, e));
+                    if self.at_op(",") { self.i += 1; continue; }
+                    break;
+                }
+            }
+            let e = self.expr()?;
+            if self.at_op(",") {
+                out.push(Stmt::ExprStmt(e));
+                self.i += 1;
+                continue;
+            }
+            // tail expression: print -> statement; else return value
+            if matches!(&e, Expr::Call(fname, _) if fname == "print") {
+                out.push(Stmt::ExprStmt(e));
+                out.push(Stmt::Return(Expr::Int(0)));
+            } else {
+                out.push(Stmt::Return(e));
+            }
+            break;
         }
         Ok(out)
     }
