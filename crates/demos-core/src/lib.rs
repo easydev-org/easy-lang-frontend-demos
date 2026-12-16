@@ -594,13 +594,23 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
             record_var_class(em, n, e);
             // Track the element type of a list-valued variable so `arr[i]` is typed correctly.
             if let Expr::List(xs) = e {
-                if matches!(xs.first(), Some(Expr::Str(_))) { em.list_elem.borrow_mut().insert(n.clone(), Ty::Str); }
+                let et = match xs.first() {
+                    Some(Expr::Str(_)) => Some(Ty::Str),
+                    Some(Expr::List(_)) => Some(Ty::Unit),
+                    _ => None,
+                };
+                if let Some(t) = et { em.list_elem.borrow_mut().insert(n.clone(), t); }
             }
         }
         Stmt::Assign(n, e) => {
             let v = emit_expr(em, b, e)?; b.define(n, v); record_var_class(em, n, e);
             if let Expr::List(xs) = e {
-                if matches!(xs.first(), Some(Expr::Str(_))) { em.list_elem.borrow_mut().insert(n.clone(), Ty::Str); }
+                let et = match xs.first() {
+                    Some(Expr::Str(_)) => Some(Ty::Str),
+                    Some(Expr::List(_)) => Some(Ty::Unit),
+                    _ => None,
+                };
+                if let Some(t) = et { em.list_elem.borrow_mut().insert(n.clone(), t); }
             }
         }
         Stmt::ExprStmt(e) => { let _ = emit_expr(em, b, e)?; }
@@ -726,6 +736,8 @@ fn list_elem_ty(em: &Emitter, e: &Expr) -> Ty {
     match e {
         Expr::List(xs) => match xs.first() {
             Some(Expr::Str(_)) => Ty::Str,
+            // A list whose elements are themselves lists (`int[][]`) yields a reference (Unit).
+            Some(Expr::List(_)) => Ty::Unit,
             _ => Ty::I64,
         },
         Expr::Var(n) => em.list_elem.borrow().get(n).copied().unwrap_or(Ty::I64),
