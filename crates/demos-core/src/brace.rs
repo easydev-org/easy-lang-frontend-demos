@@ -154,6 +154,7 @@ fn tokenize(src: &str) -> Result<Vec<Tk>, String> {
             match &b[i..i + 2] {
                 b"==" => Some("=="), b"!=" => Some("!="), b"<=" => Some("<="), b">=" => Some(">="),
                 b"&&" => Some("&&"), b"||" => Some("||"), b"+=" => Some("+="), b"-=" => Some("-="),
+                b"++" => Some("++"), b"--" => Some("--"), b"*=" => Some("*="), b"/=" => Some("/="),
                 b"->" => Some("->"), b"=>" => Some("=>"), b"<-" => Some("<-"), b"::" => Some("::"), b".." => Some(".."),
                 b":=" => Some(":="),
                 _ => None,
@@ -716,7 +717,10 @@ impl P {
         }
         // expression / assignment
         let e = self.expr()?;
-        let compound = if self.at_op("+=") { Some(BinOp::Add) } else if self.at_op("-=") { Some(BinOp::Sub) } else { None };
+        let compound = if self.at_op("+=") { Some(BinOp::Add) }
+            else if self.at_op("-=") { Some(BinOp::Sub) }
+            else if self.at_op("*=") { Some(BinOp::Mul) }
+            else if self.at_op("/=") { Some(BinOp::Div) } else { None };
         if self.at_op("=") || compound.is_some() {
             self.i += 1;
             let rhs0 = self.expr()?;
@@ -727,6 +731,24 @@ impl P {
                 Expr::Field(b, f) => Stmt::FieldAssign(*b, f, rhs),
                 Expr::Index(a, i) => Stmt::IndexAssign(*a, *i, rhs),
                 _ => return Err("demo: bad assignment target".to_string()),
+            });
+        }
+        // Postfix increment/decrement as a statement: `x++` / `x--` -> x = x ± 1.
+        if self.at_op("++") || self.at_op("--") {
+            let op = if self.at_op("++") { BinOp::Add } else { BinOp::Sub };
+            self.i += 1;
+            self.end_stmt()?;
+            let one = || Box::new(Expr::Int(1));
+            return Ok(match e {
+                Expr::Var(n) => {
+                    let read = Expr::Var(n.clone());
+                    Stmt::Assign(n, Expr::Bin(op, Box::new(read), one()))
+                }
+                Expr::Field(b, f) => {
+                    let read = Expr::Field(b.clone(), f.clone());
+                    Stmt::FieldAssign(*b, f, Expr::Bin(op, Box::new(read), one()))
+                }
+                _ => return Err("demo: bad ++ target".to_string()),
             });
         }
         self.end_stmt()?;
