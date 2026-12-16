@@ -1356,6 +1356,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 if target == "upper" { return Ok(b.builtin(easy_lang_ir::B::Upper, &[av[0]], Ty::Str)); }
                 if target == "lower" { return Ok(b.builtin(easy_lang_ir::B::Lower, &[av[0]], Ty::Str)); }
             }
+            // `a.equals(b)` (Java) / `a.Equals(b)` (C#) -> string equality.
+            if (target == "equals" || target == "Equals") && av.len() == 2 {
+                return Ok(b.bin(easy_lang_ir::BinOp::Eq, av[0], av[1]));
+            }
             // A call to a standard class name (`ValueError()`, `RuntimeException("x")`) is a
             // construction: a fieldless object tagged with that class (tag drives catch matching).
             if is_std_class(&target) && !em.fns.contains_key(&target) && !em.methods.contains_key(&target) {
