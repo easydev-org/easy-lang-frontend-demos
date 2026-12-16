@@ -6,7 +6,7 @@ use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 
-use crate::{Ast, Expr, Func, Stmt, Ty, TypeStrategy};
+use crate::{Ast, BinOp, Expr, Func, Stmt, Ty, TypeStrategy};
 
 /// Coarse static type used for checking (maps to the IR `Ty` family).
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -53,7 +53,11 @@ fn infer(e: &Expr, env: &BTreeMap<String, CT>) -> CT {
             if let Some((_, _, last)) = arms.last() { infer(last, env) } else { infer(body, env) }
         }
         Expr::Var(n) => env.get(n).copied().unwrap_or(CT::Any),
-        Expr::Bin(_, a, b) => {
+        Expr::Bin(op, a, b) => {
+            // Comparisons and logical operators yield a Bool.
+            if op.is_compare() || matches!(op, BinOp::And | BinOp::Or) {
+                return CT::Bool;
+            }
             let ta = infer(a, env); let tb = infer(b, env);
             // comparison/logical -> Bool; else unify arithmetic (Bool/Str with Int is a clash,
             // but we only flag the clearest case below; `Any` disables checks).
