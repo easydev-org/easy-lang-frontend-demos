@@ -328,6 +328,14 @@ impl P {
                 // `name: Type` or `Type name` or bare `name`
                 let save = self.i;
                 let first = self.ident()?;
+                // `int[]` array type: a type keyword followed by `[` means this is `Type[] name`.
+                if is_type_keyword(&first) && self.at_op("[") {
+                    let mut t = Ty::I64;
+                    while self.at_op("[") { self.i += 1; if self.at_op("]") { self.i += 1; } t = Ty::Unit; }
+                    let n = self.ident()?;
+                    ps.push((n, t));
+                    if self.at_op(",") { self.i += 1; continue; } else { break; }
+                }
                 let (pn, pt) = if self.at_op(":") {
                     // `name: Type`
                     self.i += 1; let t = self.ty()?; (first, t)
@@ -336,8 +344,11 @@ impl P {
                     // (Go). Disambiguate by whether the FIRST token is a known type keyword.
                     let first_is_type = is_type_keyword(&first);
                     if first_is_type {
-                        // `Type name`
-                        self.i -= 1; let t = self.ty()?; let n = self.ident()?; (n, t)
+                        // `Type name` — consume an optional `[]` (array type) after the type.
+                        // An array-typed parameter is a list reference (Ty::Unit), not a scalar.
+                        self.i -= 1; let mut t = self.ty()?;
+                        while self.at_op("[") { self.i += 1; if self.at_op("]") { self.i += 1; } t = Ty::Unit; }
+                        let n = self.ident()?; (n, t)
                     } else {
                         // `name Type` (Go): consume the type, name stays.
                         let t = self.ty()?; (first, t)
@@ -524,10 +535,11 @@ impl P {
             if self.syn.is_decl_kw(w) {
                 // Is the keyword a TYPE keyword (int/bool/...) or a generic one (let/var/val)? For a
                 // type keyword, granularly record the declared type; otherwise it is inferred.
-                let decl_ty = type_of_keyword(w);
+                let mut decl_ty = type_of_keyword(w);
                 self.i += 1;
-                // C/Java array type: `int[] a` — consume `[]` after the type keyword.
-                while self.at_op("[") { self.i += 1; if self.at_op("]") { self.i += 1; } }
+                // C/Java array type: `int[] a` — consume `[]` after the type keyword. An array
+                // local holds a list reference, so its type is Unit (a reference), not a scalar.
+                while self.at_op("[") { self.i += 1; if self.at_op("]") { self.i += 1; } decl_ty = Some(Ty::Unit); }
                 // `let x: int = ...` optional type annotation
                 let name = self.ident()?;
                 let ann = if self.at_op(":") { self.i += 1; Some(self.ty()?) } else { None };
