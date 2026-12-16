@@ -485,6 +485,20 @@ impl P {
             }
             if self.at_op(";") { self.i += 1; continue; }
             if self.at_op("}") { break; }
+            // Constructor: `ClassName(params) { body }` — a bare identifier (not a type keyword)
+            // immediately followed by `(`, named after the class.
+            if matches!(self.peek(), Tk::Id(w) if w.as_str() == name.as_str() && !is_type_keyword(w))
+                && matches!(self.peek_n(1), Tk::Op(o) if &**o == "(") {
+                self.i += 1; // class name
+                let (params, _ret) = self.parse_sig()?;
+                self.eat_op("{")?;
+                let prev: alloc::vec::Vec<String> = core::mem::replace(&mut self.cur_fields, fields.iter().map(|(n, _t): &(String, Ty)| n.clone()).collect());
+                let body = self.parse_block_body()?;
+                self.cur_fields = prev;
+                // Stored as a method named `__ctor` (distinct from fields/methods).
+                methods.push(Func { name: String::from("__ctor"), tparams: Vec::new(), params, ret: Ty::Unit, body });
+                continue;
+            }
             // member: Type name ( `(` => method, else field )
             let save = self.i;
             let mt = self.ty()?;
@@ -1379,15 +1393,20 @@ impl P {
                         self.i += 1;
                     }
                 }
+                let mut ctor_args: alloc::vec::Vec<Expr> = alloc::vec::Vec::new();
                 if self.at_op("(") {
                     self.i += 1;
-                    // Skip constructor ARGUMENTS (`new RuntimeException("x")`); a fieldless
-                    // construct ignores them, but they must still parse.
+                    // Read constructor arguments (kept so `new T(9)` can call T's constructor; a
+                    // fieldless construct ignores them).
                     let mut depth = 0i32;
-                    while !matches!(self.peek(), Tk::Eof) {
-                        if self.at_op("(") { depth += 1; }
-                        else if self.at_op(")") { if depth == 0 { break; } depth -= 1; }
-                        self.i += 1;
+                    loop {
+                        if matches!(self.peek(), Tk::Eof) { break; }
+                        if self.at_op("(") { depth += 1; self.i += 1; continue; }
+                        if self.at_op(")") { if depth == 0 { break; } depth -= 1; self.i += 1; continue; }
+                        if depth == 0 {
+                            ctor_args.push(self.expr()?);
+                            if self.at_op(",") { self.i += 1; }
+                        } else { self.i += 1; }
                     }
                     self.eat_op(")")?;
                 }
@@ -1404,7 +1423,7 @@ impl P {
                 if matches!(tyn.as_str(), "ArrayList"|"List"|"LinkedList"|"Vector"|"MutableList"|"Array") {
                     return Ok(Expr::List(Vec::new()));
                 }
-                Ok(Expr::Call(alloc::format!("__new_{}", tyn), Vec::new()))
+                Ok(Expr::Call(alloc::format!("__new_{}", tyn), ctor_args))
             }
             Tk::Id(w) => {
                 // Generic construction in expression position: `ArrayList<Int>()` / `List<T>()`.

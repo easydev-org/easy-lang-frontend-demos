@@ -1330,10 +1330,20 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     // build NewRec with all-zero fields
                     let field_refs: Vec<(&str, u32)> = sd.fields.iter().map(|(n, _)| (n.as_str(), zero)).collect();
                     for (n, _) in &sd.fields { let _ = n; }
-                    return Ok(match em.memory {
+                    let obj = match em.memory {
                         _ if ref_objects(em.memory) => { let ns: Vec<&str> = sd.fields.iter().map(|(n,_)| n.as_str()).collect(); let o = b.new_obj(&ns); for (n,_) in &sd.fields { b.obj_set(o, n, zero); } o }
                         _ => b.new_rec(&field_refs),
-                    });
+                    };
+                    // If the class declares a constructor, allocate then call `T__ctor(obj, args…)`.
+                    let ctor_name = alloc::format!("{}____ctor", tyname);
+                    if em.fns.contains_key(&ctor_name) {
+                        let mut av = alloc::vec![obj];
+                        for a in args { av.push(emit_expr(em, b, a)?); }
+                        let fi = em.fns[&ctor_name];
+                        let rt = ret_ty_of(em, fi);
+                        b.call(fi, &av, rt);
+                    }
+                    return Ok(obj);
                 }
                 // A standard exception (`new IllegalArgumentException()`) or another known
                 // standard class: construct a fieldless object tagged with its class name, so
