@@ -65,6 +65,12 @@ pub enum Expr {
     TryWith(Box<Expr>, Vec<(String, Option<String>, Expr)>),
     /// `raise E` (OCaml) / `throw` in expression position: an exception with tag `tag`.
     Raise(String),
+    /// A lambda / anonymous function: `(params) -> body` / `(params) => body` / `fn(params) { body }`.
+    /// Lifted to its own top-level function (captures become leading params) during emit.
+    Lambda(Vec<String>, Vec<Stmt>),
+    /// Post-lift: a reference to a lifted lambda function `name` that captures `caps` (variable
+    /// names in the enclosing scope). Emitted as a closure value.
+    ClosureRef(String, Vec<String>),
 }
 
 #[derive(Clone, Debug)]
@@ -352,6 +358,29 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     }
 
     // Emit every function.
+    // Lift lambdas: each `Expr::Lambda` becomes a top-level function `__lambda_N` whose leading
+    // params are its captured free variables; the lambda expression becomes a `ClosureRef`.
+    {
+        let mut lifted: Vec<Func> = Vec::new();
+        let mut counter = 0usize;
+        // Repeat until no new lambdas appear (a lifted lambda may itself contain lambdas).
+        loop {
+            let mut changed = false;
+            let mut idx = 0;
+            while idx < ordered.len() {
+                let mut f = ordered[idx].clone();
+                let mut body = core::mem::take(&mut f.body);
+                lift_lambdas_in_stmts(&mut body, &mut lifted, &mut counter, &mut changed);
+                f.body = body;
+                ordered[idx] = f;
+                idx += 1;
+            }
+            if !lifted.is_empty() {
+                ordered.append(&mut lifted);
+            }
+            if !changed { break; }
+        }
+    }
     for (i, f) in ordered.iter().enumerate() { em.fns.insert(f.name.clone(), i as u16); }
     let mut pb = ProgramBuilder::new();
     for f in &ordered {
@@ -360,6 +389,119 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     }
     // Program entry must be `main`; ProgramBuilder::build reorders so funcs[0] is `main`.
     pb.build()
+}
+
+
+/// Free variables of a lambda body: names used but not bound inside (params/locals) — these are
+/// the captures. Approximation: any `Expr::Var(n)` in the body not in the local-bound set and not
+/// a known function name.
+fn lambda_free_vars(params: &[String], body: &[Stmt], fns: &mut Vec<String>) {
+    let mut bound: alloc::collections::BTreeSet<String> = params.iter().cloned().collect();
+    collect_bound(body, &mut bound);
+    let mut used: alloc::collections::BTreeSet<String> = alloc::collections::BTreeSet::new();
+    for st in body { collect_used(st, &mut used); }
+    for u in used {
+        if !bound.contains(&u) && !fns.contains(&u) { fns.push(u); }
+    }
+}
+
+fn collect_bound(body: &[Stmt], bound: &mut alloc::collections::BTreeSet<String>) {
+    for s in body {
+        match s {
+            Stmt::Let(n, _, _) | Stmt::ForEach(n, _, _) => { bound.insert(n.clone()); }
+            Stmt::Assign(n, _) => { bound.insert(n.clone()); }
+            Stmt::If(_, t, e) => { collect_bound(t, bound); collect_bound(e, bound); }
+            Stmt::While(_, b) | Stmt::Block(b) => collect_bound(b, bound),
+            Stmt::Try(t, cv, _, h, fin) => {
+                collect_bound(t, bound); collect_bound(h, bound); collect_bound(fin, bound);
+                if let Some(v) = cv { bound.insert(v.clone()); }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_used(st: &Stmt, used: &mut alloc::collections::BTreeSet<String>) {
+    match st {
+        Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e)
+        | Stmt::Throw(e) => collect_used_expr(e, used),
+        Stmt::IndexAssign(a, i, v) => { collect_used_expr(a, used); collect_used_expr(i, used); collect_used_expr(v, used); }
+        Stmt::FieldAssign(a, _, v) => { collect_used_expr(a, used); collect_used_expr(v, used); }
+        Stmt::If(c, t, e) => { collect_used_expr(c, used); for x in t { collect_used(x, used); } for x in e { collect_used(x, used); } }
+        Stmt::While(c, b) => { collect_used_expr(c, used); for x in b { collect_used(x, used); } }
+        Stmt::Block(b) => for x in b { collect_used(x, used); },
+        Stmt::Try(t, _, _, h, fin) => { for x in t { collect_used(x, used); } for x in h { collect_used(x, used); } for x in fin { collect_used(x, used); } }
+        Stmt::ForEach(_, c, b) => { collect_used_expr(c, used); for x in b { collect_used(x, used); } }
+        Stmt::Break | Stmt::Continue => {}
+    }
+}
+
+fn collect_used_expr(e: &Expr, used: &mut alloc::collections::BTreeSet<String>) {
+    match e {
+        Expr::Var(n) => { used.insert(n.clone()); }
+        Expr::Bin(_, a, b) => { collect_used_expr(a, used); collect_used_expr(b, used); }
+        Expr::Neg(a) | Expr::Not(a) => collect_used_expr(a, used),
+        Expr::Call(_, a) => for x in a { collect_used_expr(x, used); },
+        Expr::Index(a, b) => { collect_used_expr(a, used); collect_used_expr(b, used); }
+        Expr::Record(fs) => for (_, v) in fs { collect_used_expr(v, used); },
+        Expr::Dict(kv) => for (k, v) in kv { collect_used_expr(k, used); collect_used_expr(v, used); },
+        Expr::List(xs) => for x in xs { collect_used_expr(x, used); },
+        Expr::Field(a, _) => collect_used_expr(a, used),
+        Expr::Lambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_) => {}
+        Expr::TryWith(b, arms) => { collect_used_expr(b, used); for (_, _, h) in arms { collect_used_expr(h, used); } }
+        _ => {}
+    }
+}
+
+/// Replace every `Expr::Lambda` in a statement with a `ClosureRef` to a freshly lifted function.
+fn lift_lambdas_in_stmts(stmts: &mut Vec<Stmt>, lifted: &mut Vec<Func>, counter: &mut usize, changed: &mut bool) {
+    for s in stmts.iter_mut() {
+        match s {
+            Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => lift_lambdas_in_expr(e, lifted, counter, changed),
+            Stmt::IndexAssign(a, i, v) => { lift_lambdas_in_expr(a, lifted, counter, changed); lift_lambdas_in_expr(i, lifted, counter, changed); lift_lambdas_in_expr(v, lifted, counter, changed); }
+            Stmt::FieldAssign(a, _, v) => { lift_lambdas_in_expr(a, lifted, counter, changed); lift_lambdas_in_expr(v, lifted, counter, changed); }
+            Stmt::If(c, t, e) => { lift_lambdas_in_expr(c, lifted, counter, changed); lift_lambdas_in_stmts(t, lifted, counter, changed); lift_lambdas_in_stmts(e, lifted, counter, changed); }
+            Stmt::While(c, b) => { lift_lambdas_in_expr(c, lifted, counter, changed); lift_lambdas_in_stmts(b, lifted, counter, changed); }
+            Stmt::Block(b) => lift_lambdas_in_stmts(b, lifted, counter, changed),
+            Stmt::Try(t, _, _, h, fin) => { lift_lambdas_in_stmts(t, lifted, counter, changed); lift_lambdas_in_stmts(h, lifted, counter, changed); lift_lambdas_in_stmts(fin, lifted, counter, changed); }
+            Stmt::ForEach(_, c, b) => { lift_lambdas_in_expr(c, lifted, counter, changed); lift_lambdas_in_stmts(b, lifted, counter, changed); }
+            Stmt::Break | Stmt::Continue => {}
+        }
+    }
+}
+
+fn lift_lambdas_in_expr(e: &mut Expr, lifted: &mut Vec<Func>, counter: &mut usize, changed: &mut bool) {
+    // Recurse into children first.
+    match e {
+        Expr::Bin(_, a, b) => { lift_lambdas_in_expr(a, lifted, counter, changed); lift_lambdas_in_expr(b, lifted, counter, changed); }
+        Expr::Neg(a) | Expr::Not(a) => lift_lambdas_in_expr(a, lifted, counter, changed),
+        Expr::Call(_, a) => for x in a { lift_lambdas_in_expr(x, lifted, counter, changed); },
+        Expr::Index(a, b) => { lift_lambdas_in_expr(a, lifted, counter, changed); lift_lambdas_in_expr(b, lifted, counter, changed); }
+        Expr::Record(fs) => for (_, v) in fs { lift_lambdas_in_expr(v, lifted, counter, changed); },
+        Expr::Dict(kv) => for (k, v) in kv { lift_lambdas_in_expr(k, lifted, counter, changed); lift_lambdas_in_expr(v, lifted, counter, changed); },
+        Expr::List(xs) => for x in xs { lift_lambdas_in_expr(x, lifted, counter, changed); },
+        Expr::Field(a, _) => lift_lambdas_in_expr(a, lifted, counter, changed),
+        Expr::TryWith(b, arms) => { lift_lambdas_in_expr(b, lifted, counter, changed); for (_, _, h) in arms { lift_lambdas_in_expr(h, lifted, counter, changed); } }
+        _ => {}
+    }
+    // Then, if this node itself is a lambda, lift it.
+    if let Expr::Lambda(params, body) = e {
+        let name = alloc::format!("__lambda_{}", *counter);
+        *counter += 1;
+        let mut caps: Vec<String> = Vec::new();
+        // Known function names should not be treated as captures; approximate with the emit-time
+        // set (we only have `lifted` names here, which is fine — user functions resolve by name at
+        // emit and a bare name that's a function becomes a closure value, not a capture).
+        lambda_free_vars(params, body, &mut caps);
+        // Lift: params = caps (as i64) then lambda params (as i64); body = lambda body.
+        let mut lp: Vec<(String, Ty)> = caps.iter().map(|c| (c.clone(), Ty::I64)).collect();
+        for p in params { lp.push((p.clone(), Ty::I64)); }
+        let lf = Func { name: name.clone(), tparams: Vec::new(), params: lp, ret: Ty::I64, body: body.clone() };
+        *changed = true;
+        // Also lift lambdas nested inside this lambda's body (so they get indices too).
+        lifted.push(lf);
+        *e = Expr::ClosureRef(name, caps);
+    }
 }
 
 fn mangle(name: &str, targs: &[String]) -> String {
@@ -430,6 +572,8 @@ fn walk_expr_for_calls(e: &Expr, f: &mut impl FnMut(&str, &[Expr])) {
         Expr::Dict(kvs) => for (k, v) in kvs { walk_expr_for_calls(k, f); walk_expr_for_calls(v, f); },
         Expr::List(xs) => for x in xs { walk_expr_for_calls(x, f); },
         Expr::Field(a, _) => walk_expr_for_calls(a, f),
+        Expr::Lambda(_, body) => for st in body { walk_stmts_for_calls(st, f); },
+        Expr::ClosureRef(..) => {}
         Expr::FnRef(_) => {}
         _ => {}
     }
@@ -1037,6 +1181,16 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             Some(&fi) => b.make_closure(fi, &[]),
             None => return Err(alloc::format!("demo: unknown function ref `{}`", name)),
         },
+        Expr::ClosureRef(name, caps) => {
+            let fi = match em.fns.get(name) {
+                Some(&fi) => fi,
+                None => return Err(alloc::format!("demo: unknown lifted lambda `{}`", name)),
+            };
+            let mut cregs = Vec::new();
+            for c in caps { cregs.push(b.load(c).map_err(|e| alloc::format!("{}", e))?); }
+            b.make_closure(fi, &cregs)
+        }
+        Expr::Lambda(..) => return Err("demo: lambda reached emit un-lifted (internal error)".into()),
         // Expression-position `raise E`: throw with tag E (terminates the current block), then
         // yield a placeholder for the unreachable continuation.
         Expr::Raise(tag) => {
@@ -1207,6 +1361,14 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if is_std_class(&target) && !em.fns.contains_key(&target) && !em.methods.contains_key(&target) {
                 return Ok(b.new_obj(&[]));
             }
+            // `__apply(closure_expr, args…)` — immediate invocation of a lambda literal.
+            if target == "__apply" && !args.is_empty() {
+                let fv = av[0];
+                let rest: Vec<u32> = av[1..].to_vec();
+                return Ok(if rest.len() == 1 { b.call_ind(fv, rest[0]) }
+                    else if rest.len() == 2 { b.call_ind2(fv, rest[0], rest[1]) }
+                    else { b.apply(fv, &rest) });
+            }
             if target == "print" {
                 // Multiple arguments: print each in order (Pascal writeln(a, b) etc.).
                 for a in &av { b.print(*a); }
@@ -1220,6 +1382,16 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 b.recv_tag(av[0])
             } else if target == "receive_any" {
                 b.recv_any()
+            } else if !em.fns.contains_key(&target) && !em.methods.contains_key(&target) && b.load(&target).is_ok() {
+                // The callee is a LOCAL VARIABLE holding a closure value: indirect call.
+                let fv = b.load(&target).map_err(|e| alloc::format!("{}", e))?;
+                if av.len() == 1 {
+                    b.call_ind(fv, av[0])
+                } else if av.len() == 2 {
+                    b.call_ind2(fv, av[0], av[1])
+                } else {
+                    b.apply(fv, &av)
+                }
             } else if let Some(&fi) = em.fns.get(&target) {
                 b.call(fi, &av, Ty::I64)
             } else if em.methods.contains_key(&target) {

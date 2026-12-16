@@ -46,6 +46,7 @@ fn infer(e: &Expr, env: &BTreeMap<String, CT>) -> CT {
         Expr::Bool(_) => CT::Bool,
         Expr::Str(_) => CT::Str,
         Expr::FnRef(_) => CT::Any,
+        Expr::Lambda(..) | Expr::ClosureRef(..) => CT::Any,
         // `raise E` diverges (value type is irrelevant); `try…with` yields its last arm's type.
         Expr::Raise(_) => CT::Any,
         Expr::TryWith(body, arms) => {

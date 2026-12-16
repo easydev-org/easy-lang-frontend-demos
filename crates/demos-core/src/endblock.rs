@@ -389,6 +389,32 @@ impl P {
             Some(Tok::Num(n)) => Ok(Expr::Int(n)),
             Some(Tok::Str(s)) => Ok(Expr::Str(s)),
             Some(Tok::Id(name)) => {
+                // Elixir anonymous function: `fn params -> body end` (single clause).
+                if name == "fn" {
+                    let mut params: alloc::vec::Vec<String> = alloc::vec::Vec::new();
+                    while !matches!(self.peek(), Some(Tok::Op(o)) if o == "->") {
+                        match self.bump() {
+                            Some(Tok::Id(p)) => params.push(p),
+                            Some(Tok::Op(c)) if c == "," => {}
+                            None => return Err("end: bad fn params".into()),
+                            _ => {}
+                        }
+                    }
+                    self.expect_op("->")?;
+                    self.skip_newlines();
+                    let mut bodyv = alloc::vec![self.stmt()?];
+                    if self.d.implicit_return { implicit_return_body(&mut bodyv); }
+                    // consume trailing `end`
+                    loop {
+                        self.skip_newlines();
+                        match self.peek() {
+                            Some(Tok::Id(w)) if w == "end" => { self.i += 1; break; }
+                            None => break,
+                            _ => { self.i += 1; }
+                        }
+                    }
+                    return Ok(Expr::Lambda(params, bodyv));
+                }
                 if name == "true" || name == "True" { return Ok(Expr::Bool(true)); }
                 if name == "false" || name == "False" { return Ok(Expr::Bool(false)); }
                 let is_print = name == self.d.print;
@@ -465,7 +491,12 @@ impl P {
                                 loop { args.push(self.expr()?); if matches!(self.peek(), Some(Tok::Op(o)) if o == ",") { self.i += 1; } else { break; } }
                             }
                             let _ = self.expect_op(")");
-                            // e is either FnRef(name) or Var(name)
+                            // e is a Lambda literal, or a FnRef/Var naming a function value.
+                            if matches!(e, Expr::Lambda(..)) {
+                                let mut all = alloc::vec![e];
+                                all.extend(args);
+                                return Ok(Expr::Call(alloc::format!("__apply"), all));
+                            }
                             if let Expr::FnRef(nm) | Expr::Var(nm) = e { return Ok(Expr::Call(nm, args)); }
                             return Ok(e);
                         }
@@ -494,23 +525,25 @@ impl P {
                     body.push(st);
                 }
                 if self.d.implicit_return { implicit_return_body(&mut body); }
-                let name = alloc::format!("__lambda_{}", self.lambdas.len());
-                self.lambdas.push(crate::Func { name: name.clone(), tparams: alloc::vec::Vec::new(), params, ret: Ty::I64, body });
-                // Immediate `.call(args)` / `.() ` invocation of the lambda.
+                // Produce a shared Lambda node so the common lift pass handles captures.
+                let param_names: alloc::vec::Vec<String> = params.iter().map(|(n, _)| n.clone()).collect();
+                let _ = self.lambdas.len();
+                let lam = Expr::Lambda(param_names, body);
+                // Immediate invocation `.call(args)` / `.(args)` / `(args)` on the lambda literal:
+                // wrap into `__apply(lam, args)` which the emitter resolves to an indirect call.
                 if matches!(self.peek(), Some(Tok::Op(o)) if o == ".") {
                     self.i += 1;
-                    // `call` or empty
                     if let Some(Tok::Id(m)) = self.peek().cloned() { if m == "call" { self.i += 1; } }
                     if self.expect_op("(").is_ok() {
-                        let mut args = alloc::vec::Vec::new();
+                        let mut args = alloc::vec![lam];
                         if !matches!(self.peek(), Some(Tok::Op(o)) if o == ")") {
                             loop { args.push(self.expr()?); if matches!(self.peek(), Some(Tok::Op(o)) if o == ",") { self.i += 1; } else { break; } }
                         }
                         let _ = self.expect_op(")");
-                        return Ok(Expr::Call(name, args));
+                        return Ok(Expr::Call(alloc::format!("__apply"), args));
                     }
                 }
-                Ok(Expr::FnRef(name))
+                Ok(lam)
             }
             _ => Err("end: bad primary".into()),
         }

@@ -1130,6 +1130,8 @@ impl P {
 
     // expression precedence
     fn expr(&mut self) -> Result<Expr, String> {
+        // Lambda: `x -> body` / `x => body` (single param) or `(a, b) -> body` / `(a, b) => body`.
+        if let Some(lam) = self.try_lambda()? { return Ok(lam); }
         // Value-producing `if`: `if (c) a else b` where the arms are expressions (no `{` block),
         // e.g. Scala `if (n < 2) 1 else n * fact(n-1)`. Lower to `__ternary` (a real select at emit).
         if self.at_kw("if") {
@@ -1180,6 +1182,63 @@ impl P {
         }
         Ok(l)
     }
+    /// Try to parse a lambda at the current position. Returns Some(lambda) if the token stream
+    /// is `ident -> <expr>`, `ident => <expr>`, or `( ids ) -> / => <expr>`; otherwise None (rewinds).
+    fn try_lambda(&mut self) -> Result<Option<Expr>, String> {
+        let arrow = |op: &str| op == "->" || op == "=>";
+        let save = self.i;
+        // Single bare param: `x -> ...`
+        if let Tk::Id(p) = self.peek().clone() {
+            // don't treat keywords as params
+            if !is_type_keyword(&p) && !matches!(p.as_str(), "if"|"while"|"for"|"return"|"print"|"new"|"this"|"true"|"false") {
+                if matches!(self.peek_n(1), Tk::Op(o) if arrow(o)) {
+                    self.i += 2; // ident, arrow
+                    let body = self.parse_lambda_body()?;
+                    return Ok(Some(Expr::Lambda(alloc::vec![p], body)));
+                }
+            }
+        }
+        // Parenthesised params: `(a, b) -> ...` — only if the matching `)` is followed by an arrow.
+        if self.at_op("(") {
+            // Scan for the matching ')'
+            let mut depth = 0i32;
+            let mut j = self.i;
+            let mut all_ids = true;
+            let mut params: Vec<String> = Vec::new();
+            j += 1; // skip '('
+            loop {
+                match self.t.get(j).cloned() {
+                    Some(Tk::Op(o)) if o == "(" => { depth += 1; all_ids = false; j += 1; }
+                    Some(Tk::Op(o)) if o == ")" => { if depth == 0 { j += 1; break; } depth -= 1; j += 1; }
+                    Some(Tk::Id(n)) => { params.push(n); j += 1; }
+                    Some(Tk::Op(o)) if o == "," => { j += 1; }
+                    Some(Tk::Eof) | None => { all_ids = false; break; }
+                    _ => { all_ids = false; j += 1; }
+                }
+            }
+            // j is just past ')'; check for an arrow
+            if all_ids && depth == 0 && matches!(self.t.get(j), Some(Tk::Op(o)) if arrow(o)) {
+                self.i = j + 1; // past arrow
+                let body = self.parse_lambda_body()?;
+                return Ok(Some(Expr::Lambda(params, body)));
+            }
+        }
+        self.i = save;
+        Ok(None)
+    }
+
+    /// Parse a lambda body: a `{ stmts }` block, or a single expression (which becomes a return).
+    fn parse_lambda_body(&mut self) -> Result<Vec<Stmt>, String> {
+        if self.at_op("{") {
+            self.i += 1;
+            let body = self.parse_block_body()?;
+            Ok(body)
+        } else {
+            let e = self.expr()?;
+            Ok(alloc::vec![Stmt::Return(e)])
+        }
+    }
+
     fn cmp(&mut self) -> Result<Expr, String> {
         let mut l = self.add()?;
         loop {
