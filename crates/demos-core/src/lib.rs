@@ -71,6 +71,20 @@ pub enum Expr {
     /// Post-lift: a reference to a lifted lambda function `name` that captures `caps` (variable
     /// names in the enclosing scope). Emitted as a closure value.
     ClosureRef(String, Vec<String>),
+    /// A multi-clause anonymous function (Elixir `fn 0 -> a; n -> b end`): the first pattern that
+    /// matches the single argument selects the clause body. Patterns are literals, a binder, or `_`.
+    LambdaCases(Vec<(LambdaPat, Vec<Stmt>)>),
+}
+
+/// A pattern head of a multi-clause lambda clause.
+#[derive(Clone, Debug)]
+pub enum LambdaPat {
+    /// A literal (`0`, `"x"`, `true`) — matches by equality.
+    Lit(Expr),
+    /// A variable binder — matches anything and binds the argument.
+    Bind(String),
+    /// `_` — matches anything, binds nothing.
+    Wild,
 }
 
 #[derive(Clone, Debug)]
@@ -485,6 +499,46 @@ fn lift_lambdas_in_expr(e: &mut Expr, lifted: &mut Vec<Func>, counter: &mut usiz
         _ => {}
     }
     // Then, if this node itself is a lambda, lift it.
+    if let Expr::LambdaCases(clauses) = e {
+        // Multi-clause lambda: lift to `__lambda_N(__arg)` whose body matches __arg against each
+        // clause's literal pattern in order, binding the binder, else falling through.
+        let name = alloc::format!("__lambda_{}", *counter);
+        *counter += 1;
+        // Captures: free vars of all clause bodies, excluding binders and `__arg`.
+        let mut bound: alloc::collections::BTreeSet<String> = alloc::collections::BTreeSet::new();
+        bound.insert(String::from("__arg"));
+        let mut used: alloc::collections::BTreeSet<String> = alloc::collections::BTreeSet::new();
+        for (pat, body) in clauses.iter() {
+            if let LambdaPat::Bind(b) = pat { bound.insert(b.clone()); }
+            collect_bound(body, &mut bound);
+            for st in body { collect_used(st, &mut used); }
+        }
+        let mut caps: Vec<String> = Vec::new();
+        for u in used { if !bound.contains(&u) { caps.push(u); } }
+        // Build the dispatch body: chain of `if __arg == lit { bind; body } else { next }`.
+        let mut else_branch: Vec<Stmt> = alloc::vec![Stmt::Return(Expr::Int(0))];
+        let owned_clauses = core::mem::take(clauses);
+        for (pat, body) in owned_clauses.into_iter().rev() {
+            else_branch = match pat {
+                LambdaPat::Wild => body,
+                LambdaPat::Bind(b) => {
+                    let mut b2 = alloc::vec![Stmt::Let(b, None, Expr::Var(String::from("__arg")))];
+                    b2.extend(body); b2
+                }
+                LambdaPat::Lit(lit) => {
+                    let cond = Expr::Bin(BinOp::Eq, Box::new(Expr::Var(String::from("__arg"))), Box::new(lit));
+                    alloc::vec![Stmt::If(cond, body, core::mem::take(&mut else_branch))]
+                }
+            };
+        }
+        let mut lp: Vec<(String, Ty)> = caps.iter().map(|c| (c.clone(), Ty::I64)).collect();
+        lp.push((String::from("__arg"), Ty::I64));
+        let lf = Func { name: name.clone(), tparams: Vec::new(), params: lp, ret: Ty::I64, body: else_branch };
+        *changed = true;
+        lifted.push(lf);
+        *e = Expr::ClosureRef(name, caps);
+        return;
+    }
     if let Expr::Lambda(params, body) = e {
         let name = alloc::format!("__lambda_{}", *counter);
         *counter += 1;
@@ -1190,7 +1244,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             for c in caps { cregs.push(b.load(c).map_err(|e| alloc::format!("{}", e))?); }
             b.make_closure(fi, &cregs)
         }
-        Expr::Lambda(..) => return Err("demo: lambda reached emit un-lifted (internal error)".into()),
+        Expr::Lambda(..) | Expr::LambdaCases(..) => return Err("demo: lambda reached emit un-lifted (internal error)".into()),
         // Expression-position `raise E`: throw with tag E (terminates the current block), then
         // yield a placeholder for the unreachable continuation.
         Expr::Raise(tag) => {

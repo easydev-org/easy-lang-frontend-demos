@@ -117,7 +117,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                 if matches!(two.as_str(), "==" | "!=" | "<=" | ">=" | "+=" | "-=" | "*=" | "/=" | "->" | "|>" | "..") {
                     out.push(Tok::Op(two)); i += 2; continue;
                 }
-                if "+-*/%<>=(),[]|:{}.".contains(c) {
+                if "+-*/%<>=(),[]|:{}.;".contains(c) {
                     out.push(Tok::Op(c.to_string())); i += 1; continue;
                 }
                 return Err("end: unexpected char".into());
@@ -400,19 +400,44 @@ impl P {
             Some(Tok::Id(name)) => {
                 // Elixir anonymous function: `fn params -> body end` (single clause).
                 if name == "fn" {
-                    let mut params: alloc::vec::Vec<String> = alloc::vec::Vec::new();
-                    while !matches!(self.peek(), Some(Tok::Op(o)) if o == "->") {
-                        match self.bump() {
-                            Some(Tok::Id(p)) => params.push(p),
-                            Some(Tok::Op(c)) if c == "," => {}
-                            None => return Err("end: bad fn params".into()),
-                            _ => {}
+                    // One or more clauses `pat -> body` separated by `;`, closed by `end`.
+                    // Single simple clause (all binders) -> Expr::Lambda; otherwise LambdaCases.
+                    let mut clauses: alloc::vec::Vec<(crate::LambdaPat, alloc::vec::Vec<Stmt>)> = alloc::vec::Vec::new();
+                    loop {
+                        self.skip_newlines();
+                        // Parse one pattern head (a literal, a binder, or `_`), no commas yet.
+                        let pat = match self.peek().cloned() {
+                            Some(Tok::Op(o)) if o == "_" => { self.i += 1; crate::LambdaPat::Wild }
+                            Some(Tok::Num(n)) => { self.i += 1; crate::LambdaPat::Lit(Expr::Int(n)) }
+                            Some(Tok::Float(f)) => { self.i += 1; crate::LambdaPat::Lit(Expr::Float(f)) }
+                            Some(Tok::Str(t)) => { self.i += 1; crate::LambdaPat::Lit(Expr::Str(t)) }
+                            Some(Tok::Id(w)) if w == "true" || w == "True" => { self.i += 1; crate::LambdaPat::Lit(Expr::Bool(true)) }
+                            Some(Tok::Id(w)) if w == "false" || w == "False" => { self.i += 1; crate::LambdaPat::Lit(Expr::Bool(false)) }
+                            Some(Tok::Id(w)) => { self.i += 1; crate::LambdaPat::Bind(w) }
+                            _ => return Err("end: bad fn pattern".into()),
+                        };
+                        // consume any extra params (multi-arg not modelled by LambdaCases) up to ->
+                        while !matches!(self.peek(), Some(Tok::Op(o)) if o == "->") {
+                            match self.peek().cloned() {
+                                Some(Tok::Op(o)) if o == "," => self.i += 1,
+                                Some(Tok::Id(_)) | Some(Tok::Num(_)) => self.i += 1,
+                                None => return Err("end: bad fn params".into()),
+                                _ => break,
+                            }
                         }
+                        self.expect_op("->")?;
+                        self.skip_newlines();
+                        let mut bodyv = alloc::vec![self.stmt()?];
+                        if self.d.implicit_return { implicit_return_body(&mut bodyv); }
+                        clauses.push((pat, bodyv));
+                        self.skip_newlines();
+                        // `eat_newline` may already have consumed the `;`; a following clause is
+                        // present iff the next token is not `end` / EOF.
+                        if matches!(self.peek(), Some(Tok::Op(o)) if o == ";") { self.i += 1; }
+                        self.skip_newlines();
+                        let at_end = matches!(self.peek(), Some(Tok::Id(w)) if w == "end") || self.peek().is_none();
+                        if at_end { break; } else { continue; }
                     }
-                    self.expect_op("->")?;
-                    self.skip_newlines();
-                    let mut bodyv = alloc::vec![self.stmt()?];
-                    if self.d.implicit_return { implicit_return_body(&mut bodyv); }
                     // consume trailing `end`
                     loop {
                         self.skip_newlines();
@@ -422,7 +447,13 @@ impl P {
                             _ => { self.i += 1; }
                         }
                     }
-                    return Ok(Expr::Lambda(params, bodyv));
+                    // Single all-binder clause -> plain Lambda (no case dispatch needed).
+                    if clauses.len() == 1 {
+                        if let (crate::LambdaPat::Bind(p), body) = &clauses[0] {
+                            return Ok(Expr::Lambda(alloc::vec![p.clone()], body.clone()));
+                        }
+                    }
+                    return Ok(Expr::LambdaCases(clauses));
                 }
                 if name == "true" || name == "True" { return Ok(Expr::Bool(true)); }
                 if name == "false" || name == "False" { return Ok(Expr::Bool(false)); }
