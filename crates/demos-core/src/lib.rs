@@ -843,6 +843,11 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     return Ok(b.coll_op(easy_lang_ir::CollOp::Len, &[recv]));
                 }
             }
+            // Kotlin collection builders: `listOf(a, b, …)` / `mutableListOf(…)` / `arrayListOf(…)`
+            // build a list cell from their arguments.
+            if matches!(target.as_str(), "listOf" | "mutableListOf" | "arrayListOf" | "ArrayList" | "LinkedList") {
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &av));
+            }
             if target == "print" {
                 if let Some(a) = av.first() { b.print(*a); }
                 b.const_i64(0)
@@ -959,6 +964,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
         }
         Expr::Field(a, fname) => {
             let av = emit_expr(em, b, a)?;
+            // Collection length as a property: `xs.Count` / `xs.Length` / `xs.size` -> Len.
+            if matches!(fname.as_str(), "Count" | "count" | "Length" | "length" | "size") {
+                return Ok(b.coll_op(easy_lang_ir::CollOp::Len, &[av]));
+            }
             match em.memory {
                 m if ref_objects(m) => b.obj_get(av, fname),
                 _ => b.field_get(av, fname),
