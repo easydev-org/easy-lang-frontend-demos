@@ -69,7 +69,7 @@ fn tokenize_line(text: &str) -> Result<Vec<Tok>, String> {
             i += 2;
             continue;
         }
-        if "+-*/%<>=(),:[]{}&".contains(c) {
+        if "+-*/%<>=(),:[]{}&.".contains(c) {
             out.push(Tok::Op(c.to_string()));
             i += 1;
             continue;
@@ -422,12 +422,36 @@ impl<'a> EP<'a> {
             if o == "-" { self.i += 1; return Ok(Expr::Neg(Box::new(self.unary()?))); }
         }
         let mut e = self.primary()?;
-        // postfix index: `e[i]`
-        while matches!(self.peek(), Some(Tok::Op(o)) if o == "[") {
-            self.i += 1;
-            let idx = self.expr()?;
-            if matches!(self.peek(), Some(Tok::Op(p)) if p == "]") { self.i += 1; }
-            e = Expr::Index(Box::new(e), Box::new(idx));
+        loop {
+            // postfix index: `e[i]`
+            if matches!(self.peek(), Some(Tok::Op(o)) if o == "[") {
+                self.i += 1;
+                let idx = self.expr()?;
+                if matches!(self.peek(), Some(Tok::Op(p)) if p == "]") { self.i += 1; }
+                e = Expr::Index(Box::new(e), Box::new(idx));
+                continue;
+            }
+            // postfix method call: `e.name(args)` -> Call(name, [e, args..])
+            if matches!(self.peek(), Some(Tok::Op(o)) if o == ".") {
+                let save = self.i;
+                self.i += 1;
+                if let Some(Tok::Id(m)) = self.peek().cloned() {
+                    self.i += 1;
+                    if matches!(self.peek(), Some(Tok::Op(o)) if o == "(") {
+                        self.i += 1;
+                        let mut args = alloc::vec![e];
+                        if !matches!(self.peek(), Some(Tok::Op(o)) if o == ")") {
+                            loop { args.push(self.expr()?); if matches!(self.peek(), Some(Tok::Op(o)) if o == ",") { self.i += 1; } else { break; } }
+                        }
+                        if matches!(self.peek(), Some(Tok::Op(o)) if o == ")") { self.i += 1; }
+                        e = Expr::Call(m, args);
+                        continue;
+                    }
+                }
+                self.i = save;
+                break;
+            }
+            break;
         }
         Ok(e)
     }

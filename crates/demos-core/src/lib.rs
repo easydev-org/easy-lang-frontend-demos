@@ -891,6 +891,11 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     if av.len() == 2 { return Ok(b.call_ind2(fv, av[0], av[1])); }
                 }
             }
+            // String methods on a receiver: `s.upper()` / `s.lower()`.
+            if !av.is_empty() && args.len() == 1 {
+                if target == "upper" { return Ok(b.builtin(easy_lang_ir::B::Upper, &[av[0]], Ty::Str)); }
+                if target == "lower" { return Ok(b.builtin(easy_lang_ir::B::Lower, &[av[0]], Ty::Str)); }
+            }
             if target == "print" {
                 // Multiple arguments: print each in order (Pascal writeln(a, b) etc.).
                 for a in &av { b.print(*a); }
