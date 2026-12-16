@@ -220,6 +220,8 @@ struct Emitter {
     var_types: core::cell::RefCell<BTreeMap<String, String>>,
     /// variable name -> element type of its list value (Str or I64), so `arr[i]` types correctly.
     list_elem: core::cell::RefCell<BTreeMap<String, Ty>>,
+    /// Variables declared as 32-bit `int`: their assignments wrap to 32 bits.
+    int_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
     /// method name -> the classes that declare a method of that name (so a chain walk can pick the
     /// most-derived declaration).
     meth_owners: BTreeMap<String, Vec<String>>,
@@ -244,6 +246,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         methods: BTreeMap::new(),
         var_types: core::cell::RefCell::new(BTreeMap::new()),
         list_elem: core::cell::RefCell::new(BTreeMap::new()),
+        int_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         meth_owners: BTreeMap::new(),
         memory: ast.memory,
         generics: ast.generics,
@@ -572,7 +575,7 @@ fn emit_stmt_arc(em: &Emitter, b: &mut FnBuilder, s: &Stmt, owned: &mut Vec<Stri
 
 fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
     match s {
-        Stmt::Let(n, _ty, e) => {
+        Stmt::Let(n, dt, e) => {
             // `let x = if c then a else b` -> REAL value branch so only the taken arm runs
             // (recursion-safe). Works for C `? :` and Scala/other value-if alike.
             if let Expr::Call(f, args) = e {
@@ -590,7 +593,13 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
                     return Ok(());
                 }
             }
-            let v = emit_expr(em, b, e)?; b.define(n, v);
+            let mut v = emit_expr(em, b, e)?;
+            // 32-bit `int`: wrap the value at the assignment point (Java/C# overflow semantics).
+            if matches!(dt, Some(Ty::I32)) {
+                em.int_vars.borrow_mut().insert(n.clone());
+                v = b.trunc_i32(v);
+            }
+            b.define(n, v);
             record_var_class(em, n, e);
             // Track the element type of a list-valued variable so `arr[i]` is typed correctly.
             if let Expr::List(xs) = e {
@@ -603,7 +612,11 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
             }
         }
         Stmt::Assign(n, e) => {
-            let v = emit_expr(em, b, e)?; b.define(n, v); record_var_class(em, n, e);
+            let mut v = emit_expr(em, b, e)?;
+            if em.int_vars.borrow().contains(n) {
+                v = b.trunc_i32(v);
+            }
+            b.define(n, v); record_var_class(em, n, e);
             if let Expr::List(xs) = e {
                 let et = match xs.first() {
                     Some(Expr::Str(_)) => Some(Ty::Str),
@@ -732,6 +745,17 @@ fn clone_stmts(s: &[Stmt]) -> Vec<Stmt> { s.to_vec() }
 
 /// Best-effort element type of a list value: a literal's first element, or the tracked type of a
 /// dict/list map field. Returns Ty::Str only when we can see a string element; else Ty::I64.
+/// Whether an expression is a 32-bit `int` (a declared-int variable or integer literals/ops).
+fn is_int_expr(em: &Emitter, e: &Expr) -> bool {
+    match e {
+        Expr::Int(_) => true,
+        Expr::Var(n) => em.int_vars.borrow().contains(n),
+        Expr::Bin(_, a, b) => is_int_expr(em, a) && is_int_expr(em, b),
+        Expr::Neg(a) => is_int_expr(em, a),
+        _ => false,
+    }
+}
+
 fn list_elem_ty(em: &Emitter, e: &Expr) -> Ty {
     match e {
         Expr::List(xs) => match xs.first() {
@@ -998,7 +1022,14 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
         }
         Expr::Bin(op, l, r) => {
             let lv = emit_expr(em, b, l)?; let rv = emit_expr(em, b, r)?;
-            b.bin(*op, lv, rv)
+            let res = b.bin(*op, lv, rv);
+            // 32-bit `int` arithmetic wraps: if both operands are 32-bit ints and this is an
+            // arithmetic op (not a comparison), truncate the result to 32 bits.
+            if !op.is_compare() && is_int_expr(em, l) && is_int_expr(em, r) {
+                b.trunc_i32(res)
+            } else {
+                res
+            }
         }
         Expr::Neg(x) => { let v = emit_expr(em, b, x)?; b.neg(v) }
         Expr::Not(x) => { let v = emit_expr(em, b, x)?; b.not(v) }

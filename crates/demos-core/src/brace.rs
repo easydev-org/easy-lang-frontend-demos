@@ -19,7 +19,10 @@ use crate::{Ast, Expr, Func, GenericsStrategy, MemoryModel, Stmt, StructDecl, Ty
 /// (user class name / type parameter / a generic `let`/`var`/`val`).
 fn type_of_keyword(w: &str) -> Option<Ty> {
     Some(match w {
-        "int"|"i64"|"long"|"i32"|"uint"|"byte"|"short"|"Integer"|"Int"|"isize"|"usize"|"num"|"number" => Ty::I64,
+        // `int` is tagged I32 so the emitter can wrap its assignments to 32 bits (Java/C# wrap);
+        // the register still occupies an i64 slot. `long`/`i64` are true 64-bit.
+        "int"|"i32"|"Integer"|"Int" => Ty::I32,
+        "i64"|"long"|"uint"|"byte"|"short"|"isize"|"usize"|"num"|"number" => Ty::I64,
         "float"|"double"|"f32"|"f64"|"real"|"Float"|"Double" => Ty::F64,
         "bool"|"boolean"|"Bool" => Ty::Bool,
         "str"|"string"|"String"|"char" => Ty::Str,
