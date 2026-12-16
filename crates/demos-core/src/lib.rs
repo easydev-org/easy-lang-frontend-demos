@@ -848,6 +848,13 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if matches!(target.as_str(), "listOf" | "mutableListOf" | "arrayListOf" | "ArrayList" | "LinkedList") {
                 return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &av));
             }
+            // `name.call(args)` / `name.()` where `name` holds a function value -> indirect call.
+            if let Some(recv) = target.strip_suffix(".call") {
+                if let Ok(fv) = b.load(recv) {
+                    if av.len() == 1 { return Ok(b.call_ind(fv, av[0])); }
+                    if av.len() == 2 { return Ok(b.call_ind2(fv, av[0], av[1])); }
+                }
+            }
             if target == "print" {
                 // Multiple arguments: print each in order (Pascal writeln(a, b) etc.).
                 for a in &av { b.print(*a); }

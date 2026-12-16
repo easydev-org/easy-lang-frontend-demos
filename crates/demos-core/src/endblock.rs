@@ -109,7 +109,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                 if matches!(two.as_str(), "==" | "!=" | "<=" | ">=" | "+=" | "-=" | "*=" | "/=" | "->" | "|>" | "..") {
                     out.push(Tok::Op(two)); i += 2; continue;
                 }
-                if "+-*/%<>=(),[]|:".contains(c) {
+                if "+-*/%<>=(),[]|:{}".contains(c) {
                     out.push(Tok::Op(c.to_string())); i += 1; continue;
                 }
                 return Err("end: unexpected char".into());
@@ -120,6 +120,8 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
 }
 
 struct P {
+    /// Lifted anonymous functions (Crystal `->(x){..}`): name -> Func, appended to the AST.
+    lambdas: alloc::vec::Vec<crate::Func>,
     t: Vec<Tok>,
     i: usize,
     d: &'static Dialect,
@@ -382,12 +384,68 @@ impl P {
                         return Ok(Expr::Call("print".to_string(), alloc::vec![a]));
                     }
                 }
+                // `f.call(args)` where `f` is a variable holding a function value -> indirect call.
+                if matches!(self.peek(), Some(Tok::Op(o)) if o == ".") {
+                    let save = self.i;
+                    self.i += 1;
+                    let is_call = matches!(self.peek(), Some(Tok::Id(m)) if m == "call");
+                    if is_call {
+                        self.i += 1;
+                        if self.expect_op("(").is_ok() {
+                            let mut args = alloc::vec::Vec::new();
+                            if !matches!(self.peek(), Some(Tok::Op(o)) if o == ")") {
+                                loop { args.push(self.expr()?); if matches!(self.peek(), Some(Tok::Op(o)) if o == ",") { self.i += 1; } else { break; } }
+                            }
+                            let _ = self.expect_op(")");
+                            return Ok(Expr::Call(name, args));
+                        }
+                    }
+                    self.i = save;
+                }
                 Ok(Expr::Var(name))
             }
             Some(Tok::Op(o)) if o == "(" => {
                 let e = self.expr()?;
                 self.expect_op(")")?;
                 Ok(e)
+            }
+            Some(Tok::Op(o)) if o == "->" => {
+                // Crystal lambda `->(x, y) { body }` -> lift to a top-level `__lambda_N`.
+                let mut params = alloc::vec::Vec::new();
+                self.expect_op("(")?;
+                while !matches!(self.peek(), Some(Tok::Op(o)) if o == ")") {
+                    match self.bump() { Some(Tok::Id(pn)) => params.push((pn, Ty::I64)), Some(Tok::Op(c)) if c == "," => {}, _ => break }
+                }
+                self.expect_op(")")?;
+                self.expect_op("{")?;
+                // body: statements separated by `;` or newlines until `}`
+                let mut body: alloc::vec::Vec<Stmt> = alloc::vec::Vec::new();
+                loop {
+                    self.skip_newlines();
+                    if matches!(self.peek(), Some(Tok::Op(o)) if o == "}") { self.i += 1; break; }
+                    if self.peek().is_none() { return Err("end: unterminated lambda".into()); }
+                    if matches!(self.peek(), Some(Tok::Op(o)) if o == ";") { self.i += 1; continue; }
+                    let st = self.stmt()?;
+                    body.push(st);
+                }
+                if self.d.implicit_return { implicit_return_body(&mut body); }
+                let name = alloc::format!("__lambda_{}", self.lambdas.len());
+                self.lambdas.push(crate::Func { name: name.clone(), tparams: alloc::vec::Vec::new(), params, ret: Ty::I64, body });
+                // Immediate `.call(args)` / `.() ` invocation of the lambda.
+                if matches!(self.peek(), Some(Tok::Op(o)) if o == ".") {
+                    self.i += 1;
+                    // `call` or empty
+                    if let Some(Tok::Id(m)) = self.peek().cloned() { if m == "call" { self.i += 1; } }
+                    if self.expect_op("(").is_ok() {
+                        let mut args = alloc::vec::Vec::new();
+                        if !matches!(self.peek(), Some(Tok::Op(o)) if o == ")") {
+                            loop { args.push(self.expr()?); if matches!(self.peek(), Some(Tok::Op(o)) if o == ",") { self.i += 1; } else { break; } }
+                        }
+                        let _ = self.expect_op(")");
+                        return Ok(Expr::Call(name, args));
+                    }
+                }
+                Ok(Expr::FnRef(name))
             }
             _ => Err("end: bad primary".into()),
         }
@@ -397,7 +455,7 @@ impl P {
 /// Parse a program with the given dialect; the `main` function is the entry.
 pub fn parse(src: &str, d: &'static Dialect) -> Result<Ast, String> {
     let toks = tokenize(src)?;
-    let mut p = P { t: toks, i: 0, d, funcs: Vec::new() };
+    let mut p = P { t: toks, i: 0, d, funcs: Vec::new(), lambdas: Vec::new() };
     // Top level: sequences of `def`/`function name(params) ... end`.
     loop {
         p.skip_newlines();
@@ -437,8 +495,10 @@ pub fn parse(src: &str, d: &'static Dialect) -> Result<Ast, String> {
         p.funcs.push(Func { name, tparams: Vec::new(), params, ret: Ty::I64, body });
     }
     if p.funcs.is_empty() { return Err("end: no functions".into()); }
+    let mut all = p.funcs;
+    all.extend(p.lambdas);
     Ok(Ast {
-        funcs: p.funcs,
+        funcs: all,
         structs: Vec::new(),
         memory: crate::MemoryModel::Dynamic,
         types: crate::TypeStrategy::Dynamic,
