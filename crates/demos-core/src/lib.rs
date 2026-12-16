@@ -891,6 +891,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     if av.len() == 2 { return Ok(b.call_ind2(fv, av[0], av[1])); }
                 }
             }
+            // `__slice(list, start, end)` -> CollOp::Slice (end<0 = to end).
+            if target == "__slice" && args.len() == 3 {
+                return Ok(b.coll_op(easy_lang_ir::CollOp::Slice, &[av[0], av[1], av[2]]));
+            }
             // `abs(x)` -> B::Abs.
             if target == "abs" && args.len() == 1 {
                 return Ok(b.builtin(easy_lang_ir::B::Abs, &[av[0]], Ty::I64));

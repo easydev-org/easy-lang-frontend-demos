@@ -107,6 +107,18 @@ impl P {
                     let name = match self.peek().cloned() { Some(Tok::Id(n)) => n, _ => { ok = false; break; } };
                     self.i += 1;
                     let w = if self.at_op(":") { self.i += 1; match self.bump() { Some(Tok::Num(n)) => n, _ => 8 } } else { 8 };
+                    // `/binary` (or `/bits`) marks a trailing sub-binary -> width 0
+                    let mut w = w;
+                    if self.at_op("/") {
+                        self.i += 1;
+                        while let Some(t) = self.peek().cloned() {
+                            match t {
+                                Tok::Atom(a) if a == "binary" || a == "bits" => { self.i += 1; w = 0; }
+                                Tok::Id(w2) if w2 == "binary" || w2 == "bits" => { self.i += 1; w = 0; }
+                                _ => break,
+                            }
+                        }
+                    }
                     binds.push((name, w));
                     if self.at_op(",") { self.i += 1; } else { break; }
                 }
@@ -115,20 +127,17 @@ impl P {
                     if self.at_op("=") {
                         self.i += 1;
                         let src = self.expr()?;
-                        // assign a temp then extract each field
                         out.push(Stmt::Let("__bits".to_string(), None, src));
-                        let total: i64 = binds.iter().map(|(_, w)| *w).sum();
-                        let mut off = total; // from most-significant field
-                        for (name, w) in &binds {
-                            off -= *w;
-                            // field = (__bits >> off) & ((1<<w)-1)
-                            let shifted = if off > 0 {
-                                Expr::Bin(BinOp::Div, Box::new(Expr::Var("__bits".into())), Box::new(Expr::Int(1i64 << off)))
-                            } else { Expr::Var("__bits".into()) };
-                            let mask = Expr::Int((1i64 << *w) - 1);
-                            let field = Expr::Bin(BinOp::Mod, Box::new(shifted), Box::new(Expr::Int(1i64 << *w)));
-                            let _ = mask;
-                            out.push(Stmt::Let(name.clone(), None, field));
+                        // each pattern field: Name[:W] -> __bits[i]; Name/binary -> __bits[i..]
+                        for (i, (name, w)) in binds.iter().enumerate() {
+                            if *w == 0 {
+                                // trailing sub-binary: rest of the list from index i
+                                let rest = Expr::Call("__slice".into(), alloc::vec![Expr::Var("__bits".into()), Expr::Int(i as i64), Expr::Int(-1)]);
+                                out.push(Stmt::Let(name.clone(), None, rest));
+                            } else {
+                                let idx = Expr::Index(Box::new(Expr::Var("__bits".into())), Box::new(Expr::Int(i as i64)));
+                                out.push(Stmt::Let(name.clone(), None, idx));
+                            }
                         }
                         if self.at_op(",") { self.i += 1; continue; }
                         break;
@@ -222,19 +231,11 @@ impl P {
                 if self.at_op(",") { self.i += 1; } else { break; }
             }
             self.expect_op(">>")?;
-            // fold: acc = acc * 2^w + e
-            let mut acc: Option<Expr> = None;
-            for (e, w) in parts {
-                let shifted = match &acc {
-                    None => e,
-                    Some(a) => {
-                        let mul = Expr::Int(1i64 << w.min(62));
-                        Expr::Bin(BinOp::Add, Box::new(Expr::Bin(BinOp::Mul, Box::new(a.clone()), Box::new(mul))), Box::new(e))
-                    }
-                };
-                acc = Some(shifted);
-            }
-            return Ok(acc.unwrap_or(Expr::Int(0)));
+            // Represent a bit string as a LENGTH-CARRYING list of byte values (one element per
+            // 8-bit field). This gives the value real length metadata so `<<A:8, Rest/binary>>`
+            // can match the remaining sub-binary.
+            let elems: Vec<Expr> = parts.into_iter().map(|(e, _w)| e).collect();
+            return Ok(Expr::List(elems));
         }
         match self.bump() {
             Some(Tok::Num(n)) => Ok(Expr::Int(n)),
