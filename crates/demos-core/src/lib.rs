@@ -728,6 +728,22 @@ const STD_EXC_PARENT: &[(&str, &str)] = &[
     ("IndexError", "Exception"),
     ("ZeroDivisionError", "ArithmeticError"),
     ("ArithmeticError", "Exception"),
+    ("UnsupportedOperationException", "RuntimeException"),
+    ("NoSuchElementException", "RuntimeException"),
+    ("ConcurrentModificationException", "RuntimeException"),
+    ("SecurityException", "RuntimeException"),
+    ("OutOfMemoryError", "Error"),
+    ("StackOverflowError", "Error"),
+    ("RuntimeError", "Exception"),
+    ("LookupError", "Exception"),
+    ("IndexError", "LookupError"),
+    ("KeyError", "LookupError"),
+    ("EOFError", "Exception"),
+    ("OSError", "Exception"),
+    ("IOError", "OSError"),
+    ("OverflowError", "ArithmeticError"),
+    ("AttributeError", "Exception"),
+    ("NotImplementedError", "RuntimeError"),
 ];
 
 fn subtype_closure(em: &Emitter, ty: &str) -> alloc::vec::Vec<String> {
