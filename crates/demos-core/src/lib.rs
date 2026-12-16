@@ -218,6 +218,8 @@ struct Emitter {
     /// variable name -> concrete class it was constructed as (`X x = new Y()` => x:Y). Used to
     /// resolve `recv.m()` on the actual class, walking the base chain to the method's declaration.
     var_types: core::cell::RefCell<BTreeMap<String, String>>,
+    /// variable name -> element type of its list value (Str or I64), so `arr[i]` types correctly.
+    list_elem: core::cell::RefCell<BTreeMap<String, Ty>>,
     /// method name -> the classes that declare a method of that name (so a chain walk can pick the
     /// most-derived declaration).
     meth_owners: BTreeMap<String, Vec<String>>,
@@ -241,6 +243,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         structs: BTreeMap::new(),
         methods: BTreeMap::new(),
         var_types: core::cell::RefCell::new(BTreeMap::new()),
+        list_elem: core::cell::RefCell::new(BTreeMap::new()),
         meth_owners: BTreeMap::new(),
         memory: ast.memory,
         generics: ast.generics,
@@ -589,8 +592,17 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
             }
             let v = emit_expr(em, b, e)?; b.define(n, v);
             record_var_class(em, n, e);
+            // Track the element type of a list-valued variable so `arr[i]` is typed correctly.
+            if let Expr::List(xs) = e {
+                if matches!(xs.first(), Some(Expr::Str(_))) { em.list_elem.borrow_mut().insert(n.clone(), Ty::Str); }
+            }
         }
-        Stmt::Assign(n, e) => { let v = emit_expr(em, b, e)?; b.define(n, v); record_var_class(em, n, e); }
+        Stmt::Assign(n, e) => {
+            let v = emit_expr(em, b, e)?; b.define(n, v); record_var_class(em, n, e);
+            if let Expr::List(xs) = e {
+                if matches!(xs.first(), Some(Expr::Str(_))) { em.list_elem.borrow_mut().insert(n.clone(), Ty::Str); }
+            }
+        }
         Stmt::ExprStmt(e) => { let _ = emit_expr(em, b, e)?; }
         Stmt::Return(e) => {
             // `return (c ? a : b)` — lower to a REAL value branch so only the taken arm runs
@@ -707,6 +719,19 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
 }
 
 fn clone_stmts(s: &[Stmt]) -> Vec<Stmt> { s.to_vec() }
+
+/// Best-effort element type of a list value: a literal's first element, or the tracked type of a
+/// dict/list map field. Returns Ty::Str only when we can see a string element; else Ty::I64.
+fn list_elem_ty(em: &Emitter, e: &Expr) -> Ty {
+    match e {
+        Expr::List(xs) => match xs.first() {
+            Some(Expr::Str(_)) => Ty::Str,
+            _ => Ty::I64,
+        },
+        Expr::Var(n) => em.list_elem.borrow().get(n).copied().unwrap_or(Ty::I64),
+        _ => Ty::I64,
+    }
+}
 
 /// True when the memory model represents class/struct instances as reference (heap) objects that
 /// are mutated in place — so a method assigning `this.f` is visible to the caller. Includes Arc
@@ -1221,7 +1246,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
         }
         Expr::Index(a, i) => {
             let av = emit_expr(em, b, a)?; let iv = emit_expr(em, b, i)?;
-            b.coll_op(easy_lang_ir::CollOp::ListGet, &[av, iv])
+            // If the element type is known to be a string, the read yields a Str (so typed backends
+            // use a reference slot). Default is i64.
+            let elem_ty = list_elem_ty(em, a);
+            b.coll_op_ty(easy_lang_ir::CollOp::ListGet, &[av, iv], elem_ty)
         }
         Expr::Dict(kvs) => {
             let mut vs = Vec::new();
