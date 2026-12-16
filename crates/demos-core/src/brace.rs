@@ -234,6 +234,10 @@ impl P {
     fn bump(&mut self) -> Tk { let x = self.t.get(self.i).cloned().unwrap_or(Tk::Eof); self.i += 1; x }
     fn at_op(&self, s: &str) -> bool { matches!(self.peek(), Tk::Op(o) if *o == s) }
     fn at_kw(&self, s: &str) -> bool { matches!(self.peek(), Tk::Id(w) if w == s) }
+    /// True if the current token is `(` and the next token is `)` (i.e. `()`).
+    fn at_op_after_parens(&self) -> bool {
+        self.at_op("(") && matches!(self.peek_n(1), Tk::Op(")"))
+    }
     fn eat_op(&mut self, s: &str) -> Result<(), String> {
         if self.at_op(s) { self.i += 1; Ok(()) } else { Err(alloc::format!("demo: expected `{}`", s)) }
     }
@@ -1243,6 +1247,28 @@ impl P {
                 Ok(Expr::Call(alloc::format!("__new_{}", tyn), Vec::new()))
             }
             Tk::Id(w) => {
+                // Generic construction in expression position: `ArrayList<Int>()` / `List<T>()`.
+                // `w` is already consumed; if the next token is `<` followed by a balanced
+                // `<...>` then `(`, lower to an empty list (or a typed constructor).
+                if self.at_op("<") {
+                    let save = self.i;
+                    let mut depth = 0i32;
+                    while !matches!(self.peek(), Tk::Eof) {
+                        if self.at_op("<") { depth += 1; }
+                        else if self.at_op(">") { depth -= 1; if depth == 0 { self.i += 1; break; } }
+                        self.i += 1;
+                    }
+                    if self.at_op("(") && self.at_op_after_parens() {
+                        self.i += 1; // '('
+                        self.i += 1; // ')'
+                        // `Ty<...>()` — empty generic construction
+                        if matches!(w.as_str(), "ArrayList"|"List"|"LinkedList"|"Vector"|"MutableList"|"Array") {
+                            return Ok(Expr::List(Vec::new()));
+                        }
+                        return Ok(Expr::Call(alloc::format!("__new_{}", w), Vec::new()));
+                    }
+                    self.i = save; // not a generic construction; rewind
+                }
                 // Implicit member access: a bare field name inside a method body means `this.field`
                 // (C++/Kotlin/Scala semantics), unless it's immediately called or dotted.
                 if self.cur_fields.iter().any(|f| f == &w)
