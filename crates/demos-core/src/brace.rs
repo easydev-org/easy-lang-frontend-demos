@@ -819,11 +819,22 @@ impl P {
             };
             // arm separator: `->`, `=>`, or `:`
             if self.at_op("->") || self.at_op("=>") || self.at_op(":") { self.i += 1; }
-            // arm body: braced block or a single statement
+            // arm body: a braced block, or a run of statements until the next `case`/`default`/`}`.
             let body = if self.at_op("{") {
                 self.parse_block_as_stmts()?
             } else {
-                alloc::vec![self.parse_stmt()?]
+                let mut b = alloc::vec::Vec::new();
+                loop {
+                    while self.at_op(";") || self.at_op(",") { self.i += 1; }
+                    if self.at_op("}") || self.at_kw("case") || self.at_kw("default") || self.at_kw("else")
+                        || matches!(self.peek(), Tk::Eof) { break; }
+                    let st = self.parse_stmt()?;
+                    // A `break` in a switch arm just ends the arm (no fallthrough); drop it so it is
+                    // not mistaken for a loop break at emit.
+                    if matches!(st, Stmt::Break) { break; }
+                    b.push(st);
+                }
+                b
             };
             arms.push((pat, body));
             if self.at_op(";") || self.at_op(",") { self.i += 1; }

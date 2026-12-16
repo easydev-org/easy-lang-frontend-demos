@@ -1169,7 +1169,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             let res = b.bin(*op, lv, rv);
             // 32-bit `int` arithmetic wraps: if both operands are 32-bit ints and this is an
             // arithmetic op (not a comparison), truncate the result to 32 bits.
-            if !op.is_compare() && is_int_expr(em, l) && is_int_expr(em, r) {
+            if !op.is_compare() && !matches!(op, BinOp::And | BinOp::Or) && is_int_expr(em, l) && is_int_expr(em, r) {
                 b.trunc_i32(res)
             } else {
                 res
