@@ -66,10 +66,10 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
         }
         if c == '.' { out.push(Tok::Dot); i += 1; continue; }
         let two: String = b[i..core::cmp::min(i + 2, b.len())].iter().collect();
-        if matches!(two.as_str(), "->" | "==" | "!=" | "<=" | ">=" | "=/=") {
+        if matches!(two.as_str(), "->" | "==" | "!=" | "<=" | ">=" | "=/=" | "<<" | ">>") {
             out.push(Tok::Op(two)); i += 2; continue;
         }
-        if "+-*/<>=(),[];|".contains(c) {
+        if "+-*/<>=(),[];|:".contains(c) {
             out.push(Tok::Op(c.to_string())); i += 1; continue;
         }
         return Err("erl: unexpected char".into());
@@ -159,6 +159,34 @@ impl P {
         self.primary()
     }
     fn primary(&mut self) -> Result<Expr, String> {
+        // Bit-string construction `<<E1:W1, E2:W2, ...>>` -> big-endian packed integer.
+        if self.at_op("<<") {
+            self.i += 1;
+            let mut parts: Vec<(Expr, i64)> = Vec::new();
+            while !self.at_op(">>") && self.peek().is_some() {
+                let e = self.expr()?;
+                let w = if self.at_op(":") {
+                    self.i += 1;
+                    match self.bump() { Some(Tok::Num(n)) => n, _ => 8 }
+                } else { 8 };
+                parts.push((e, w));
+                if self.at_op(",") { self.i += 1; } else { break; }
+            }
+            self.expect_op(">>")?;
+            // fold: acc = acc * 2^w + e
+            let mut acc: Option<Expr> = None;
+            for (e, w) in parts {
+                let shifted = match &acc {
+                    None => e,
+                    Some(a) => {
+                        let mul = Expr::Int(1i64 << w.min(62));
+                        Expr::Bin(BinOp::Add, Box::new(Expr::Bin(BinOp::Mul, Box::new(a.clone()), Box::new(mul))), Box::new(e))
+                    }
+                };
+                acc = Some(shifted);
+            }
+            return Ok(acc.unwrap_or(Expr::Int(0)));
+        }
         match self.bump() {
             Some(Tok::Num(n)) => Ok(Expr::Int(n)),
             Some(Tok::Str(s)) => Ok(Expr::Str(s)),
