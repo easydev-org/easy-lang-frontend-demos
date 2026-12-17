@@ -655,7 +655,7 @@ pub fn parse_dialect(src: &str, d: &'static IndentDialect) -> Result<Ast, String
                     }
                     let mbi = p.body_indent(bi)?;
                     let body = p.block(mbi)?;
-                    methods.push(Func { name: mname, tparams: Vec::new(), params, ret: Ty::I64, body });
+                    methods.push(Func { name: mname, tparams: Vec::new(), params, ret: Ty::I64, body, is_static: false });
                 } else if matches!(lt.first(), Some(Tok::Id(w)) if w == "pass") {
                     p.pos += 1;
                 } else {
@@ -695,7 +695,7 @@ pub fn parse_dialect(src: &str, d: &'static IndentDialect) -> Result<Ast, String
         }
         let bi = p.body_indent(indent)?;
         let body = p.block(bi)?;
-        funcs.push(Func { name, tparams: Vec::new(), params, ret: Ty::I64, body });
+        funcs.push(Func { name, tparams: Vec::new(), params, ret: Ty::I64, body, is_static: false });
         let _ = base_indent;
     }
     if funcs.is_empty() { return Err("indent: no functions".to_string()); }

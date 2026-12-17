@@ -429,7 +429,7 @@ pub fn parse(src: &str) -> Result<Ast, String> {
         let body = p.body()?;
         if !matches!(p.peek(), Some(Tok::Dot)) { return Err("erl: expected . after clause".into()); }
         p.i += 1;
-        funcs.push(Func { name, tparams: Vec::new(), params, ret: Ty::I64, body });
+        funcs.push(Func { name, tparams: Vec::new(), params, ret: Ty::I64, body, is_static: false });
     }
     if funcs.is_empty() { return Err("erl: no functions".into()); }
     Ok(Ast {

@@ -318,7 +318,7 @@ impl P {
                 }
             }
         }
-        Ok(Func { name, tparams: Vec::new(), params, ret, body })
+        Ok(Func { name, tparams: Vec::new(), params, ret, body, is_static: false })
     }
 
     /// params `(a: T, b)` and optional `-> T` / `: T` return.
@@ -435,7 +435,7 @@ impl P {
                     let prev = core::mem::replace(&mut self.cur_fields, fields.iter().map(|(n,_)| n.clone()).collect());
                     let body = self.parse_block_body()?;
                     self.cur_fields = prev;
-                    methods.push(Func { name: mname, tparams: Vec::new(), params, ret, body });
+                    methods.push(Func { name: mname, tparams: Vec::new(), params, ret, body, is_static: false });
                 } else { self.i += 1; }
             }
             self.eat_op("}")?;
@@ -475,11 +475,16 @@ impl P {
         let mut methods = Vec::new();
         while !self.at_op("}") {
             // Skip access/qualifier modifiers (public static final ...), then parse the member.
+            // Remember whether `static` appeared: a static method has no `this` receiver.
+            let mut is_static = false;
             let mut skipped = true;
             while skipped {
                 skipped = false;
                 for m in ["public", "private", "protected", "static", "final", "abstract", "override", "virtual", "internal", "sealed", "open"] {
-                    if self.at_kw(m) { self.i += 1; skipped = true; }
+                    if self.at_kw(m) {
+                        if m == "static" { is_static = true; }
+                        self.i += 1; skipped = true;
+                    }
                 }
                 if self.at_op(":") { self.i += 1; skipped = true; }
             }
@@ -496,7 +501,7 @@ impl P {
                 let body = self.parse_block_body()?;
                 self.cur_fields = prev;
                 // Stored as a method named `__ctor` (distinct from fields/methods).
-                methods.push(Func { name: String::from("__ctor"), tparams: Vec::new(), params, ret: Ty::Unit, body });
+                methods.push(Func { name: String::from("__ctor"), tparams: Vec::new(), params, ret: Ty::Unit, body, is_static: false });
                 continue;
             }
             // member: Type name ( `(` => method, else field )
@@ -510,7 +515,7 @@ impl P {
                 // Abstract declaration (interface): `Type a();` / `fun a(): T` with no body.
                 if !self.at_op("{") {
                     if self.at_op(";") { self.i += 1; }
-                    methods.push(Func { name: mname, tparams: Vec::new(), params, ret: if ret == Ty::Unit { mt } else { ret }, body: Vec::new() });
+                    methods.push(Func { name: mname, tparams: Vec::new(), params, ret: if ret == Ty::Unit { mt } else { ret }, body: Vec::new(), is_static });
                     continue;
                 }
                 self.eat_op("{")?;
@@ -521,7 +526,7 @@ impl P {
                 if self.syn.implicit_return && matches!(body.last(), Some(Stmt::ExprStmt(_))) {
                     if let Some(Stmt::ExprStmt(last)) = body.pop() { body.push(Stmt::Return(last)); }
                 }
-                methods.push(Func { name: mname, tparams: Vec::new(), params, ret: if ret == Ty::Unit { mt } else { ret }, body });
+                methods.push(Func { name: mname, tparams: Vec::new(), params, ret: if ret == Ty::Unit { mt } else { ret }, body, is_static });
             } else {
                 fields.push((mname, mt));
                 if self.at_op(";") { self.i += 1; }

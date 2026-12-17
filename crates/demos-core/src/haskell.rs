@@ -577,7 +577,7 @@ pub fn parse_dialect(src: &str, d: &'static MlDialect) -> Result<Ast, String> {
         if let Some(existing) = funcs.iter_mut().find(|f| f.name == name) {
             existing.body = body;
         } else {
-            funcs.push(Func { name, tparams: Vec::new(), params, ret: Ty::I64, body });
+            funcs.push(Func { name, tparams: Vec::new(), params, ret: Ty::I64, body, is_static: false });
         }
     }
     if !toplevel.is_empty() {

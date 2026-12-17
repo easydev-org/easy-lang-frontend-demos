@@ -126,6 +126,9 @@ pub struct Func {
     pub params: Vec<(String, Ty)>,
     pub ret: Ty,
     pub body: Vec<Stmt>,
+    /// A `static` class member in a Java/C#-like source. Static members have no `this` receiver
+    /// and, when named `main`, become the program entry (not a mangled `Class__main`).
+    pub is_static: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -338,12 +341,21 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     // no special notion; this is exactly how Kael lowers `fun Recv.name`).
     for s in &ast.structs {
         for m in &s.methods {
+            if m.name == "__ctor" { /* constructors are inlined at allocation sites below */ }
             let mut m2 = m.clone();
-            m2.name = alloc::format!("{}__{}", s.name, m.name);
-            // Prepend the receiver as `this`. It is a REFERENCE to the object instance (Unit maps
-            // to a reference slot on typed backends: a long[]/int64[]/map handle), not an i64.
-            if !m2.params.iter().any(|(n, _)| n == "this") {
-                m2.params.insert(0, (String::from("this"), Ty::Unit));
+            // `static` members have no receiver. A `static main` is the program entry: emit it as
+            // plain `main` (so ProgramBuilder moves it to funcs[0]) rather than `Class__main`.
+            if m2.is_static {
+                m2.name = if m.name == "main" { String::from("main") } else { alloc::format!("{}__{}", s.name, m.name) };
+                // A `static main()`/`main(String[])` entry must be callable with zero args; drop any
+                // parameters from the entry signature (they are unused for our entry convention).
+                if m.name == "main" { m2.params.clear(); }
+            } else {
+                m2.name = alloc::format!("{}__{}", s.name, m.name);
+                // Prepend the receiver as `this` (a REFERENCE to the instance; Unit -> reference slot).
+                if !m2.params.iter().any(|(n, _)| n == "this") {
+                    m2.params.insert(0, (String::from("this"), Ty::Unit));
+                }
             }
             if m2.tparams.is_empty() { ordered.push(m2); } else { templates.insert(m2.name.clone(), m2); }
         }
@@ -533,7 +545,7 @@ fn lift_lambdas_in_expr(e: &mut Expr, lifted: &mut Vec<Func>, counter: &mut usiz
         }
         let mut lp: Vec<(String, Ty)> = caps.iter().map(|c| (c.clone(), Ty::I64)).collect();
         lp.push((String::from("__arg"), Ty::I64));
-        let lf = Func { name: name.clone(), tparams: Vec::new(), params: lp, ret: Ty::I64, body: else_branch };
+        let lf = Func { name: name.clone(), tparams: Vec::new(), params: lp, ret: Ty::I64, body: else_branch, is_static: false };
         *changed = true;
         lifted.push(lf);
         *e = Expr::ClosureRef(name, caps);
@@ -550,7 +562,7 @@ fn lift_lambdas_in_expr(e: &mut Expr, lifted: &mut Vec<Func>, counter: &mut usiz
         // Lift: params = caps (as i64) then lambda params (as i64); body = lambda body.
         let mut lp: Vec<(String, Ty)> = caps.iter().map(|c| (c.clone(), Ty::I64)).collect();
         for p in params { lp.push((p.clone(), Ty::I64)); }
-        let lf = Func { name: name.clone(), tparams: Vec::new(), params: lp, ret: Ty::I64, body: body.clone() };
+        let lf = Func { name: name.clone(), tparams: Vec::new(), params: lp, ret: Ty::I64, body: body.clone(), is_static: false };
         *changed = true;
         // Also lift lambdas nested inside this lambda's body (so they get indices too).
         lifted.push(lf);
@@ -1659,9 +1671,9 @@ mod generics_tests {
     fn ast(g: GenericsStrategy) -> Ast {
         let tmpl = Func { name: "twice".into(), tparams: vec!["T".into()],
             params: vec![("a".into(), Ty::I64)], ret: Ty::I64,
-            body: vec![Stmt::Return(Expr::Bin(BinOp::Add, Box::new(Expr::Var("a".into())), Box::new(Expr::Var("a".into()))))] };
+            body: vec![Stmt::Return(Expr::Bin(BinOp::Add, Box::new(Expr::Var("a".into())), Box::new(Expr::Var("a".into()))))], is_static: false };
         let main = Func { name: "main".into(), tparams: vec![], params: vec![], ret: Ty::Unit,
-            body: vec![Stmt::ExprStmt(Expr::Call("twice<i64>".into(), vec![Expr::Int(21)]))] };
+            body: vec![Stmt::ExprStmt(Expr::Call("twice<i64>".into(), vec![Expr::Int(21)]))], is_static: false };
         Ast { funcs: vec![main, tmpl], structs: vec![], memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: g }
     }
     #[test]
