@@ -804,10 +804,11 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
                 }
             }
             let mut v = emit_expr(em, b, e)?;
-            // 32-bit `int`: wrap the value at the assignment point (Java/C# overflow semantics).
+            // 32-bit `int`: type the register as I32 so backends do 32-bit arithmetic directly
+            // (no separate TruncI32); the width is carried by the register type.
             if matches!(dt, Some(Ty::I32)) {
                 em.int_vars.borrow_mut().insert(n.clone());
-                v = b.trunc_i32(v);
+                v = b.as_i32(v);
             }
             b.define(n, v);
             record_var_class(em, n, e);
@@ -824,7 +825,7 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
         Stmt::Assign(n, e) => {
             let mut v = emit_expr(em, b, e)?;
             if em.int_vars.borrow().contains(n) {
-                v = b.trunc_i32(v);
+                v = b.as_i32(v);
             }
             b.define(n, v); record_var_class(em, n, e);
             if let Expr::List(xs) = e {
@@ -1238,10 +1239,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
         Expr::Bin(op, l, r) => {
             let lv = emit_expr(em, b, l)?; let rv = emit_expr(em, b, r)?;
             let res = b.bin(*op, lv, rv);
-            // 32-bit `int` arithmetic wraps: if both operands are 32-bit ints and this is an
-            // arithmetic op (not a comparison), truncate the result to 32 bits.
+            // 32-bit `int` arithmetic: keep the result typed I32 (the backends narrow the op), so
+            // overflow wraps at 32 bits without an extra TruncI32 instruction.
             if !op.is_compare() && !matches!(op, BinOp::And | BinOp::Or) && is_int_expr(em, l) && is_int_expr(em, r) {
-                b.trunc_i32(res)
+                b.as_i32(res)
             } else {
                 res
             }
