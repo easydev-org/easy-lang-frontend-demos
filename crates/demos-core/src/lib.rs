@@ -245,6 +245,10 @@ struct Emitter {
     list_elem: core::cell::RefCell<BTreeMap<String, Ty>>,
     /// Variables declared as 32-bit `int`: their assignments wrap to 32 bits.
     int_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
+    /// Variables holding a fixed-size array from `new T[n]`: name -> (length register). Indexing
+    /// such a variable emits the O(1) `ArrOp` (bounded) form instead of a dict/list op, so array
+    /// element reads/writes are constant-time (the list-dict fallback is O(n) per access).
+    array_len: core::cell::RefCell<BTreeMap<String, Expr>>,
     /// method name -> the classes that declare a method of that name (so a chain walk can pick the
     /// most-derived declaration).
     meth_owners: BTreeMap<String, Vec<String>>,
@@ -270,6 +274,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         var_types: core::cell::RefCell::new(BTreeMap::new()),
         list_elem: core::cell::RefCell::new(BTreeMap::new()),
         int_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
+        array_len: core::cell::RefCell::new(BTreeMap::new()),
         meth_owners: BTreeMap::new(),
         memory: ast.memory,
         generics: ast.generics,
@@ -293,8 +298,11 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
             cur = bs.base.clone();
         }
         em.structs.insert(flat.name.clone(), flat.clone());
-        // Derived methods override base ones of the same name (later declaration wins).
+        // Derived methods override base ones of the same name (later declaration wins). STATIC
+        // members are NOT instance methods: they have no receiver and are emitted as free
+        // functions, so they must not enter `em.methods` (which routes `m()` to `this.m()`).
         for m in &flat.methods {
+            if m.is_static { continue; }
             em.methods.insert(m.name.clone(), flat.name.clone());
             em.meth_owners.entry(m.name.clone()).or_default().push(flat.name.clone());
         }
@@ -408,6 +416,24 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         }
     }
     for (i, f) in ordered.iter().enumerate() { em.fns.insert(f.name.clone(), i as u16); }
+    // Static class methods were emitted as `Class__name` with no receiver. Also register them under
+    // their bare name so a call `name(...)` (no receiver) resolves to the static method — this is
+    // how Java/C# call a static method: `Bench.fib(x)` or, within the class, `fib(x)`.
+    {
+        let mut bare: BTreeMap<String, u16> = BTreeMap::new();
+        let mut ambiguous: alloc::collections::BTreeSet<String> = alloc::collections::BTreeSet::new();
+        for st in &ast.structs {
+            for m in &st.methods {
+                if m.is_static && m.name != "main" {
+                    let mangled = alloc::format!("{}__{}", st.name, m.name);
+                    if let Some(&fi) = em.fns.get(&mangled) {
+                        if bare.insert(m.name.clone(), fi).is_some() { ambiguous.insert(m.name.clone()); }
+                    }
+                }
+            }
+        }
+        for (name, fi) in bare { if !ambiguous.contains(&name) && !em.fns.contains_key(&name) { em.fns.insert(name, fi); } }
+    }
     let mut pb = ProgramBuilder::new();
     for f in &ordered {
         let func = emit_func(&em, f)?;
@@ -811,6 +837,13 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
                 v = b.as_i32(v);
             }
             b.define(n, v);
+            // `new T[n]` -> record the length expression so indexing uses O(1) bounded array
+            // ops (ArrOp) instead of the O(n) list/dict fallback.
+            if let Expr::Call(fname, cargs) = e {
+                if fname == "__zeros" && cargs.len() == 1 {
+                    em.array_len.borrow_mut().insert(n.clone(), cargs[0].clone());
+                }
+            }
             record_var_class(em, n, e);
             // Track the element type of a list-valued variable so `arr[i]` is typed correctly.
             if let Expr::List(xs) = e {
@@ -858,12 +891,22 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
             let v = emit_expr(em, b, e)?; b.ret(v);
         }
         Stmt::IndexAssign(a, i, v) => {
-            // a[i] = v  -> CollOp::DictSet, which the runtime/backends handle as a list index-store
-            // (and a dict key-set) in place.
             let arr = emit_expr(em, b, a)?;
             let idx = emit_expr(em, b, i)?;
             let val = emit_expr(em, b, v)?;
-            let updated = b.coll_op(easy_lang_ir::CollOp::DictSet, &[arr, idx, val]);
+            // Fixed array from `new T[n]`: O(1) bounds-checked store (ArrOp is 1-based).
+            if let Expr::Var(vn) = a {
+                if let Some(len_ast) = em.array_len.borrow().get(vn).cloned() {
+                    let lr = emit_expr(em, b, &len_ast)?;
+                    let one = b.const_i64(1);
+                    let i1 = b.bin(BinOp::Add, idx, one);
+                    let l1 = b.bin(BinOp::Add, lr, one);
+                    b.arr_set_bounded(arr, i1, l1, val);
+                    b.define(vn, arr);
+                    return Ok(());
+                }
+            }
+            let updated = b.coll_op(easy_lang_ir::CollOp::ListSet, &[arr, idx, val]);
             if let Expr::Var(n) = a { b.define(n, updated); }
         }
         Stmt::FieldAssign(a, fname, v) => {
@@ -1289,37 +1332,15 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let v = emit_expr(em, b, &args[0])?;
                 return Ok(b.coll_op(easy_lang_ir::CollOp::Len, &[v]));
             }
-            // `__zeros(n)` — a new list of `n` zero elements (`new int[n]`). Built by a loop:
-            //   lst = []; i = 0; while i < n { lst = push(lst, 0); i++ }
+            // `__zeros(n)` — a fixed array of `n` elements (`new int[n]`). Emitted as a real
+            // `ArrOp::Zeros` (a native int64[] / cranelift heap block / JVM long[]), NOT a
+            // growable list — so element access is O(1) with no boxing. The array is 1-based
+            // internally (ArrOp convention), so we allocate n+1 and add 1 to every user index.
             if name == "__zeros" && args.len() == 1 {
                 let n = emit_expr(em, b, &args[0])?;
-                let lst = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
-                b.define("__z_lst", lst);
-                let zero = b.const_i64(0);
-                b.define("__z_i", zero);
-                let nc = n;
-                b.while_loop(
-                    |bb| {
-                        let i = bb.load("__z_i")?;
-                        let nv = bb.const_i64(0);
-                        let _ = nv;
-                        let limit = nc;
-                        Ok(bb.bin(BinOp::Lt, i, limit))
-                    },
-                    |bb| {
-                        let l = bb.load("__z_lst")?;
-                        let z = bb.const_i64(0);
-                        // push a zero: Append mutates in place and returns the list.
-                        let pushed = bb.builtin(easy_lang_ir::B::Append, &[l, z], Ty::Unit);
-                        bb.define("__z_lst", pushed);
-                        let i = bb.load("__z_i")?;
-                        let one = bb.const_i64(1);
-                        let ni = bb.bin(BinOp::Add, i, one);
-                        bb.define("__z_i", ni);
-                        Ok(())
-                    },
-                ).map_err(|e| alloc::format!("{}", e))?;
-                return b.load("__z_lst").map_err(|e| alloc::format!("{}", e));
+                let one = b.const_i64(1);
+                let n1 = b.bin(BinOp::Add, n, one); // capacity n+1 (slot 0 unused)
+                return Ok(b.zeros(&[n1]));
             }
             // `cond ? a : b` (ternary) — lowered to `a*cond + b*(1-cond)` where `cond` is a bool (0/1).
             // Correct for numeric a,b (the common case in these demos).
@@ -1549,8 +1570,17 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
         }
         Expr::Index(a, i) => {
             let av = emit_expr(em, b, a)?; let iv = emit_expr(em, b, i)?;
-            // If the element type is known to be a string, the read yields a Str (so typed backends
-            // use a reference slot). Default is i64.
+            // Fixed array from `new T[n]`: O(1) bounds-checked read. ArrOp is 1-based, so the
+            // 0-based user index i becomes i+1, and the length guard is n+1 (capacity).
+            if let Expr::Var(vn) = &**a {
+                if let Some(len_ast) = em.array_len.borrow().get(vn).cloned() {
+                    let lr = emit_expr(em, b, &len_ast)?;
+                    let one = b.const_i64(1);
+                    let i1 = b.bin(BinOp::Add, iv, one);
+                    let l1 = b.bin(BinOp::Add, lr, one);
+                    return Ok(b.arr_index_bounded(av, i1, l1));
+                }
+            }
             let elem_ty = list_elem_ty(em, a);
             b.coll_op_ty(easy_lang_ir::CollOp::ListGet, &[av, iv], elem_ty)
         }
