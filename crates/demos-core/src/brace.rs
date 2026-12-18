@@ -153,6 +153,15 @@ fn tokenize(src: &str) -> Result<Vec<Tk>, String> {
             out.push(Tk::Str(s));
             continue;
         }
+        // Three-character JavaScript operators: `===` / `!==` are strict equality (same codegen
+        // as `==` / `!=` in the demo subset).
+        if i + 2 < b.len() {
+            match &b[i..i + 3] {
+                b"===" => { out.push(Tk::Op("==")); i += 3; continue; }
+                b"!==" => { out.push(Tk::Op("!=")); i += 3; continue; }
+                _ => {}
+            }
+        }
         let two: Option<&'static str> = if i + 1 < b.len() {
             match &b[i..i + 2] {
                 b"==" => Some("=="), b"!=" => Some("!="), b"<=" => Some("<="), b">=" => Some(">="),
@@ -710,6 +719,21 @@ impl P {
             let body = self.parse_block_as_stmts()?;
             return Ok(Stmt::While(c, body));
         }
+        // `do { body } while (cond);` — lower to `{ body; while (cond) { body } }` (the first
+        // iteration always runs, matching do-while). `break`/`continue` behave as expected.
+        if self.at_kw("do") {
+            self.i += 1;
+            let body = self.parse_block_as_stmts()?;
+            let cond = if self.at_kw("while") {
+                self.i += 1;
+                let c = if self.at_op("(") { self.i += 1; let c = self.expr()?; self.eat_op(")")?; c } else { self.expr()? };
+                if self.at_op(";") { self.i += 1; }
+                c
+            } else { Expr::Bool(true) };
+            let mut stmts = body.clone();
+            stmts.push(Stmt::While(cond, body));
+            return Ok(Stmt::Block(stmts));
+        }
         // try { .. } catch (T e) { .. } catch (e: T) { .. } [finally { .. }]
         if self.at_kw("try") {
             self.i += 1;
@@ -960,7 +984,7 @@ impl P {
         let post = if self.at_op(")") { None } else { Some(self.parse_expr_stmt_nosemi()?) };
         self.eat_op(")")?;
         let mut body = self.parse_block_as_stmts()?;
-        if let Some(p) = post { body.push(p); }
+        if let Some(p) = post { crate::inject_post_into_continue(&mut body, &p); body.push(p); }
         // for (init; cond; post) body  ==  { init; while (cond) body }
         Ok(Stmt::Block(alloc::vec![init, Stmt::While(cond, body)]))
     }
@@ -978,7 +1002,7 @@ impl P {
                 Tk::Op(")") => { depth -= 1; if depth == 0 { break; } }
                 Tk::Op(";") if depth == 1 => return false,
                 Tk::Op(":") if depth == 1 => return true,
-                Tk::Id(w) if depth == 1 && (w == "in" || w == ":") => return true,
+                Tk::Id(w) if depth == 1 && (w == "in" || w == "of" || w == ":") => return true,
                 _ => {}
             }
             j += 1;
@@ -1011,9 +1035,9 @@ impl P {
             }
             let _ = save;
         }
-        // optional `:=` / `:` / `in`
+        // optional `:=` / `:` / `in` / `of`
         if self.at_op(":") || self.at_op(":=") { self.i += 1; }
-        else if self.at_kw("in") { self.i += 1; }
+        else if self.at_kw("in") || self.at_kw("of") { self.i += 1; }
         self.no_brace_lit = true;
         let coll = self.expr();
         self.no_brace_lit = false;
@@ -1131,6 +1155,7 @@ impl P {
             // post may be an assignment (`i = i + 1`) rather than a plain expression.
             let post_stmt = if self.at_op("{") { None } else { Some(self.parse_go_for_post()?) };
             let mut body = self.parse_block_as_stmts()?;
+            if let Some(ref p) = post_stmt { crate::inject_post_into_continue(&mut body, p); }
             if let Some(p) = post_stmt { body.push(p); }
             return Ok(Stmt::Block(alloc::vec![init, Stmt::While(cond, body)]));
         }

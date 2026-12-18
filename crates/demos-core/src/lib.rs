@@ -722,6 +722,50 @@ fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
     }
 }
 
+/// `lists:map(f, xs)` / `lists:filter(f, xs)`: build a new list by applying `f` (a closure
+/// value) to each element. Uses `CollOp` primitives only, so it works on every target.
+fn emit_list_hof(em: &Emitter, b: &mut FnBuilder, which: &str, f: u32, xs: u32) -> Result<u32, String> {
+    let n = b.coll_op(easy_lang_ir::CollOp::Len, &[xs]);
+    let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+    let zero = b.const_i64(0);
+    let one = b.const_i64(1);
+    b.define("__hof_i", zero);
+    b.define("__hof_out", out);
+    let xs_name = alloc::format!("__hof_xs_{}", b.block_count());
+    // Seed the input list as a variable so while_loop threads it.
+    b.define(&xs_name, xs);
+    let is_map = which == "lists:map";
+    b.while_loop(
+        |bb| {
+            let i = bb.load("__hof_i").map_err(|e| alloc::format!("{}", e))?;
+            Ok(bb.bin(BinOp::Lt, i, n))
+        },
+        |bb| {
+            let i = bb.load("__hof_i").map_err(|e| alloc::format!("{}", e))?;
+            let xs_v = bb.load(&xs_name).map_err(|e| alloc::format!("{}", e))?;
+            let elem = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[xs_v, i]);
+            let r = bb.call_ind(f, elem);
+            let cur = bb.load("__hof_out").map_err(|e| alloc::format!("{}", e))?;
+            let out2 = if is_map {
+                bb.builtin(easy_lang_ir::B::Append, &[cur, r], Ty::Unit)
+            } else {
+                let zero2 = bb.const_i64(0);
+                let keep = bb.bin(BinOp::Ne, r, zero2);
+                bb.if_else_value(keep,
+                    |bb2| Ok(bb2.builtin(easy_lang_ir::B::Append, &[cur, elem], Ty::Unit)),
+                    |bb2| Ok(cur),
+                ).map_err(|e| alloc::format!("{}", e))?
+            };
+            bb.define("__hof_out", out2);
+            let i2 = bb.load("__hof_i").map_err(|e| alloc::format!("{}", e))?;
+            let i3 = bb.bin(BinOp::Add, i2, one);
+            bb.define("__hof_i", i3);
+            Ok(())
+        },
+    ).map_err(|e| alloc::format!("{}", e))?;
+    b.load("__hof_out").map_err(|e| alloc::format!("{}", e))
+}
+
 fn emit_func(em: &Emitter, f: &Func) -> Result<easy_lang_ir::Func, String> {
     em.var_types.borrow_mut().clear();
     let params: Vec<(&str, Ty)> = f.params.iter().map(|(n, t)| (n.as_str(), *t)).collect();
@@ -738,19 +782,49 @@ fn emit_func(em: &Emitter, f: &Func) -> Result<easy_lang_ir::Func, String> {
     Ok(b.finish())
 }
 
+/// C-style `for (init; cond; post) body`: a `continue` inside `body` must still run `post`
+/// before jumping back to the loop head. Rewrite every `continue` in the body into
+/// `{ post; continue }` (recursively, without descending into nested loops).
+pub fn inject_post_into_continue(body: &mut Vec<Stmt>, post: &Stmt) {
+    for s in body.iter_mut() {
+        match s {
+            Stmt::Continue => {
+                let p = post.clone();
+                *s = Stmt::Block(alloc::vec![p, Stmt::Continue]);
+            }
+            Stmt::If(_, t, e) => { inject_post_into_continue(t, post); inject_post_into_continue(e, post); }
+            Stmt::Block(b) => inject_post_into_continue(b, post),
+            Stmt::Try(t, _, _, h, fin) => {
+                inject_post_into_continue(t, post); inject_post_into_continue(h, post); inject_post_into_continue(fin, post);
+            }
+            // Do not descend into inner loops: their `continue` belongs to them.
+            Stmt::While(..) | Stmt::ForEach(..) => {}
+            _ => {}
+        }
+    }
+}
+
 fn emit_block(em: &Emitter, b: &mut FnBuilder, body: &[Stmt]) -> Result<(), String> {
     if em.memory == MemoryModel::Arc {
         // ARC insertion: a variable that holds a freshly-owned object (+1 from NewObj or a +1
         // retain) is released once when its scope ends. Copies retain. This is real refcount
         // management lowered to the backend's ObjRetain/ObjRelease instructions.
         let mut owned: Vec<String> = Vec::new();
-        for s in body { emit_stmt_arc(em, b, s, &mut owned)?; }
+        for s in body {
+            emit_stmt_arc(em, b, s, &mut owned)?;
+            // A `break` / `continue` / `return` / `throw` inside a branch terminates that block;
+            // skip the remaining statements instead of emitting unreachable code.
+            if b.is_terminated() { break; }
+        }
         for n in owned.iter().rev() {
             if let Ok(r) = b.load(n) { b.obj_release(r); }
         }
         Ok(())
     } else {
-        for s in body { emit_stmt(em, b, s)?; }
+        for s in body {
+            emit_stmt(em, b, s)?;
+            if b.is_terminated() { break; }
+        }
         Ok(())
     }
 }
@@ -1373,6 +1447,24 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if (name == "lists:sort" || name == "lists:sort") && args.len() == 1 {
                 let a = emit_expr(em, b, &args[0])?;
                 return Ok(b.builtin(easy_lang_ir::B::Sorted, &[a], Ty::Unit));
+            }
+            // `__tuple(a, b, ...)` — a tuple is a small list in this demo subset.
+            if name == "__tuple" {
+                let mut vs = Vec::new();
+                for a in args { vs.push(emit_expr(em, b, a)?); }
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &vs));
+            }
+            // `__tuple_get(i, t)` — element i of a tuple/list.
+            if name == "__tuple_get" && args.len() == 2 {
+                let i = emit_expr(em, b, &args[0])?;
+                let t = emit_expr(em, b, &args[1])?;
+                return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[t, i]));
+            }
+            // `lists:map(fun, xs)` — apply a function value to each element (higher-order).
+            if (name == "lists:map" || name == "lists:filter") && args.len() == 2 {
+                let f = emit_expr(em, b, &args[0])?;
+                let xs = emit_expr(em, b, &args[1])?;
+                return emit_list_hof(em, b, name, f, xs);
             }
             // `str(x)` — stringify a value (template-string interpolation).
             if name == "str" && args.len() == 1 {

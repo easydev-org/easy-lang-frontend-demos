@@ -37,10 +37,53 @@ impl Plugin for Cimo {
 easy_lang_plugin!(Cimo);
 
 pub fn parse_ok(src: &str) -> Result<Ast, String> {
-    let toks = tokenize(src)?;
-    let mut p = P { t: toks, i: 0, cur_fields: Vec::new() };
+    // Preprocessor directives (`#include <...>`, `#define ...`) are line-oriented: strip them.
+    let cleaned: String = src
+        .lines()
+        .map(|l| if l.trim_start().starts_with('#') { "" } else { l })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let toks = tokenize(&cleaned)?;
+    let mut p = P { t: toks, i: 0, cur_fields: Vec::new(), enums: Vec::new() };
     let mut ast = Ast::new().with_memory(MemoryModel::Arc); // C++ objects => ARC
     while !matches!(p.peek(), Tk::Eof) {
+        // `using namespace std;` / `using std::cout;`
+        if p.at_kw("using") {
+            while !p.at_op(";") && !matches!(p.peek(), Tk::Eof) { p.i += 1; }
+            if p.at_op(";") { p.i += 1; }
+            continue;
+        }
+        // `namespace ns { ... }` — inline the body (names inside are callable directly; `ns::f`
+        // calls resolve at emit via the last `::` segment).
+        if p.at_kw("namespace") {
+            p.i += 1;
+            let _name = p.ident()?;
+            p.eat_op("{")?;
+            while !p.at_op("}") && !matches!(p.peek(), Tk::Eof) {
+                if p.at_kw("struct") || p.at_kw("class") { ast.structs.push(p.parse_struct()?); }
+                else if p.at_kw("template") { let f = p.parse_template_func()?; ast.funcs.push(f); }
+                else { ast.funcs.push(p.parse_func()?); }
+            }
+            p.eat_op("}")?;
+            continue;
+        }
+        // `enum Name { A, B = 5, C };` — constants in declaration order (starting at 0).
+        if p.at_kw("enum") {
+            p.i += 1;
+            if matches!(p.peek(), Tk::Id(_)) && !p.at_op("{") { let _ = p.ident()?; }
+            p.eat_op("{")?;
+            let mut val: i64 = 0;
+            while !p.at_op("}") && !matches!(p.peek(), Tk::Eof) {
+                let en = p.ident()?;
+                if p.at_op("=") { p.i += 1; if let Tk::Num(n) = p.bump() { val = n; } }
+                p.enums.push((en, val));
+                val += 1;
+                if p.at_op(",") { p.i += 1; } else { break; }
+            }
+            p.eat_op("}")?;
+            if p.at_op(";") { p.i += 1; }
+            continue;
+        }
         if p.at_kw("struct") || p.at_kw("class") { ast.structs.push(p.parse_struct()?); }
         else if p.at_kw("template") { let f = p.parse_template_func()?; ast.funcs.push(f); }
         else if p.at_kw("extern") {
@@ -150,7 +193,7 @@ fn is_builtin_kw(w: &str) -> bool {
     matches!(w, "int"|"let"|"const"|"auto"|"var"|"float"|"double"|"bool"|"void"|"if"|"else"|"while"|"return"|"print"|"new"|"this"|"true"|"false"|"struct"|"class"|"template")
 }
 
-struct P { t: Vec<Tk>, i: usize, cur_fields: Vec<String> }
+struct P { t: Vec<Tk>, i: usize, cur_fields: Vec<String>, enums: Vec<(String, i64)> }
 
 impl P {
     fn peek(&self) -> &Tk { self.t.get(self.i).unwrap_or(&Tk::Eof) }
@@ -333,8 +376,12 @@ impl P {
     }
 
     fn parse_block_as_stmts(&mut self) -> Result<Vec<Stmt>, String> {
-        self.eat_op("{")?;
-        self.parse_block_body()
+        if self.at_op("{") {
+            self.i += 1;
+            return self.parse_block_body();
+        }
+        // C allows a single unbraced statement as a control-flow body.
+        Ok(alloc::vec![self.parse_stmt()?])
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
@@ -433,6 +480,8 @@ impl P {
                 }
             }
         }
+        if self.at_kw("break") { self.i += 1; self.eat_op(";")?; return Ok(Stmt::Break); }
+        if self.at_kw("continue") { self.i += 1; self.eat_op(";")?; return Ok(Stmt::Continue); }
         if self.at_kw("if") {
             self.i += 1;
             self.eat_op("(")?;
@@ -478,7 +527,7 @@ impl P {
                 let post = if self.at_op(")") { None } else { Some(self.parse_simple_nosemi()?) };
                 self.eat_op(")")?;
                 let mut body = self.parse_block_as_stmts()?;
-                if let Some(p) = post { body.push(p); }
+                if let Some(p) = post { demos_core::inject_post_into_continue(&mut body, &p); body.push(p); }
                 return Ok(Stmt::Block(alloc::vec![init, Stmt::While(cond, body)]));
             }
             // `for (T x : coll) body` — range-based for (C++11).
@@ -569,14 +618,18 @@ impl P {
             };
             return Ok(Stmt::ExprStmt(call));
         }
-        // `std::cout << a << "x" << std::endl;` — C++ stream print.
-        if self.at_kw("std") && matches!(self.peek_n(1), Tk::Op("::")) && matches!(self.peek_n(2), Tk::Id(w) if w == "cout") {
-            self.i += 3;
+        // `std::cout << a << "x" << std::endl;` (or bare `cout`/`endl` after `using namespace std;`).
+        let is_cout = (self.at_kw("std") && matches!(self.peek_n(1), Tk::Op("::")) && matches!(self.peek_n(2), Tk::Id(w) if w == "cout"))
+            || (self.at_kw("cout") && matches!(self.peek_n(1), Tk::Op("<<")));
+        if is_cout {
+            if self.at_kw("std") { self.i += 3; } else { self.i += 1; }
             let mut acc: Option<Expr> = None;
             loop {
                 self.eat_op("<<")?;
-                if self.at_kw("std") && matches!(self.peek_n(1), Tk::Op("::")) && matches!(self.peek_n(2), Tk::Id(w) if w == "endl") {
-                    self.i += 3;
+                let is_endl = (self.at_kw("std") && matches!(self.peek_n(1), Tk::Op("::")) && matches!(self.peek_n(2), Tk::Id(w) if w == "endl"))
+                    || self.at_kw("endl");
+                if is_endl {
+                    if self.at_kw("std") { self.i += 3; } else { self.i += 1; }
                     break;
                 }
                 if self.at_op(";") { break; }
@@ -708,6 +761,16 @@ impl P {
                 Ok(Expr::Call(alloc::format!("__new_{}", tyname), Vec::new()))
             }
             Tk::Id(name) => {
+                // `ns::name` — qualified call: resolve by the unqualified name (namespaces are inlined).
+                if self.at_op("::") && matches!(self.peek_n(1), Tk::Id(_)) {
+                    self.i += 1;
+                    let n2 = self.ident()?;
+                    return self.finish_call(n2);
+                }
+                // Enum constant: a bare identifier declared by an earlier `enum` becomes its value.
+                if let Some((_, v)) = self.enums.iter().find(|(n, _)| *n == name) {
+                    return Ok(Expr::Int(*v));
+                }
                 if self.at_op("<") {
                     // template call `f<T>(...)`: consume `<...>` into the name `f<T>`.
                     let save = self.i;
@@ -739,7 +802,17 @@ impl P {
             }
             Tk::Op("(") => { let e = self.expr()?; self.eat_op(")")?; Ok(e) }
             Tk::Op("{") => {
-                // object/record literal `{ a: 1, b: 2 }` (C++ aggregate init)
+                // `{ a: 1, b: 2 }` record literal vs `{ 1, 2, 3 }` brace initializer list.
+                let is_record = matches!(self.peek(), Tk::Id(_)) && matches!(self.peek_n(1), Tk::Op(":"));
+                if !is_record {
+                    let mut xs = Vec::new();
+                    while !self.at_op("}") {
+                        xs.push(self.expr()?);
+                        if self.at_op(",") { self.i += 1; } else { break; }
+                    }
+                    self.eat_op("}")?;
+                    return Ok(Expr::List(xs));
+                }
                 let mut fields = Vec::new();
                 while !self.at_op("}") {
                     let n = self.ident()?;

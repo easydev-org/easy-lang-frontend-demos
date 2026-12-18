@@ -69,7 +69,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
         if matches!(two.as_str(), "->" | "==" | "!=" | "<=" | ">=" | "=/=" | "<<" | ">>" | "++") {
             out.push(Tok::Op(two)); i += 2; continue;
         }
-        if "+-*/<>=(),[];|:".contains(c) {
+        if "+-*/<>=(),[];|:{}".contains(c) {
             out.push(Tok::Op(c.to_string())); i += 1; continue;
         }
         return Err("erl: unexpected char".into());
@@ -257,6 +257,38 @@ impl P {
                 }
                 self.i = save; // not a binary-match binding; fall through to expression
             }
+            // tuple pattern `{A, B} = Expr` — bind each element of the tuple literal via a
+            // synthetic `__tuple_get(i, T)`.
+            if self.at_op("{") {
+                let save = self.i;
+                self.i += 1;
+                let mut names: Vec<String> = Vec::new();
+                let mut ok = true;
+                while !self.at_op("}") && self.peek().is_some() {
+                    match self.peek().cloned() {
+                        Some(Tok::Id(v)) => { names.push(v); self.i += 1; }
+                        _ => { ok = false; break; }
+                    }
+                    if self.at_op(",") { self.i += 1; } else { break; }
+                }
+                if ok && self.at_op("}") {
+                    self.i += 1;
+                    if matches!(self.peek(), Some(Tok::Op(o)) if o == "=") {
+                        self.i += 1;
+                        let name = alloc::format!("__tup_{}", self.i);
+                        let src = self.expr()?;
+                        out.push(Stmt::Let(name.clone(), None, src));
+                        for (k, v) in names.iter().enumerate() {
+                            let idx = Expr::Int(k as i64);
+                            let get = Expr::Call(String::from("__tuple_get"), alloc::vec![idx, Expr::Var(name.clone())]);
+                            out.push(Stmt::Let(v.clone(), None, get));
+                        }
+                        if self.at_op(",") { self.i += 1; continue; }
+                        break;
+                    }
+                }
+                self.i = save;
+            }
             // simple `var = expr` binding
             if let Some(Tok::Id(v)) = self.peek().cloned() {
                 if matches!(self.peek_n(1), Some(Tok::Op(o)) if o == "=") {
@@ -283,6 +315,48 @@ impl P {
             break;
         }
         Ok(out)
+    }
+
+    /// Parse a comma-sequenced fun body that ends at the atom `end` (not a `.`).
+    fn body_until_end(&mut self) -> Result<Vec<Stmt>, String> {
+        let mut out: Vec<Stmt> = Vec::new();
+        loop {
+            if matches!(self.peek(), Some(Tok::Atom(a)) if a == "end") { self.i += 1; break; }
+            // `Var = expr` binding
+            if let Some(Tok::Id(v)) = self.peek().cloned() {
+                if matches!(self.peek_n(1), Some(Tok::Op(o)) if o == "=") {
+                    self.i += 2;
+                    let e = self.expr()?;
+                    out.push(Stmt::Let(v, None, e));
+                    if self.at_op(",") { self.i += 1; continue; }
+                    if matches!(self.peek(), Some(Tok::Atom(a)) if a == "end") { self.i += 1; break; }
+                    return Err("erl: expected , or end in fun".into());
+                }
+            }
+            let e = self.expr()?;
+            if self.at_op(",") {
+                self.i += 1;
+                out.push(Stmt::ExprStmt(e));
+                continue;
+            }
+            if matches!(self.peek(), Some(Tok::Atom(a)) if a == "end") {
+                self.i += 1;
+                out.push(Stmt::Return(e));
+                break;
+            }
+            return Err("erl: expected , or end in fun".into());
+        }
+        Ok(out)
+    }
+
+    /// `begin E1, E2, ... end` — sequence of expressions; value is the last.
+    fn parse_begin(&mut self) -> Result<Expr, String> {
+        // `begin` was consumed by the caller (primary bumps the token before dispatching).
+        let stmts = self.body_until_end()?; // reuses the `end` terminator; `begin` bodies allow `,`
+        // `body_until_end` treats the last expr as Return; we need an expression value, so rebuild
+        // from the parsed statements: use the `__apply` thunk trick or a lambda call.
+        let lam = Expr::Lambda(Vec::new(), stmts);
+        Ok(Expr::Call(String::from("__apply"), alloc::vec![lam]))
     }
 
     fn expr(&mut self) -> Result<Expr, String> { self.compare() }
@@ -369,7 +443,25 @@ impl P {
         match self.bump() {
             Some(Tok::Num(n)) => Ok(Expr::Int(n)),
             Some(Tok::Str(s)) => Ok(Expr::Str(s)),
-            Some(Tok::Id(v)) => Ok(Expr::Var(v)),
+            Some(Tok::Id(v)) => {
+                // A call on a variable holding a fun: `F(A, B)` -> `__apply(F, [A, B])`.
+                if self.at_op("(") {
+                    self.i += 1;
+                    let mut args = Vec::new();
+                    if !self.at_op(")") {
+                        loop {
+                            args.push(self.expr()?);
+                            if self.at_op(",") { self.i += 1; } else { break; }
+                        }
+                    }
+                    self.expect_op(")")?;
+                    let mut all = alloc::vec![Expr::Var(v)];
+                    all.extend(args);
+                    Ok(Expr::Call(String::from("__apply"), all))
+                } else {
+                    Ok(Expr::Var(v))
+                }
+            }
             Some(Tok::Atom(a)) if a == "if" => {
                 // Erlang `if Cond1 -> E1; Cond2 -> E2; true -> E end`
                 //  -> nested ternary  (Cond1 ? E1 : (Cond2 ? E2 : E))
@@ -399,6 +491,31 @@ impl P {
                     acc = Expr::Call("__ternary".to_string(), alloc::vec![c, e, acc]);
                 }
                 Ok(acc)
+            }
+            Some(Tok::Atom(a)) if a == "begin" => self.parse_begin(),
+            Some(Tok::Atom(a)) if a == "fun" => {
+                // `fun(X) -> Body end` — anonymous function.
+                if self.at_op("(") {
+                    self.i += 1;
+                    let mut params = Vec::new();
+                    if !self.at_op(")") {
+                        loop {
+                            match self.bump() {
+                                Some(Tok::Id(v)) => params.push((v, Ty::I64)),
+                                Some(Tok::Atom(v)) => params.push((v, Ty::I64)),
+                                _ => return Err("erl: bad fun param".into()),
+                            }
+                            if self.at_op(",") { self.i += 1; } else { break; }
+                        }
+                    }
+                    self.expect_op(")")?;
+                    if !self.at_op("->") { return Err("erl: expected -> in fun".into()); }
+                    self.i += 1;
+                    let body = self.body_until_end()?;
+                    Ok(Expr::Lambda(params.into_iter().map(|(v, _)| v).collect(), body))
+                } else {
+                    Err("erl: unbound fun".into())
+                }
             }
             Some(Tok::Atom(a)) => {
                 // a parenthesised application: `f(...)`, or `io:format(...)`, or `io:puts(...)`
@@ -450,6 +567,15 @@ impl P {
                 let e = self.expr()?;
                 self.expect_op(")")?;
                 Ok(e)
+            }
+            Some(Tok::Op(o)) if o == "{" => {
+                let mut items = Vec::new();
+                while !self.at_op("}") && self.peek().is_some() {
+                    items.push(self.expr()?);
+                    if self.at_op(",") { self.i += 1; } else { break; }
+                }
+                self.expect_op("}")?;
+                Ok(Expr::Call(String::from("__tuple"), items))
             }
             Some(Tok::Op(o)) if o == "[" => {
                 // list literal [a, b, ...] -> Expr::List
@@ -503,10 +629,24 @@ pub fn parse(src: &str) -> Result<Ast, String> {
         let mut clauses: Vec<(Vec<(String, Ty)>, Option<LambdaPat>, Vec<Stmt>)> = Vec::new();
         loop {
             let (params, pat0) = p.parse_clause_params()?;
+            // optional `when Guard` clause guard: turn the clause into `if Guard -> body else` by
+            // wrapping it as a guarded lambda body (pattern + guard both checked in the dispatch).
+            let mut guard: Option<Expr> = None;
+            if p.at_atom("when") {
+                p.i += 1;
+                guard = Some(p.expr()?);
+            }
             if !p.at_op("->") { return Err("erl: expected ->".into()); }
             p.i += 1;
             let body = p.body()?;
-            clauses.push((params, pat0, body));
+            if let Some(g) = guard {
+                // wrap the clause body in `if g { body } else { false-fallthrough }`
+                let mut else_branch: Vec<Stmt> = alloc::vec![Stmt::Return(Expr::Int(0))];
+                let body2 = alloc::vec![Stmt::If(g, body, core::mem::take(&mut else_branch))];
+                clauses.push((params, pat0, body2));
+            } else {
+                clauses.push((params, pat0, body));
+            }
             if !p.at_op(";") { break; }
             let save = p.i;
             p.i += 1;
