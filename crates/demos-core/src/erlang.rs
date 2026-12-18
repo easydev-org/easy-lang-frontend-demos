@@ -541,7 +541,21 @@ impl P {
                                 let fmt = it.next().unwrap();
                                 let list = it.next().unwrap();
                                 let n = match &fmt {
-                                    Expr::Str(f) => f.matches("~p").count().max(1),
+                                    Expr::Str(f) => {
+                                        // Count format directives (`~p`, `~s`, `~w`, `~b`, ...) that
+                                        // consume an argument; `~n`/`~~` do not.
+                                        let ch: Vec<char> = f.chars().collect();
+                                        let mut c = 0usize;
+                                        let mut k = 0usize;
+                                        while k + 1 < ch.len() {
+                                            if ch[k] == '~' {
+                                                let d = ch[k + 1];
+                                                if d != 'n' && d != '~' { c += 1; }
+                                                k += 2;
+                                            } else { k += 1; }
+                                        }
+                                        c.max(1)
+                                    }
                                     _ => 1,
                                 };
                                 match list {
