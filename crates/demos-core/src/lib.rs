@@ -47,6 +47,11 @@ pub enum Expr {
     Not(Box<Expr>),
     /// A call to a user function / template instance / builtin (`print`, `len`, ...).
     Call(String, Vec<Expr>),
+    /// A method call `recv.name(args)` with the receiver kept separate from the arguments.
+    /// Kept distinct from `Call` so the emitter resolves methods by the receiver's type (user
+    /// class chain first, then builtin methods of that receiver kind) instead of guessing by
+    /// the bare method name.
+    Method(Box<Expr>, String, Vec<Expr>),
     /// `a[i]` (list index).
     Index(Box<Expr>, Box<Expr>),
     /// `{f: e, ...}` record / object literal (string-keyed, struct-like).
@@ -211,6 +216,19 @@ pub enum GenericsStrategy {
 
 impl Default for GenericsStrategy { fn default() -> Self { GenericsStrategy::Mono } }
 
+/// Static receiver kind for method dispatch (`recv.m(args)`): resolved from the receiver
+/// expression / declared type so builtin methods are chosen by the receiver's type rather than
+/// by the bare method name. `Unknown` falls back to the legacy name-based lookup (dynamic langs).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum RecvKind { Str, List, Dict, StrBuilder, Unknown }
+
+/// Classic library class names whose static calls (`Math.max`, `String.format`, `Arrays.sort`,
+/// `Integer.parseInt`, ...) are dispatched by class path rather than by receiver value.
+fn is_lib_class(n: &str) -> bool {
+    matches!(n, "Math" | "String" | "Arrays" | "Collections" | "Objects" | "Character" | "Boolean"
+        | "Integer" | "Long" | "Int32" | "Console" | "Double" | "Float" | "Short" | "Byte" | "System")
+}
+
 /// A whole demo program: functions (+ structs with methods) and the entry name (`main`).
 #[derive(Clone, Debug)]
 pub struct Ast {
@@ -225,10 +243,16 @@ pub struct Ast {
     /// Classes with a `static { ... }` initializer block (their static fields live on one
     /// per-class pseudo-instance created at entry).
     pub static_init_classes: Vec<String>,
+    /// Hosted external types referenced by the program (e.g. `java.lang.StringBuilder`,
+    /// `java.util.HashMap`): `(local name, fully-qualified host name)`. Emitted into HIR type
+    /// metadata so backends can identify them as external types.
+    pub extern_types: Vec<(String, String)>,
+    /// Semantic signatures of external/foreign symbols (`extern_sigs` in HIR).
+    pub extern_sigs: Vec<(String, easy_lang_ir::FnSig)>,
 }
 
 impl Default for Ast {
-    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono, externs: Vec::new(), static_init_classes: Vec::new() } }
+    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono, externs: Vec::new(), static_init_classes: Vec::new(), extern_types: Vec::new(), extern_sigs: Vec::new() } }
 }
 
 impl Ast {
@@ -258,6 +282,9 @@ struct Emitter {
     var_types: core::cell::RefCell<BTreeMap<String, String>>,
     /// variable name -> element type of its list value (Str or I64), so `arr[i]` types correctly.
     list_elem: core::cell::RefCell<BTreeMap<String, Ty>>,
+    /// variable name -> static receiver kind (Str/List/Dict/StrBuilder) for type-directed method
+    /// dispatch (so `x.get()` on a user class is not mistaken for a container builtin).
+    var_kinds: core::cell::RefCell<BTreeMap<String, RecvKind>>,
     /// Variables declared as 32-bit `int`: their assignments wrap to 32 bits.
     int_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
     /// Variables holding a fixed-size array from `new T[n]`: name -> (length register). Indexing
@@ -307,6 +334,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         methods: BTreeMap::new(),
         var_types: core::cell::RefCell::new(BTreeMap::new()),
         list_elem: core::cell::RefCell::new(BTreeMap::new()),
+        var_kinds: core::cell::RefCell::new(BTreeMap::new()),
         int_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         array_len: core::cell::RefCell::new(BTreeMap::new()),
         meth_owners: BTreeMap::new(),
@@ -585,6 +613,62 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         let func = emit_func(&em, f)?;
         pb.add(func);
     }
+    // Preserve semantic type metadata from the frontend for backends/optimizers: user types
+    // (classes/structs/interfaces/records) and hosted external types, with field types, plus the
+    // target memory model and any external-call signatures.
+    {
+        use easy_lang_ir::{FnSig, MemoryKind, TypeDef, TypeKind, TyRef};
+        let tyref_of = |t: Ty| TyRef::Scalar(t);
+        let mut tdefs: Vec<TypeDef> = Vec::new();
+        let mut name_to_id: BTreeMap<String, u32> = BTreeMap::new();
+        for (i, sd) in ast.structs.iter().enumerate() {
+            let kind = if sd.methods.iter().any(|m| m.body.is_empty()) && sd.fields.is_empty() { TypeKind::Interface } else { TypeKind::Class };
+            let tf = TypeDef {
+                id: i as u32,
+                name: sd.name.clone(),
+                kind,
+                base: None,
+                ifaces: Vec::new(),
+                fields: sd.fields.iter().map(|(n, t)| (n.clone(), tyref_of(*t))).collect(),
+                methods: sd.methods.iter()
+                    .filter(|m| m.name != "__ctor" && m.name != "__fieldinit" && m.name != "__static_init")
+                    .map(|m| (m.name.clone(), FnSig {
+                        params: m.params.iter().map(|(_, t)| tyref_of(*t)).collect(),
+                        ret: tyref_of(m.ret),
+                        abi: String::new(),
+                        attrs: Vec::new(),
+                    }))
+                    .collect(),
+                is_ref: matches!(ast.memory, MemoryModel::Arc | MemoryModel::Tracing | MemoryModel::Dynamic) && !sd.fields.iter().all(|(_, t)| matches!(t, Ty::I64 | Ty::I32 | Ty::I64 | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Str)),
+            };
+            name_to_id.insert(sd.name.clone(), i as u32);
+            tdefs.push(tf);
+        }
+        // Extern/hosted types (explicit from the frontend plus any `from "ext/..."` symbols).
+        let mut next_id = tdefs.len() as u32;
+        for (local, qual) in &ast.extern_types {
+            if name_to_id.contains_key(local) { continue; }
+            name_to_id.insert(local.clone(), next_id);
+            tdefs.push(TypeDef { id: next_id, name: qual.clone(), kind: TypeKind::External, base: None, ifaces: Vec::new(), fields: Vec::new(), methods: Vec::new(), is_ref: true });
+            next_id += 1;
+        }
+        // Resolve base/interface ids now that all names are known.
+        for (sd, td) in ast.structs.iter().zip(tdefs.iter_mut()) {
+            if let Some(b) = &sd.base { td.base = name_to_id.get(b).copied(); }
+            td.ifaces = sd.ifaces.iter().filter_map(|i| name_to_id.get(i).copied()).collect();
+        }
+        pb.set_types(tdefs);
+        for (sym, sig) in &ast.extern_sigs {
+            pb.set_extern_sig(sym, sig.clone());
+        }
+        let mk = match ast.memory {
+            MemoryModel::Tracing => MemoryKind::Gc,
+            MemoryModel::Arc => MemoryKind::Arc,
+            MemoryModel::Manual | MemoryModel::Ownership => MemoryKind::Manual,
+            MemoryModel::Dynamic => MemoryKind::Dynamic,
+        };
+        pb.set_memory(mk);
+    }
     // Program entry must be `main`; ProgramBuilder::build reorders so funcs[0] is `main`.
     pb.build()
 }
@@ -656,6 +740,7 @@ fn collect_used_expr(e: &Expr, used: &mut alloc::collections::BTreeSet<String>) 
         Expr::Bin(_, a, b) => { collect_used_expr(a, used); collect_used_expr(b, used); }
         Expr::Neg(a) | Expr::Not(a) => collect_used_expr(a, used),
         Expr::Call(_, a) => for x in a { collect_used_expr(x, used); },
+        Expr::Method(r, _, a) => { collect_used_expr(r, used); for x in a { collect_used_expr(x, used); } }
         Expr::Index(a, b) => { collect_used_expr(a, used); collect_used_expr(b, used); }
         Expr::Record(fs) => for (_, v) in fs { collect_used_expr(v, used); },
         Expr::Dict(kv) => for (k, v) in kv { collect_used_expr(k, used); collect_used_expr(v, used); },
@@ -691,6 +776,7 @@ fn lift_lambdas_in_expr(e: &mut Expr, lifted: &mut Vec<Func>, counter: &mut usiz
         Expr::Bin(_, a, b) => { lift_lambdas_in_expr(a, lifted, counter, changed); lift_lambdas_in_expr(b, lifted, counter, changed); }
         Expr::Neg(a) | Expr::Not(a) => lift_lambdas_in_expr(a, lifted, counter, changed),
         Expr::Call(_, a) => for x in a { lift_lambdas_in_expr(x, lifted, counter, changed); },
+        Expr::Method(r, _, a) => { lift_lambdas_in_expr(r, lifted, counter, changed); for x in a { lift_lambdas_in_expr(x, lifted, counter, changed); } }
         Expr::Index(a, b) => { lift_lambdas_in_expr(a, lifted, counter, changed); lift_lambdas_in_expr(b, lifted, counter, changed); }
         Expr::Record(fs) => for (_, v) in fs { lift_lambdas_in_expr(v, lifted, counter, changed); },
         Expr::Dict(kv) => for (k, v) in kv { lift_lambdas_in_expr(k, lifted, counter, changed); lift_lambdas_in_expr(v, lifted, counter, changed); },
@@ -821,6 +907,7 @@ fn walk_stmts_for_calls(s: &Stmt, f: &mut impl FnMut(&str, &[Expr])) {
 fn walk_expr_for_calls(e: &Expr, f: &mut impl FnMut(&str, &[Expr])) {
     match e {
         Expr::Call(n, a) => { f(n, a); for x in a { walk_expr_for_calls(x, f); } }
+        Expr::Method(r, _, a) => { walk_expr_for_calls(r, f); for x in a { walk_expr_for_calls(x, f); } }
         Expr::Bin(_, a, b) => { walk_expr_for_calls(a, f); walk_expr_for_calls(b, f); }
         Expr::Neg(a) | Expr::Not(a) => walk_expr_for_calls(a, f),
         Expr::Index(a, b) => { walk_expr_for_calls(a, f); walk_expr_for_calls(b, f); }
@@ -859,6 +946,56 @@ fn receiver_class_of(em: &Emitter, recv: &Expr) -> Option<String> {
         Expr::Call(n, _) if n.starts_with("__new_") => Some(n["__new_".len()..].to_string()),
         _ => None,
     }
+}
+
+/// Emit a call to a user/interface method `Owner__m` with an already-evaluated receiver `rv`
+/// and argument registers `av`. Handles abstract/interface dispatch on closure values and
+/// overloads by arity. Returns `Ok(None)` when no such method function exists.
+fn emit_user_method(
+    em: &Emitter, b: &mut FnBuilder, owner: &str, target: &str, rv: u32,
+    av: &[u32], args: &[Expr],
+) -> Result<Option<u32>, String> {
+    let mangled = alloc::format!("{}__{}", owner, target);
+    if let Some(&fi) = em.fns.get(&mangled) {
+        let is_abstract = em.abstract_methods.contains(target)
+            && em.structs.get(owner).map(|sd| sd.methods.iter().any(|m| m.name == *target && m.body.is_empty())).unwrap_or(false);
+        if is_abstract {
+            // Receiver may be a concrete subclass instance (dispatch) or a closure value.
+            let recv_expr = args.first();
+            let _ = recv_expr;
+            let concrete_cls = receiver_class_of(em, &Expr::Var(String::from("__nope")));
+            let _ = concrete_cls;
+            // If the receiver is a tracked class instance, its override was already picked by the
+            // caller (resolve_method_owner). Otherwise the receiver holds a closure.
+            if args.is_empty() && av.len() == 0 && args.len() == av.len() {
+                // unreachable normally
+            }
+            let av2: Vec<u32> = {
+                let mut full = alloc::vec![rv];
+                full.extend(av.iter().copied());
+                full
+            };
+            // Closure receiver: rv itself is the function value, arguments are `av`.
+            if av.len() == 1 { return Ok(Some(b.call_ind(rv, av[0]))); }
+            if av.len() == 2 { return Ok(Some(b.call_ind2(rv, av[0], av[1]))); }
+            if !av.is_empty() { return Ok(Some(b.apply(rv, av))); }
+            let rt = ret_ty_of(em, fi);
+            return Ok(Some(b.call(fi, &av2, rt)));
+        }
+        let rt = ret_ty_of(em, fi);
+        let mut full = alloc::vec![rv];
+        full.extend(av.iter().copied());
+        let full = pack_varargs(em, b, fi, full);
+        return Ok(Some(b.call(fi, &full, rt)));
+    }
+    if let Some(&fi) = em.overloads.get(&(mangled.clone(), av.len() + 1)) {
+        let rt = ret_ty_of(em, fi);
+        let mut full = alloc::vec![rv];
+        full.extend(av.iter().copied());
+        let full = pack_varargs(em, b, fi, full);
+        return Ok(Some(b.call(fi, &full, rt)));
+    }
+    Ok(None)
 }
 
 /// Track the concrete class of a variable bound to a `new X` / `X(...)` construction, so later
@@ -918,6 +1055,233 @@ fn emit_list_hof(em: &Emitter, b: &mut FnBuilder, which: &str, f: u32, xs: u32) 
         },
     ).map_err(|e| alloc::format!("{}", e))?;
     b.load("__hof_out").map_err(|e| alloc::format!("{}", e))
+}
+
+/// Static receiver kind of an expression (declared/constructed type), used to dispatch method
+/// calls by the receiver type instead of by the bare method name.
+fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
+    match e {
+        Expr::Str(_) => RecvKind::Str,
+        Expr::List(_) => RecvKind::List,
+        Expr::Dict(_) => RecvKind::Dict,
+        Expr::Var(n) => {
+            if let Some(k) = em.var_kinds.borrow().get(n) { return *k; }
+            if em.int_vars.borrow().contains(n) { return RecvKind::Unknown; }
+            // `this` inside a method: the enclosing class.
+            if n == "this" {
+                let cls = em.cur_class.borrow().clone();
+                if let Some(sd) = em.structs.get(&cls) {
+                    return if sd.fields.iter().any(|(f, t)| t == &Ty::Str) { RecvKind::Unknown } else { RecvKind::Unknown };
+                }
+            }
+            RecvKind::Unknown
+        }
+        Expr::Bin(_, a, b) => match (recv_kind_of(em, a), recv_kind_of(em, b)) {
+            (RecvKind::Str, _) | (_, RecvKind::Str) => RecvKind::Str,
+            _ => RecvKind::Unknown,
+        },
+        Expr::Call(n, _) if n.starts_with("__new_") => {
+            let ty = n["__new_".len()..].rsplit('.').next().unwrap_or("").trim_end_matches("<>");
+            match ty {
+                "StringBuilder" | "StringBuffer" => RecvKind::StrBuilder,
+                "ArrayList" | "LinkedList" | "List" | "Vector" | "Array" => RecvKind::List,
+                "HashMap" | "TreeMap" | "LinkedHashMap" | "Map" | "Dict" | "Dictionary" => RecvKind::Dict,
+                _ => RecvKind::Unknown,
+            }
+        }
+        Expr::Call(n, _) => match n.as_str() {
+            "__zeros" | "__mdzeros" | "listOf" | "mutableListOf" | "arrayListOf" => RecvKind::List,
+            _ => RecvKind::Unknown,
+        },
+        Expr::Method(_, m, _) => match m.as_str() {
+            "toString" | "toUpperCase" | "toLowerCase" | "trim" | "substring" | "replace"
+            | "charAt" | "upper" | "lower" | "strip" | "concat" => RecvKind::Str,
+            "stream" | "filter" | "map" | "mapToInt" | "mapToLong" | "mapToDouble" | "sorted"
+            | "reversed" | "toList" => RecvKind::List,
+            _ => RecvKind::Unknown,
+        },
+        _ => RecvKind::Unknown,
+    }
+}
+
+/// Record the receiver kind of a variable from its declaration type and initializer.
+fn record_var_kind(em: &Emitter, var: &str, dt: &Option<Ty>, rhs: &Expr) {
+    let mut k = recv_kind_of(em, rhs);
+    if k == RecvKind::Unknown {
+        if let Some(Ty::Str) = dt { k = RecvKind::Str; }
+    }
+    if k != RecvKind::Unknown { em.var_kinds.borrow_mut().insert(alloc::string::String::from(var), k); }
+}
+
+/// Builtin methods on a receiver of a known kind (`Str` / `List` / `Dict` / `StrBuilder`).
+/// `recv` is the already-emitted receiver register; `av` holds the argument registers.
+/// Returns `Ok(Some(v))` when handled, `Ok(None)` when the method is not a builtin of this kind.
+fn emit_builtin_method(
+    em: &Emitter, b: &mut FnBuilder, kind: RecvKind, name: &str,
+    recv: u32, recv_expr: &Expr, av: &[u32],
+) -> Result<Option<u32>, String> {
+    use easy_lang_ir::{BinOp as BO, CollOp, B};
+    let _ = em;
+    match kind {
+        RecvKind::Str => {
+            match name {
+                "upper" | "toUpperCase" | "ToUpper" => return Ok(Some(b.builtin(B::Upper, &[recv], Ty::Str))),
+                "lower" | "toLowerCase" | "ToLower" => return Ok(Some(b.builtin(B::Lower, &[recv], Ty::Str))),
+                "trim" | "Trim" | "strip" => return Ok(Some(b.builtin(B::Strip, &[recv], Ty::Str))),
+                "length" | "Length" | "len" | "size" | "Size" => return Ok(Some(b.coll_op(CollOp::Len, &[recv]))),
+                "substring" | "Substring" | "slice" => {
+                    if av.len() == 1 { return Ok(Some(b.coll_op(CollOp::Slice, &[recv, av[0], av[0]]))); }
+                    if av.len() == 2 {
+                        let end = b.bin(BO::Add, av[0], av[1]);
+                        return Ok(Some(b.coll_op(CollOp::Slice, &[recv, av[0], end])));
+                    }
+                    return Ok(None);
+                }
+                "equals" | "Equals" | "equalsIgnoreCase" => {
+                    if av.len() != 1 { return Ok(None); }
+                    if name == "equalsIgnoreCase" {
+                        let a = b.builtin(B::Lower, &[recv], Ty::Str);
+                        let c = b.builtin(B::Lower, &[av[0]], Ty::Str);
+                        return Ok(Some(b.bin(BO::Eq, a, c)));
+                    }
+                    return Ok(Some(b.bin(BO::Eq, recv, av[0])));
+                }
+                "charAt" => {
+                    if av.len() != 1 { return Ok(None); }
+                    let one = b.const_i64(1);
+                    let end = b.bin(BO::Add, av[0], one);
+                    return Ok(Some(b.coll_op(CollOp::Slice, &[recv, av[0], end])));
+                }
+                "indexOf" => {
+                    if av.len() != 1 { return Ok(None); }
+                    return Ok(Some(b.builtin(B::Find, &[recv, av[0]], Ty::I64)));
+                }
+                "contains" | "startsWith" | "endsWith" | "hasPrefix" | "hasSuffix" => {
+                    if av.len() != 1 { return Ok(None); }
+                    let op = match name {
+                        "startsWith" | "hasPrefix" => B::StartsWith,
+                        "endsWith" | "hasSuffix" => B::EndsWith,
+                        _ => B::Contains,
+                    };
+                    return Ok(Some(b.builtin(op, &[recv, av[0]], Ty::Bool)));
+                }
+                "replace" => {
+                    if av.len() != 2 { return Ok(None); }
+                    return Ok(Some(b.builtin(B::Replace, &[recv, av[0], av[1]], Ty::Str)));
+                }
+                "isEmpty" => {
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    return Ok(Some(b.bin(BO::Eq, n, z)));
+                }
+                "split" => {
+                    if av.len() != 1 { return Ok(None); }
+                    return Ok(Some(b.builtin(B::Split, &[recv, av[0]], Ty::Unit)));
+                }
+                "toString" | "ToString" => return Ok(Some(recv)),
+                "concat" => {
+                    if av.len() != 1 { return Ok(None); }
+                    return Ok(Some(b.bin(BO::Add, recv, av[0])));
+                }
+                _ => return Ok(None),
+            }
+        }
+        RecvKind::List => {
+            match name {
+                "add" | "push" | "append" | "Add" | "push_back" | "pushBack" | "AddLast" | "addLast" => {
+                    if av.len() != 1 { return Ok(None); }
+                    return Ok(Some(b.builtin(B::Append, &[recv, av[0]], Ty::Unit)));
+                }
+                "get" | "Get" | "elementAt" => {
+                    if av.len() != 1 { return Ok(None); }
+                    return Ok(Some(b.coll_op(CollOp::ListGet, &[recv, av[0]])));
+                }
+                "size" | "Size" | "count" | "Count" | "len" | "length" | "Length" => {
+                    return Ok(Some(b.coll_op(CollOp::Len, &[recv])));
+                }
+                "sum" | "Sum" => return Ok(Some(b.builtin(B::Sum, &[recv], Ty::I64))),
+                "join" => {
+                    if av.len() != 1 { return Ok(None); }
+                    return Ok(Some(b.builtin(B::Join, &[av[0], recv], Ty::Str)));
+                }
+                "contains" => {
+                    if av.len() != 1 { return Ok(None); }
+                    return Ok(Some(b.builtin(B::Contains, &[recv, av[0]], Ty::Bool)));
+                }
+                "map" | "filter" | "forEach" | "Select" | "Where" | "mapToInt" | "mapToLong" | "mapToDouble" => {
+                    if av.len() != 1 { return Ok(None); }
+                    let which = match name { "Select" => "map", "Where" => "filter",
+                        "mapToInt" | "mapToLong" | "mapToDouble" => "map", other => other };
+                    return Ok(Some(emit_array_method(em, b, which, recv, av[0])?));
+                }
+                "stream" | "toList" | "asReversed" => return Ok(Some(recv)),
+                "isEmpty" => {
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    return Ok(Some(b.bin(BO::Eq, n, z)));
+                }
+                "toString" | "ToString" => return Ok(Some(b.builtin(B::Str, &[recv], Ty::Str))),
+                _ => return Ok(None),
+            }
+        }
+        RecvKind::Dict => {
+            match name {
+                "put" | "Put" | "set" => {
+                    if av.len() != 2 { return Ok(None); }
+                    return Ok(Some(b.coll_op(CollOp::DictSet, &[recv, av[0], av[1]])));
+                }
+                "get" | "Get" => {
+                    if av.len() != 1 { return Ok(None); }
+                    return Ok(Some(b.coll_op(CollOp::DictGet, &[recv, av[0]])));
+                }
+                "containsKey" | "hasKey" => {
+                    if av.len() != 1 { return Ok(None); }
+                    let v = b.coll_op(CollOp::DictGet, &[recv, av[0]]);
+                    let z = b.const_i64(0);
+                    return Ok(Some(b.bin(BO::Ne, v, z)));
+                }
+                "keySet" | "keys" => return Ok(Some(b.builtin(B::Keys, &[recv], Ty::Unit))),
+                "values" | "entries" => return Ok(Some(b.builtin(B::Values, &[recv], Ty::Unit))),
+                "size" | "Size" | "len" | "length" | "count" => return Ok(Some(b.coll_op(CollOp::Len, &[recv]))),
+                "isEmpty" => {
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    return Ok(Some(b.bin(BO::Eq, n, z)));
+                }
+                "remove" => {
+                    if av.len() != 1 { return Ok(None); }
+                    return Ok(Some(b.coll_op(CollOp::DictRemove, &[recv, av[0]])));
+                }
+                "toString" | "ToString" => return Ok(Some(b.builtin(B::Str, &[recv], Ty::Str))),
+                _ => return Ok(None),
+            }
+        }
+        RecvKind::StrBuilder => {
+            match name {
+                "append" => {
+                    if av.len() != 1 { return Ok(None); }
+                    // The builder's value is a string; update the variable holding it so each
+                    // append accumulates (strings are immutable on the IR).
+                    if let Expr::Var(v) = recv_expr {
+                        let sv = b.builtin(B::Str, &[av[0]], Ty::Str);
+                        let joined = b.bin(BO::Add, recv, sv);
+                        b.define(v, joined);
+                        return Ok(Some(joined));
+                    }
+                    return Ok(Some(b.bin(BO::Add, recv, av[0])));
+                }
+                "toString" | "ToString" => return Ok(Some(b.builtin(B::Str, &[recv], Ty::Str))),
+                "length" | "Length" | "len" | "size" => return Ok(Some(b.coll_op(CollOp::Len, &[recv]))),
+                "isEmpty" => {
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    return Ok(Some(b.bin(BO::Eq, n, z)));
+                }
+                _ => return Ok(None),
+            }
+        }
+        RecvKind::Unknown => Ok(None),
+    }
 }
 
 /// Intercept instance method calls `recv.m(args)` / implicit `m(args)` -> `Owner__m(recv, args)`.
@@ -1069,6 +1433,10 @@ fn emit_array_method(em: &Emitter, b: &mut FnBuilder, which: &str, xs: u32, f: u
 
 fn emit_func(em: &Emitter, f: &Func) -> Result<easy_lang_ir::Func, String> {
     em.var_types.borrow_mut().clear();
+    em.var_kinds.borrow_mut().clear();
+    for (pn, pt) in &f.params {
+        if *pt == Ty::Str { em.var_kinds.borrow_mut().insert(pn.clone(), RecvKind::Str); }
+    }
     // Enclosing class for `super(...)` calls: the `Class__method` / `Class____ctor` prefix.
     if let Some((cls, _)) = f.name.split_once("__") {
         if em.structs.contains_key(cls) { *em.cur_class.borrow_mut() = cls.to_string(); }
@@ -1183,6 +1551,7 @@ fn emit_stmt_arc(em: &Emitter, b: &mut FnBuilder, s: &Stmt, owned: &mut Vec<Stri
                     ).map_err(|e| alloc::format!("{}", e))?;
                     b.define(n, v);
                     record_var_class(em, n, e);
+                    record_var_kind(em, n, dt, e);
                     return Ok(());
                 }
             }
@@ -1199,6 +1568,7 @@ fn emit_stmt_arc(em: &Emitter, b: &mut FnBuilder, s: &Stmt, owned: &mut Vec<Stri
             }
             b.define(n, v);
             record_var_class(em, n, e);
+            record_var_kind(em, n, dt, e);
             // Own a reference only if the value is a freshly-allocated / borrowed OBJECT.
             if is_object_expr(e) || matches!(e, Expr::Var(src) if owned.iter().any(|x| x == src)) {
                 owned.push(n.clone());
@@ -1213,6 +1583,7 @@ fn emit_stmt_arc(em: &Emitter, b: &mut FnBuilder, s: &Stmt, owned: &mut Vec<Stri
             if owned.iter().any(|x| x == n) { if let Ok(old) = b.load(n) { b.obj_release(old); } }
             b.define(n, v);
             record_var_class(em, n, e);
+            record_var_kind(em, n, &None, e);
             if rhs_obj { if !owned.iter().any(|x| x == n) { owned.push(n.clone()); } }
             else { owned.retain(|x| x != n); }
             Ok(())
@@ -1245,6 +1616,7 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
                     ).map_err(|e| alloc::format!("{}", e))?;
                     b.define(n, v);
                     record_var_class(em, n, e);
+                    record_var_kind(em, n, dt, e);
                     return Ok(());
                 }
             }
@@ -1264,6 +1636,7 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
                 }
             }
             record_var_class(em, n, e);
+            record_var_kind(em, n, dt, e);
             // Track the element type of a list-valued variable so `arr[i]` is typed correctly.
             if let Expr::List(xs) = e {
                 let et = match xs.first() {
@@ -1279,7 +1652,7 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
             if em.int_vars.borrow().contains(n) {
                 v = b.as_i32(v);
             }
-            b.define(n, v); record_var_class(em, n, e);
+            b.define(n, v); record_var_class(em, n, e); record_var_kind(em, n, &None, e);
             if let Expr::List(xs) = e {
                 let et = match xs.first() {
                     Some(Expr::Str(_)) => Some(Ty::Str),
@@ -2475,6 +2848,52 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             } else {
                 return Err(alloc::format!("demo: unknown function `{}`", target));
             }
+        }
+        Expr::Method(recv, mname, margs) => {
+            // Library static calls (`String.format`, `Arrays.sort`, `Math.max`, ...): the
+            // receiver is a class path, not a value — route to the legacy static-call chain,
+            // which maps them onto builtins / foreign symbols.
+            if let Expr::Var(cls) = &**recv {
+                let last = cls.rsplit('.').next().unwrap_or(cls.as_str());
+                if is_lib_class(last) && b.load(cls).is_err() && em.var_types.borrow().get(cls).is_none() {
+                    return emit_expr(em, b, &Expr::Call(alloc::format!("{}.{}", cls, mname), margs.to_vec()));
+                }
+            }
+            // User class receiver: resolve methods on the class chain FIRST (a user method may
+            // legitimately share a name with a container builtin, e.g. `class X { int get() }`).
+            let kind = recv_kind_of(em, recv);
+            let user_cls = receiver_class_of(em, recv);
+            if let Some(cls) = user_cls.clone() {
+                if let Some(owner) = resolve_method_owner(em, &cls, mname) {
+                    let rv = emit_expr(em, b, recv)?;
+                    let mut av = Vec::new();
+                    for a in margs { av.push(emit_expr(em, b, a)?); }
+                    if let Some(r) = emit_user_method(em, b, &owner, mname, rv, &av, margs)? { return Ok(r); }
+                }
+            }
+            // Unknown receiver kind (dynamic languages, closures, generic values): preserve the
+            // legacy receiver-as-first-arg call path.
+            if kind == RecvKind::Unknown {
+                let mut c = alloc::vec![(**recv).clone()];
+                c.extend(margs.iter().cloned());
+                return emit_expr(em, b, &Expr::Call(mname.clone(), c));
+            }
+            let rv = emit_expr(em, b, recv)?;
+            let mut av = Vec::new();
+            for a in margs { av.push(emit_expr(em, b, a)?); }
+            // Builtin methods of the receiver's static kind (Str/List/Dict/StringBuilder).
+            if let Some(v) = emit_builtin_method(em, b, kind, mname, rv, recv, &av)? { return Ok(v); }
+            // Any user method declared under this name (e.g. an interface default).
+            if let Some(owner) = em.methods.get(mname).cloned() {
+                if let Some(r) = emit_user_method(em, b, &owner, mname, rv, &av, margs)? { return Ok(r); }
+            }
+            // Functional-interface value held in the receiver: `f.apply(x)` etc.
+            if matches!(mname.as_str(), "apply" | "applyAsInt" | "applyAsLong" | "accept" | "run" | "test" | "get" | "call") {
+                if av.len() == 1 { return Ok(b.call_ind(rv, av[0])); }
+                if av.len() == 2 { return Ok(b.call_ind2(rv, av[0], av[1])); }
+                return Ok(b.apply(rv, &av));
+            }
+            return Err(alloc::format!("demo: unknown method `{}`", mname));
         }
         Expr::Index(a, i) => {
             let av = emit_expr(em, b, a)?; let iv = emit_expr(em, b, i)?;

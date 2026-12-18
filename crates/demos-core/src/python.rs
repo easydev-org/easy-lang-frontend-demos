@@ -468,12 +468,12 @@ impl<'a> EP<'a> {
                     self.i += 1;
                     if matches!(self.peek(), Some(Tok::Op(o)) if o == "(") {
                         self.i += 1;
-                        let mut args = alloc::vec![e];
+                        let mut args = Vec::new();
                         if !matches!(self.peek(), Some(Tok::Op(o)) if o == ")") {
                             loop { args.push(self.expr()?); if matches!(self.peek(), Some(Tok::Op(o)) if o == ",") { self.i += 1; } else { break; } }
                         }
                         if matches!(self.peek(), Some(Tok::Op(o)) if o == ")") { self.i += 1; }
-                        e = Expr::Call(m, args);
+                        e = Expr::Method(Box::new(e), m, args);
                         continue;
                     }
                 }
@@ -707,5 +707,7 @@ pub fn parse_dialect(src: &str, d: &'static IndentDialect) -> Result<Ast, String
         generics: d.generics,
         externs: Vec::new(),
         static_init_classes: Vec::new(),
+        extern_types: Vec::new(),
+        extern_sigs: Vec::new(),
     })
 }

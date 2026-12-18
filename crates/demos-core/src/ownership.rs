@@ -50,6 +50,7 @@ fn read_value(e: &Expr, env: &mut BTreeMap<String, State>) -> Result<(), String>
         Expr::Bin(_, a, b) => { read_value(a, env)?; read_value(b, env) }
         Expr::Neg(a) | Expr::Not(a) => read_value(a, env),
         Expr::Call(_, args) => { for a in args { read_value(a, env)?; } Ok(()) }
+        Expr::Method(r, _, args) => { read_value(r, env)?; for a in args { read_value(a, env)?; } Ok(()) }
         Expr::Index(a, i) => { read_value(a, env)?; read_value(i, env) }
         Expr::Record(fs) => { for (_, v) in fs { read_value(v, env)?; } Ok(()) }
         Expr::Dict(kvs) => { for (k, v) in kvs { read_value(k, env)?; read_value(v, env)?; } Ok(()) }

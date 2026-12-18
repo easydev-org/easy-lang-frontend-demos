@@ -1940,7 +1940,7 @@ impl P {
                         continue;
                     }
                     self.i += 1;
-                    let mut args = alloc::vec![e];
+                    let mut args = Vec::new();
                     if !self.at_op(")") { loop { args.push(self.expr()?); if self.at_op(",") { self.i += 1; } else { break; } } }
                     self.eat_op(")")?;
                     // Library static calls: `Math.max(...)`, `System.Math.Max(...)`, `Integer.parseInt(...)`
@@ -1948,9 +1948,16 @@ impl P {
                     let is_lib = matches!(recv_path.as_str(), "Math" | "System.Math" | "Integer" | "Long" | "Int32" | "Console" | "String"
                         | "Arrays" | "Collections" | "Objects" | "Character" | "Boolean" | "Double" | "Float" | "Short" | "Byte" | "System");
                     e = if is_lib {
-                        Expr::Call(alloc::format!("{}.{}", recv_path, f), args[1..].to_vec())
+                        // Static library call (`Math.max`, `String.format`, `Arrays.sort`, ...):
+                        // the receiver is a class path, not a value, so keep it in the callee name.
+                        Expr::Call(alloc::format!("{}.{}", recv_path, f), args)
+                    } else if is_coloncolon {
+                        // Erlang `mod:fun(args)` style — keep the legacy receiver-as-first-arg form.
+                        let mut a2 = alloc::vec![e];
+                        a2.extend(args);
+                        Expr::Call(f, a2)
                     } else {
-                        Expr::Call(f, args)
+                        Expr::Method(Box::new(e), f, args)
                     };
                 } else if let Expr::Var(ename) = &e {
                     // Enum constant: `Color.GREEN` -> `__new_Color(<ordinal>)`.
