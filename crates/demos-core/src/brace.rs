@@ -177,7 +177,7 @@ fn tokenize(src: &str) -> Result<Vec<Tk>, String> {
             b'+' => "+", b'-' => "-", b'*' => "*", b'/' => "/", b'%' => "%",
             b'<' => "<", b'>' => ">", b'=' => "=", b'(' => "(", b')' => ")",
             b'{' => "{", b'}' => "}", b';' => ";", b',' => ",", b'!' => "!",
-            b'.' => ".", b'[' => "[", b']' => "]", b':' => ":", b'&' => "&", b'|' => "|", b'^' => "^", b'~' => "~", b'?' => "?",
+            b'.' => ".", b'[' => "[", b']' => "]", b':' => ":", b'&' => "&", b'|' => "|", b'^' => "^", b'~' => "~", b'?' => "?", b'@' => "@",
             _ => return Err("demo: unexpected char".to_string()),
         };
         out.push(Tk::Op(one));
@@ -205,6 +205,20 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
             while !p.at_op(";") && !matches!(p.peek(), Tk::Eof) { p.i += 1; }
             if p.at_op(";") { p.i += 1; }
             continue;
+        }
+        // Java/Kotlin annotations: `@Name` or `@Name(...)` before a declaration — skip.
+        while p.at_op("@") {
+            p.i += 1;
+            if matches!(p.peek(), Tk::Id(_)) { p.i += 1; }
+            if p.at_op("(") {
+                let mut depth = 0i32;
+                loop {
+                    if p.at_op("(") { depth += 1; }
+                    else if p.at_op(")") { depth -= 1; if depth == 0 { p.i += 1; break; } }
+                    if matches!(p.peek(), Tk::Eof) { break; }
+                    p.i += 1;
+                }
+            }
         }
         // Skip top-level modifiers (`export`, `open class`, `abstract class`, `sealed class`,
         // `final class`, `public`, `private`, `internal`).
@@ -527,6 +541,20 @@ impl P {
         let mut field_inits: Vec<(String, Expr)> = Vec::new();
         let mut methods = Vec::new();
         while !self.at_op("}") {
+            // Skip annotations `@Name(...)` before a member declaration.
+            while self.at_op("@") {
+                self.i += 1;
+                if matches!(self.peek(), Tk::Id(_)) { self.i += 1; }
+                if self.at_op("(") {
+                    let mut depth = 0i32;
+                    loop {
+                        if self.at_op("(") { depth += 1; }
+                        else if self.at_op(")") { depth -= 1; if depth == 0 { self.i += 1; break; } }
+                        if matches!(self.peek(), Tk::Eof) { break; }
+                        self.i += 1;
+                    }
+                }
+            }
             // Skip access/qualifier modifiers (public static final ...), then parse the member.
             // Remember whether `static` appeared: a static method has no `this` receiver.
             let mut is_static = false;
@@ -674,6 +702,30 @@ impl P {
                     return Ok(decls.pop().unwrap());
                 }
                 return Ok(Stmt::Block(decls));
+            }
+        }
+        // Qualified generic declaration: `java.util.List<Integer> xs = ...;`
+        if matches!(self.peek(), Tk::Id(_)) {
+            let mut j = self.i + 1;
+            while matches!(self.t.get(j), Some(Tk::Op("."))) && matches!(self.t.get(j + 1), Some(Tk::Id(_))) { j += 2; }
+            if matches!(self.t.get(j), Some(Tk::Op("<"))) {
+                let mut depth = 0i32;
+                let mut k = j;
+                while k < self.t.len() {
+                    match &self.t[k] {
+                        Tk::Op("<") => depth += 1,
+                        Tk::Op(">") => { depth -= 1; if depth == 0 { break; } }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                if matches!(self.t.get(k + 1), Some(Tk::Id(_))) {
+                    let varname = match self.t.get(k + 1).cloned() { Some(Tk::Id(n)) => n, _ => unreachable!() };
+                    self.i = k + 2;
+                    let e = if self.at_op("=") { self.i += 1; self.expr()? } else { Expr::List(Vec::new()) };
+                    self.end_stmt()?;
+                    return Ok(Stmt::Let(varname, None, e));
+                }
             }
         }
         // Generic type declaration: `ArrayList<Integer> xs = ...` / `List<T> xs;`
@@ -1547,7 +1599,13 @@ impl P {
             Tk::Id(w) if w == "false" || w == "False" => Ok(Expr::Bool(false)),
             Tk::Id(w) if w == "null" || w == "nil" || w == "None" => Ok(Expr::Int(0)),
             Tk::Id(w) if w == "new" => {
-                let tyn = self.ident()?;
+                let mut tyn = self.ident()?;
+                // Qualified type: `new java.util.ArrayList<Integer>()` — consume `.seg` parts and
+                // keep the last segment as the type name.
+                while self.at_op(".") && matches!(self.peek_n(1), Tk::Id(_)) {
+                    self.i += 1;
+                    tyn = self.ident()?;
+                }
                 // Optional generic args `new ArrayList<>()` / `new List<T>()` — skip `<...>`.
                 if self.at_op("<") {
                     let mut depth = 0i32;

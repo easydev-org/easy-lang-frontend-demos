@@ -69,7 +69,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
         if matches!(two.as_str(), "->" | "==" | "!=" | "<=" | ">=" | "=/=" | "<<" | ">>" | "++") {
             out.push(Tok::Op(two)); i += 2; continue;
         }
-        if "+-*/<>=(),[];|:{}".contains(c) {
+        if "+-*/<>=(),[];|:{}#!".contains(c) {
             out.push(Tok::Op(c.to_string())); i += 1; continue;
         }
         return Err("erl: unexpected char".into());
@@ -77,7 +77,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
     Ok(out)
 }
 
-struct P { t: Vec<Tok>, i: usize }
+struct P { t: Vec<Tok>, i: usize, records: alloc::collections::BTreeMap<String, Vec<(String, i64)>> }
 
 impl P {
     fn peek(&self) -> Option<&Tok> { self.t.get(self.i) }
@@ -153,6 +153,37 @@ impl P {
         self.i += 1;
         Ok(Expr::Call(String::from("__apply"), alloc::vec![Expr::LambdaCases(cases), scrut]))
     }
+    /// `receive Pat -> Body; ... end` — pops a message matching the clause tag from the mailbox
+    /// (`__recv_tag_once(tag)`), then runs the clause body. (Single-clause receive is the supported
+    /// demo form; multiple clauses fall through to the first matching tag when present, otherwise
+    /// the first clause body runs.)
+    fn parse_receive_expr(&mut self) -> Result<Expr, String> {
+        self.i += 1; // receive
+        let mut stmts: Vec<Stmt> = Vec::new();
+        loop {
+            if self.at_kw_or_atom("end") { self.i += 1; break; }
+            let pat = match self.peek().cloned() {
+                Some(Tok::Atom(a)) => { self.i += 1; Expr::Str(a) }
+                Some(Tok::Id(_)) => self.expr()?,
+                _ => self.expr()?,
+            };
+            if !self.at_op("->") { return Err("erl: expected -> in receive".into()); }
+            self.i += 1;
+            stmts.push(Stmt::ExprStmt(Expr::Call(String::from("__recv_tag_once"), alloc::vec![pat.clone()])));
+            loop {
+                let e = self.expr()?;
+                if self.at_op(",") { self.i += 1; stmts.push(Stmt::ExprStmt(e)); continue; }
+                stmts.push(Stmt::Return(e));
+                break;
+            }
+            if self.at_op(";") { self.i += 1; continue; }
+            if self.at_kw_or_atom("end") { self.i += 1; }
+            break;
+        }
+        let lam = Expr::Lambda(Vec::new(), stmts);
+        Ok(Expr::Call(String::from("__apply"), alloc::vec![lam]))
+    }
+
     fn peek_n(&self, n: usize) -> Option<&Tok> { self.t.get(self.i + n) }
     fn bump(&mut self) -> Option<Tok> { let r = self.t.get(self.i).cloned(); self.i += 1; r }
     fn expect_op(&mut self, s: &str) -> Result<(), String> {
@@ -299,7 +330,9 @@ impl P {
                     break;
                 }
             }
-            let e = if self.at_kw_or_atom("case") { self.parse_case_expr()? } else { self.expr()? };
+            let e = if self.at_kw_or_atom("case") { self.parse_case_expr()? }
+                    else if self.at_kw_or_atom("receive") { self.parse_receive_expr()? }
+                    else { self.expr()? };
             if self.at_op(",") {
                 out.push(Stmt::ExprStmt(e));
                 self.i += 1;
@@ -362,6 +395,12 @@ impl P {
     fn expr(&mut self) -> Result<Expr, String> { self.compare() }
     fn compare(&mut self) -> Result<Expr, String> {
         let mut l = self.addsub()?;
+        // `A ! B` — send message B to A (lowest precedence, right-assoc enough for demo programs).
+        while self.at_op("!") {
+            self.i += 1;
+            let r = self.addsub()?;
+            l = Expr::Call(String::from("__send"), alloc::vec![l, r]);
+        }
         loop {
             let op = match self.peek() {
                 Some(Tok::Op(o)) if matches!(o.as_str(), "==" | "=/=" | "!=" | "<" | ">" | "<=" | ">=") => o.clone(),
@@ -400,7 +439,19 @@ impl P {
     }
     fn unary(&mut self) -> Result<Expr, String> {
         if self.at_op("-") { self.i += 1; return Ok(Expr::Neg(Box::new(self.unary()?))); }
-        self.primary()
+        let mut e = self.primary()?;
+        while self.at_op("#") {
+            // `R#rec.field` — access field by declaration index; result is `__getrec(R, idx)`.
+            self.i += 1;
+            let rname = match self.bump() { Some(Tok::Atom(n)) => n, _ => return Err("erl: rec name".into()) };
+            // The `.` before a field name is tokenized as `Tok::Dot`.
+            if matches!(self.peek(), Some(Tok::Dot)) { self.i += 1; } else { return Err("erl: expected . in record access".into()); }
+            let f = match self.bump() { Some(Tok::Atom(n)) => n, _ => return Err("erl: field".into()) };
+            let decl = self.records.get(&rname).cloned().unwrap_or_default();
+            let idx = decl.iter().position(|(n, _)| n == &f).unwrap_or(0) as i64;
+            e = Expr::Call(String::from("__getrec"), alloc::vec![e, Expr::Int(idx)]);
+        }
+        Ok(e)
     }
     fn primary(&mut self) -> Result<Expr, String> {
         // Bit-string construction `<<E1:W1, E2:W2, ...>>` -> big-endian packed integer.
@@ -492,6 +543,10 @@ impl P {
                 }
                 Ok(acc)
             }
+            Some(Tok::Atom(a)) if a == "self" => {
+                if self.at_op("(") { self.i += 1; self.expect_op(")")?; }
+                Ok(Expr::Int(0))
+            }
             Some(Tok::Atom(a)) if a == "begin" => self.parse_begin(),
             Some(Tok::Atom(a)) if a == "fun" => {
                 // `fun(X) -> Body end` — anonymous function.
@@ -572,15 +627,47 @@ impl P {
                     }
                     return Ok(Expr::Call(a, args));
                 }
-                // bare atom: `true`/`false`/`ok`
+                // bare atom: `true`/`false`/`ok` — in expression position an atom is its own
+                // string name (used as message tags, ok, etc.).
                 if a == "true" { Ok(Expr::Bool(true)) }
                 else if a == "false" { Ok(Expr::Bool(false)) }
-                else { Ok(Expr::Var(a)) }
+                else { Ok(Expr::Str(a)) }
             }
             Some(Tok::Op(o)) if o == "(" => {
                 let e = self.expr()?;
                 self.expect_op(")")?;
                 Ok(e)
+            }
+            Some(Tok::Op(o)) if o == "#" => {
+                let rname = match self.bump() { Some(Tok::Atom(n)) => n, _ => return Err("erl: record name".into()) };
+                if self.at_op("{") {
+                    // `#rec{f = v, ...}` — ordered list of field values (declaration order + defaults).
+                    self.i += 1;
+                    let mut given: Vec<(String, Expr)> = Vec::new();
+                    while !self.at_op("}") && self.peek().is_some() {
+                        let f = match self.bump() { Some(Tok::Atom(n)) => n, Some(Tok::Id(n)) => n, _ => break };
+                        self.expect_op("=")?;
+                        let v = self.expr()?;
+                        given.push((f, v));
+                        if self.at_op(",") { self.i += 1; } else { break; }
+                    }
+                    self.expect_op("}")?;
+                    let decl = self.records.get(&rname).cloned().unwrap_or_default();
+                    let mut vals: Vec<Expr> = Vec::new();
+                    for (f, def) in &decl {
+                        let v = given.iter().find(|(n, _)| n == f).map(|(_, e)| e.clone()).unwrap_or(Expr::Int(*def));
+                        vals.push(v);
+                    }
+                    return Ok(Expr::Call(alloc::format!("__mkrec_{}", rname), vals));
+                } else if matches!(self.peek(), Some(Tok::Dot)) {
+                    // `#rec.field` — field index in the record (tuple position in the list).
+                    self.i += 1;
+                    let f = match self.bump() { Some(Tok::Atom(n)) => n, _ => return Err("erl: field".into()) };
+                    let decl = self.records.get(&rname).cloned().unwrap_or_default();
+                    let idx = decl.iter().position(|(n, _)| n == &f).unwrap_or(0) as i64;
+                    return Ok(Expr::Int(idx));
+                }
+                return Err("erl: bad record syntax".into());
             }
             Some(Tok::Op(o)) if o == "{" => {
                 let mut items = Vec::new();
@@ -611,7 +698,7 @@ impl P {
 /// Parse an Erlang module: `-module(name).` then function definitions `f(Args) -> Body.`
 pub fn parse(src: &str) -> Result<Ast, String> {
     let toks = tokenize(src)?;
-    let mut p = P { t: toks, i: 0 };
+    let mut p = P { t: toks, i: 0, records: alloc::collections::BTreeMap::new() };
     let mut funcs: Vec<Func> = Vec::new();
     let mut exported: Vec<String> = Vec::new();
     loop {
@@ -620,6 +707,27 @@ pub fn parse(src: &str) -> Result<Ast, String> {
         if p.at_op("-") {
             p.i += 1;
             let is_export = matches!(p.peek(), Some(Tok::Atom(a)) if a == "export");
+            let is_record = matches!(p.peek(), Some(Tok::Atom(a)) if a == "record");
+            if is_record {
+                p.i += 1;
+                if p.at_op("(") { p.i += 1; }
+                let rname = match p.bump() { Some(Tok::Atom(n)) => n, _ => return Err("erl: record name".into()) };
+                if p.at_op(",") { p.i += 1; }
+                if p.at_op("{") { p.i += 1; }
+                let mut fields: Vec<(String, i64)> = Vec::new();
+                while !p.at_op("}") && !matches!(p.peek(), Some(Tok::Dot)) && p.peek().is_some() {
+                    let f = match p.bump() { Some(Tok::Atom(n)) => n, Some(Tok::Id(n)) => n, _ => break };
+                    let mut def = 0i64;
+                    if p.at_op("=") { p.i += 1; if let Some(Tok::Num(n)) = p.peek().cloned() { def = n; p.i += 1; } }
+                    fields.push((f, def));
+                    if p.at_op(",") { p.i += 1; } else { break; }
+                }
+                if p.at_op("}") { p.i += 1; }
+                p.records.insert(rname, fields);
+                while !matches!(p.peek(), Some(Tok::Dot)) && p.peek().is_some() { p.i += 1; }
+                if matches!(p.peek(), Some(Tok::Dot)) { p.i += 1; }
+                continue;
+            }
             if is_export {
                 p.i += 1;
                 if p.at_op("(") { p.i += 1; }

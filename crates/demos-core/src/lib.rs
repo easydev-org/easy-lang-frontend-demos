@@ -261,6 +261,8 @@ struct Emitter {
     meth_owners: BTreeMap<String, Vec<String>>,
     /// local name -> foreign symbol string for `extern` declarations.
     externs: BTreeMap<String, String>,
+    /// `(base name, arity)` -> function index for overloaded definitions.
+    overloads: BTreeMap<(String, usize), u16>,
     memory: MemoryModel,
     generics: GenericsStrategy,
 }
@@ -286,6 +288,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         array_len: core::cell::RefCell::new(BTreeMap::new()),
         meth_owners: BTreeMap::new(),
         externs: ast.externs.iter().cloned().collect(),
+        overloads: BTreeMap::new(),
         memory: ast.memory,
         generics: ast.generics,
     };
@@ -425,7 +428,59 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
             if !changed { break; }
         }
     }
+    // Function overloading by arity: when two functions share a name (e.g. Java/C# `f(a)` and
+    // `f(a,b)`), keep the first under its bare name and rename the others to `name##<arity>`;
+    // calls pick the version whose parameter count matches. Static class methods (mangled
+    // `Class__name`) are handled the same way after the bare-name pass.
+    {
+        let arity = |f: &Func| f.params.len();
+        let mut by_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (i, f) in ordered.iter().enumerate() { by_name.entry(f.name.clone()).or_default().push(i); }
+        for (name, idxs) in by_name.into_iter() {
+            if idxs.len() < 2 { continue; }
+            for &i in idxs.iter().skip(1) {
+                let a = arity(&ordered[i]);
+                let renamed = alloc::format!("{}##{}", name, a);
+                ordered[i].name = renamed;
+            }
+        }
+    }
     for (i, f) in ordered.iter().enumerate() { em.fns.insert(f.name.clone(), i as u16); }
+    // Register `base##arity` aliases keyed by `base` + arity map: we store lookup in a side map.
+    let mut overloads: BTreeMap<(String, usize), u16> = BTreeMap::new();
+    for (i, f) in ordered.iter().enumerate() {
+        if let Some((base, ar)) = f.name.rsplit_once("##") {
+            if let Ok(a) = ar.parse::<usize>() { overloads.insert((base.to_string(), a), i as u16); }
+        }
+    }
+    // The first (un-renamed) function of an overloaded name keeps its bare name; register it too.
+    for (name, idxs) in {
+        let mut m: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (i, f) in ordered.iter().enumerate() {
+            let base = f.name.rsplit_once("##").map(|(b, _)| b).unwrap_or(&f.name).to_string();
+            m.entry(base).or_default().push(i);
+        }
+        m
+    } {
+        for &i in &idxs {
+            let a = ordered[i].params.len();
+            overloads.entry((name.clone(), a)).or_insert(i as u16);
+        }
+    }
+    // Static class methods: register bare-name aliases `m` + arity -> index for `Class__m`.
+    for st in &ast.structs {
+        for m in &st.methods {
+            if m.is_static && m.name != "main" {
+                let mangled = alloc::format!("{}__{}", st.name, m.name);
+                for ((base, ar), fi) in overloads.clone() {
+                    if base == mangled {
+                        overloads.entry((m.name.clone(), ar)).or_insert(fi);
+                    }
+                }
+            }
+        }
+    }
+    em.overloads = overloads;
     // Static class methods were emitted as `Class__name` with no receiver. Also register them under
     // their bare name so a call `name(...)` (no receiver) resolves to the static method — this is
     // how Java/C# call a static method: `Bench.fib(x)` or, within the class, `fib(x)`.
@@ -764,6 +819,84 @@ fn emit_list_hof(em: &Emitter, b: &mut FnBuilder, which: &str, f: u32, xs: u32) 
         },
     ).map_err(|e| alloc::format!("{}", e))?;
     b.load("__hof_out").map_err(|e| alloc::format!("{}", e))
+}
+
+/// Intercept instance method calls `recv.m(args)` / implicit `m(args)` -> `Owner__m(recv, args)`.
+fn emit_method_call(em: &Emitter, b: &mut FnBuilder, target: &str, av: &mut Vec<u32>, args: &[Expr]) -> Result<u32, String> {
+    // An implicit call `m()` inside a method body means `this.m()` — inject the receiver.
+    let implicit_this = args.is_empty();
+    if implicit_this {
+        let tv = b.load("this").map_err(|e| alloc::format!("{}", e))?;
+        av.insert(0, tv);
+    }
+    let recv = args.first();
+    let chain_owner = recv
+        .and_then(|r| receiver_class_of(em, r))
+        .and_then(|cls| resolve_method_owner(em, &cls, target));
+    let owner = chain_owner.or_else(|| em.methods.get(target).cloned());
+    match owner {
+        Some(owner) => {
+            let mangled = alloc::format!("{}__{}", owner, target);
+            if let Some(&fi) = em.fns.get(&mangled) {
+                let rt = ret_ty_of(em, fi);
+                Ok(b.call(fi, av, rt))
+            } else if let Some(&fi) = em.overloads.get(&(mangled.clone(), av.len())) {
+                let rt = ret_ty_of(em, fi);
+                Ok(b.call(fi, av, rt))
+            } else {
+                Err(alloc::format!("demo: unknown method `{}.{}`", owner, target))
+            }
+        }
+        None => Err(alloc::format!("demo: unknown function `{}`", target)),
+    }
+}
+
+/// `xs.map(f)` / `xs.filter(f)` / `xs.forEach(f)`: index loop applying the closure `f` to each
+/// element. Built from CollOp primitives only (works on every target).
+fn emit_array_method(em: &Emitter, b: &mut FnBuilder, which: &str, xs: u32, f: u32) -> Result<u32, String> {
+    let n = b.coll_op(easy_lang_ir::CollOp::Len, &[xs]);
+    let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+    let zero = b.const_i64(0);
+    let one = b.const_i64(1);
+    let xs_name = alloc::format!("__am_xs_{}", b.block_count());
+    b.define(&xs_name, xs);
+    b.define("__am_i", zero);
+    b.define("__am_out", out);
+    b.while_loop(
+        |bb| {
+            let i = bb.load("__am_i").map_err(|e| alloc::format!("{}", e))?;
+            Ok(bb.bin(BinOp::Lt, i, n))
+        },
+        |bb| {
+            let i = bb.load("__am_i").map_err(|e| alloc::format!("{}", e))?;
+            let xsv = bb.load(&xs_name).map_err(|e| alloc::format!("{}", e))?;
+            let elem = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[xsv, i]);
+            let r = bb.call_ind(f, elem);
+            match which {
+                "map" => {
+                    let cur = bb.load("__am_out").map_err(|e| alloc::format!("{}", e))?;
+                    let out2 = bb.builtin(easy_lang_ir::B::Append, &[cur, r], Ty::Unit);
+                    bb.define("__am_out", out2);
+                }
+                "filter" => {
+                    let z = bb.const_i64(0);
+                    let keep = bb.bin(BinOp::Ne, r, z);
+                    let cur = bb.load("__am_out").map_err(|e| alloc::format!("{}", e))?;
+                    let out2 = bb.if_else_value(keep,
+                        |bb2| Ok(bb2.builtin(easy_lang_ir::B::Append, &[cur, elem], Ty::Unit)),
+                        |bb2| Ok(cur),
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    bb.define("__am_out", out2);
+                }
+                _ => {} // forEach: discard result
+            }
+            let i2 = bb.load("__am_i").map_err(|e| alloc::format!("{}", e))?;
+            let i3 = bb.bin(BinOp::Add, i2, one);
+            bb.define("__am_i", i3);
+            Ok(())
+        },
+    ).map_err(|e| alloc::format!("{}", e))?;
+    b.load("__am_out").map_err(|e| alloc::format!("{}", e))
 }
 
 fn emit_func(em: &Emitter, f: &Func) -> Result<easy_lang_ir::Func, String> {
@@ -1460,6 +1593,32 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let t = emit_expr(em, b, &args[1])?;
                 return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[t, i]));
             }
+            // `__mkrec_<name>(v0, v1, ...)` — Erlang record as an ordered list.
+            if name.starts_with("__mkrec_") {
+                let mut vs = Vec::new();
+                for a in args { vs.push(emit_expr(em, b, a)?); }
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &vs));
+            }
+            // `__getrec(rec, idx)` — record field access by declaration index.
+            if name == "__getrec" && args.len() == 2 {
+                let r = emit_expr(em, b, &args[0])?;
+                let i = emit_expr(em, b, &args[1])?;
+                return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[r, i]));
+            }
+            // Erlang message passing: `Pid ! Msg` -> mailbox enqueue (tag = Msg, value = Pid as an
+            // integer word; the demo mailbox is tag->i64).
+            if name == "__send" && args.len() == 2 {
+                let pid = emit_expr(em, b, &args[0])?;
+                let msg = emit_expr(em, b, &args[1])?;
+                b.send_msg(msg, pid);
+                return Ok(b.const_i64(0));
+            }
+            // `receive` helper: pop a message with this tag from the mailbox (result unused when
+            // the clause body does not bind it).
+            if name == "__recv_tag_once" && args.len() == 1 {
+                let t = emit_expr(em, b, &args[0])?;
+                return Ok(b.recv_tag(t));
+            }
             // `lists:map(fun, xs)` — apply a function value to each element (higher-order).
             if (name == "lists:map" || name == "lists:filter") && args.len() == 2 {
                 let f = emit_expr(em, b, &args[0])?;
@@ -1498,7 +1657,14 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 return Ok(b.select(c, a, bb));
             }
             // `new Type()` -> a default record of that struct's fields (0-initialised).
-            if let Some(tyname) = name.strip_prefix("__new_") {
+            if let Some(tyname_full) = name.strip_prefix("__new_") {
+                // Qualified type names (`java.util.ArrayList`, `java.util.ArrayList<>`) use their last
+                // segment; `ArrayList`/`LinkedList` are built in the same new-list path.
+                let tyname = tyname_full.rsplit('.').next().unwrap_or(tyname_full).trim_end_matches("<>");
+                if matches!(tyname, "ArrayList" | "LinkedList") {
+                    return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[]));
+                }
+                let tyname = tyname;
                 if let Some(sd) = em.structs.get(tyname) {
                     let mut refs: Vec<(&str, u32)> = Vec::new();
                     let mut zero_regs = Vec::new();
@@ -1545,8 +1711,24 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     _ => if em.fns.contains_key(&mangle(&base, &targs)) { mangle(&base, &targs) } else { name_full.clone() },
                 }
             } else { name_full.clone() };
+            // Class-qualified call `P.f(1, 2)`: the receiver is the class name, not a value — do
+            // not try to evaluate it as a variable; remember it for the static-method branch.
+            let recv_class: Option<String> = args.first()
+                .and_then(|e| if let Expr::Var(r) = e { Some(r.clone()) } else { None })
+                .filter(|r| em.structs.contains_key(r));
             let mut av = Vec::new();
-            for a in args { av.push(emit_expr(em, b, a)?); }
+            for (k, a) in args.iter().enumerate() {
+                if k == 0 && recv_class.is_some() { continue; }
+                av.push(emit_expr(em, b, a)?);
+            }
+            // Overloaded user function by arity (`f(a)` vs `f(a,b)`): pick the matching version
+            // unless the name is shadowed by a variable/template instance.
+            if !em.overloads.is_empty() && !em.fns.contains_key(&target) && !matches!(target.as_str(), "print") {
+                if let Some(&fi) = em.overloads.get(&(target.clone(), av.len())) {
+                    let rt = ret_ty_of(em, fi);
+                    return Ok(b.call(fi, &av, rt));
+                }
+            }
             // A call to a LOCAL variable holding a closure value (`const add = (a,b) => ...;
             // add(1,2)`) must take priority over the collection-API name heuristics below
             // (`add`/`push`/`get`/`size`) when the name is not a declared function/method.
@@ -1579,9 +1761,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     return Ok(b.coll_op(easy_lang_ir::CollOp::Len, &[recv]));
                 }
             }
-            // Kotlin collection builders: `listOf(a, b, …)` / `mutableListOf(…)` / `arrayListOf(…)`
-            // build a list cell from their arguments.
-            if matches!(target.as_str(), "listOf" | "mutableListOf" | "arrayListOf" | "ArrayList" | "LinkedList") {
+            // Kotlin/Java collection builders: `listOf(a, b, …)` / `mutableListOf(…)` /
+            // `arrayListOf(…)` / `ArrayList` / `LinkedList` / `java.util.ArrayList` build a list
+            // cell from their arguments.
+            if matches!(target.as_str(), "listOf" | "mutableListOf" | "arrayListOf" | "ArrayList" | "LinkedList" | "java.util.ArrayList" | "java.util.LinkedList" | "ArrayList<>" | "LinkedList<>") {
                 return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &av));
             }
             // `name.call(args)` / `name.()` where `name` holds a function value -> indirect call.
@@ -1636,6 +1819,18 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if (target == "equals" || target == "Equals") && av.len() == 2 {
                 return Ok(b.bin(easy_lang_ir::BinOp::Eq, av[0], av[1]));
             }
+            // JS array higher-order methods: `xs.map(f)`, `xs.filter(f)`, `xs.forEach(f)`.
+            if (target == "map" || target == "filter" || target == "forEach") && av.len() == 2 {
+                return emit_array_method(em, b, &target, av[0], av[1]);
+            }
+            // `xs.join(sep)`.
+            if target == "join" && av.len() == 2 {
+                return Ok(b.builtin(easy_lang_ir::B::Join, &[av[1], av[0]], Ty::Str));
+            }
+            // `s.split(sep)`.
+            if target == "split" && av.len() == 2 {
+                return Ok(b.builtin(easy_lang_ir::B::Split, &[av[0], av[1]], Ty::Unit));
+            }
             // A call to a standard class name (`ValueError()`, `RuntimeException("x")`) is a
             // construction: a fieldless object tagged with that class (tag drives catch matching).
             if is_std_class(&target) && !em.fns.contains_key(&target) && !em.methods.contains_key(&target) {
@@ -1672,61 +1867,60 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 } else {
                     b.apply(fv, &av)
                 }
+            } else if let Some(recv) = recv_class.clone() {
+                // Class-qualified call `P.f(1, 2)` (static method or overloaded by arity).
+                let mangled = alloc::format!("{}__{}", recv, target);
+                let sargs = av.clone();
+                if let Some(&fi) = em.overloads.get(&(mangled.clone(), sargs.len())) {
+                    let rt = ret_ty_of(em, fi);
+                    b.call(fi, &sargs, rt)
+                } else if let Some(&fi) = em.fns.get(&mangled) {
+                    let rt = ret_ty_of(em, fi);
+                    b.call(fi, &sargs, rt)
+                } else if em.methods.contains_key(&target) {
+                    emit_method_call(em, b, &target, &mut av.clone(), args)?
+                } else {
+                    return Err(alloc::format!("demo: unknown function `{}.{}`", recv, target));
+                }
+            } else if let Some(recv) = recv_class.clone() {
+                let mangled = alloc::format!("{}__{}", recv, target);
+                if let Some(&fi) = em.overloads.get(&(mangled.clone(), av.len())) {
+                    let rt = ret_ty_of(em, fi);
+                    b.call(fi, &av, rt)
+                } else if let Some(&fi) = em.fns.get(&mangled) {
+                    let rt = ret_ty_of(em, fi);
+                    b.call(fi, &av, rt)
+                } else if em.methods.contains_key(&target) {
+                    emit_method_call(em, b, &target, &mut av.clone(), args)?
+                } else {
+                    return Err(alloc::format!("demo: unknown function `{}.{}`", recv, target));
+                }
+            } else if let Some(&fi) = em.overloads.get(&(target.clone(), av.len())) {
+                // Overloaded user function: pick by arity first.
+                let rt = ret_ty_of(em, fi);
+                b.call(fi, &av, rt)
             } else if let Some(&fi) = em.fns.get(&target) {
                 let rt = ret_ty_of(em, fi);
                 b.call(fi, &av, rt)
             } else if em.methods.contains_key(&target) {
-                // An implicit call `m()` inside a method body means `this.m()` — inject the receiver.
-                let implicit_this = args.is_empty();
-                if implicit_this {
-                    let tv = b.load("this").map_err(|e| alloc::format!("{}", e))?;
-                    av.insert(0, tv);
-                }
-                let recv = args.first();
-                // `recv.m(args)` desugars to the free function `Owner__m(recv, args)`. If we know the
-                // receiver's concrete class, resolve the MOST-DERIVED owner along its base chain
-                // (virtual dispatch); otherwise fall back to the global name->class map.
-                // For an implicit-this call we don't know the concrete class, but the owning method
-                // `this` is the enclosing class — resolve through the global map / chain.
-                let chain_owner = recv
-                    .and_then(|r| receiver_class_of(em, r))
-                    .and_then(|cls| resolve_method_owner(em, &cls, &target));
-                let owner = chain_owner.or_else(|| em.methods.get(&target).cloned());
-                match owner {
-                    Some(owner) => {
-                        let mangled = alloc::format!("{}__{}", owner, target);
-                        if let Some(&fi) = em.fns.get(&mangled) {
-                            let rt = ret_ty_of(em, fi);
-                            b.call(fi, &av, rt)
-                        } else {
-                            return Err(alloc::format!("demo: unknown method `{}.{}`", owner, target));
-                        }
-                    }
-                    None => return Err(alloc::format!("demo: unknown function `{}`", target)),
-                }
-            } else if !em.fns.contains_key(&target) && !em.methods.contains_key(&target)
-                && !em.structs.contains_key(&target) && args.len() == 1 {
+                emit_method_call(em, b, &target, &mut av.clone(), args)?
+            } else if !em.methods.contains_key(&target) && args.len() == 1 {
                 // Indirect call through a first-class function value: `f(x)` -> CallInd.
                 if let Ok(fv) = b.load(&target) {
                     let av1 = emit_expr(em, b, &args[0])?;
                     b.call_ind(fv, av1)
-                } else if let Some(&fi) = em.fns.get(&target) {
-                    b.call(fi, &av, Ty::I64)
                 } else {
                     return Err(alloc::format!("demo: unknown function `{}`", target));
                 }
             } else if let Some(sd) = em.structs.get(&target).cloned() {
                 // Struct/class constructor call `P(args)`: build a record and set fields in order.
                 let fnames: alloc::vec::Vec<alloc::string::String> = sd.fields.iter().map(|(n, _)| n.clone()).collect();
-                let field_refs: alloc::vec::Vec<(&str, u32)> = fnames.iter().map(|n| (n.as_str(), 0)).collect();
-                let _ = &field_refs;
                 let zero = b.const_i64(0);
                 let struct_fields: alloc::vec::Vec<(&str, u32)> = fnames.iter().map(|n| (n.as_str(), zero)).collect();
                 let rec = match em.memory {
                     _ if ref_objects(em.memory) => { let ns: alloc::vec::Vec<&str> = fnames.iter().map(|n| n.as_str()).collect(); let o = b.new_obj(&ns); for n in &fnames { let z = b.const_i64(0); b.obj_set(o, n, z); } o }
                     _ => b.new_rec(&struct_fields),
                 };
-                // set the positional args into the fields in order
                 let mut r = rec;
                 for (i, arg) in args.iter().enumerate() {
                     if i >= fnames.len() { break; }
