@@ -733,6 +733,36 @@ impl P {
                 return Ok(Stmt::Let(name, None, e));
             }
         }
+        // `std::pair<A,B> p(a, b);` -> record with `first`/`second` fields (order preserved).
+        if self.at_kw("std") && matches!(self.peek_n(1), Tk::Op("::"))
+            && matches!(self.peek_n(2), Tk::Id(w) if w == "pair") {
+            self.i += 3;
+            if self.at_op("<") {
+                let mut depth = 0i32;
+                while !matches!(self.peek(), Tk::Eof) {
+                    if self.at_op("<") { depth += 1; } else if self.at_op(">") { depth -= 1; if depth == 0 { self.i += 1; break; } }
+                    self.i += 1;
+                }
+            }
+            let name = self.ident()?;
+            let mut args = Vec::new();
+            if self.at_op("(") {
+                self.i += 1;
+                while !self.at_op(")") && !matches!(self.peek(), Tk::Eof) {
+                    args.push(self.expr()?);
+                    if self.at_op(",") { self.i += 1; } else { break; }
+                }
+                self.eat_op(")")?;
+            } else if self.at_op("=") {
+                self.i += 1;
+                let _ = self.expr()?;
+            }
+            self.eat_op(";")?;
+            let a = args.first().cloned().unwrap_or(Expr::Int(0));
+            let b2 = args.get(1).cloned().unwrap_or(Expr::Int(0));
+            let rec = Expr::Record(alloc::vec![(String::from("first"), a), (String::from("second"), b2)]);
+            return Ok(Stmt::Let(name, None, rec));
+        }
         // `std::map<K,V> m;` / `std::set<T> s;` -> dict / list (set semantics via append+contains).
         if self.at_kw("std") && matches!(self.peek_n(1), Tk::Op("::"))
             && matches!(self.peek_n(2), Tk::Id(w) if w == "map" || w == "set" || w == "unordered_map" || w == "unordered_set") {

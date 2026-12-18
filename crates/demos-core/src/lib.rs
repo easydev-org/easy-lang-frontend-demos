@@ -4652,6 +4652,21 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 return Ok(b.builtin(easy_lang_ir::B::Join, &[sep, lst], Ty::Str));
             }
             // `sort(xs)` / `sort(xs.begin(), xs.end())` — in-place ascending sort.
+            // C++ `std::reverse(v.begin(), v.end())`: in-place reversal of the container.
+            if name == "reverse" && !em.fns.contains_key("reverse") && !args.is_empty() {
+                fn base_var_r(e: &Expr) -> Option<&str> {
+                    match e {
+                        Expr::Var(v) => Some(v.as_str()),
+                        Expr::Call(f, a) if matches!(f.as_str(), "begin" | "end" | "rbegin" | "rend") && a.len() == 1 => base_var_r(&a[0]),
+                        _ => None,
+                    }
+                }
+                let tv = base_var_r(&args[0]);
+                let v = if let Some(vn) = tv { emit_expr(em, b, &Expr::Var(vn.to_string()))? } else { emit_expr(em, b, &args[0])? };
+                let rev = b.builtin(easy_lang_ir::B::Reversed, &[v], Ty::Unit);
+                if let Some(vn) = tv { b.define(vn, rev); }
+                return Ok(rev);
+            }
             if (name == "sort" || name == "stable_sort") && !em.fns.contains_key("sort") {
                 if args.is_empty() { return Err("demo: sort arity".into()); }
                 // Unwrap iterator wrappers `v.begin()` / `v.end()` to the underlying container.
@@ -5487,6 +5502,13 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 }
             }
             // Dart list properties: `xs.first`, `xs.last`, `xs.isEmpty` (no parens).
+            // C++ map iteration `for (auto &kv : m)`: kv.first / kv.second are the key/value of the
+            // [key, value] pair list (also Dart-style `.first` already handled below).
+            if fname == "second" && matches!(recv_kind_of(em, a), RecvKind::List) {
+                let base = emit_expr(em, b, a)?;
+                let one = b.const_i64(1);
+                return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[base, one]));
+            }
             // KeyValuePair from `foreach (var kv in dict)`: kv.Key / kv.Value (and .key/.value).
             if matches!(fname.as_str(), "Key" | "key" | "Value" | "value") && matches!(recv_kind_of(em, a), RecvKind::List) {
                 // (see emit_foreach: a dict iterates as [key, value] pair lists)
