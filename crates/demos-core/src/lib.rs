@@ -228,7 +228,8 @@ pub enum RecvKind { Str, List, Dict, StrBuilder, Unknown }
 /// `Integer.parseInt`, ...) are dispatched by class path rather than by receiver value.
 fn is_lib_class(n: &str) -> bool {
     matches!(n, "Math" | "String" | "Arrays" | "Collections" | "Objects" | "Character" | "Boolean"
-        | "Integer" | "Long" | "Int32" | "Console" | "Double" | "Float" | "Short" | "Byte" | "System")
+        | "Integer" | "Long" | "Int32" | "Console" | "Double" | "Float" | "Short" | "Byte" | "System"
+        | "int" | "long" | "double" | "float" | "bool" | "string" | "char" | "decimal")
 }
 
 /// A whole demo program: functions (+ structs with methods) and the entry name (`main`).
@@ -1668,7 +1669,11 @@ fn emit_builtin_method(
                 "trim" | "Trim" | "strip" => return Ok(Some(b.builtin(B::Strip, &[recv], Ty::Str))),
                 "length" | "Length" | "len" | "size" | "Size" => return Ok(Some(b.coll_op(CollOp::Len, &[recv]))),
                 "substring" | "Substring" | "slice" | "substr" => {
-                    if av.len() == 1 { return Ok(Some(b.coll_op(CollOp::Slice, &[recv, av[0], av[0]]))); }
+                    if av.len() == 1 {
+                        // substring(start) / Substring(start): to end of string.
+                        let n = b.coll_op(CollOp::Len, &[recv]);
+                        return Ok(Some(b.coll_op(CollOp::Slice, &[recv, av[0], n])));
+                    }
                     if av.len() == 2 {
                         // Java/Kotlin/Dart `substring(start, end)` (exclusive end); C# `Substring(start, len)`.
                         let end = if em.host_clr && !em.dart { b.bin(BO::Add, av[0], av[1]) } else { av[1] };
@@ -2626,7 +2631,36 @@ fn is_std_class(name: &str) -> bool {
 }
 
 fn emit_foreach(em: &Emitter, b: &mut FnBuilder, var: &str, coll: &Expr, body: &[Stmt]) -> Result<(), String> {
-    let list = emit_expr(em, b, coll)?;
+    let mut list = emit_expr(em, b, coll)?;
+    if matches!(recv_kind_of(em, coll), RecvKind::Dict) {
+        // Iterate a dict as a list of [key, value] pair lists. Use the dict's Keys/Values
+        // property lowering so hosted .NET/JVM dictionaries go through the real host calls.
+        let keys = emit_expr(em, b, &Expr::Field(Box::new(coll.clone()), String::from("Keys")))?;
+        let vals = emit_expr(em, b, &Expr::Field(Box::new(coll.clone()), String::from("Values")))?;
+        let n = b.coll_op(easy_lang_ir::CollOp::Len, &[keys]);
+        let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+        let zero = b.const_i64(0);
+        let one = b.const_i64(1);
+        b.define("__dk_i", zero);
+        b.define("__dk_out", out);
+        b.while_loop(
+            |bb| { let i = bb.load("__dk_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+            |bb| {
+                let i = bb.load("__dk_i").map_err(|e| alloc::format!("{}", e))?;
+                let k = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[keys, i]);
+                let v = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[vals, i]);
+                let pair = bb.coll_op(easy_lang_ir::CollOp::NewList, &[k, v]);
+                let cur = bb.load("__dk_out").map_err(|e| alloc::format!("{}", e))?;
+                let out2 = bb.builtin(easy_lang_ir::B::Append, &[cur, pair], Ty::Unit);
+                bb.define("__dk_out", out2);
+                let i2 = bb.bin(BinOp::Add, i, one);
+                bb.define("__dk_i", i2);
+                Ok(())
+            },
+        ).map_err(|e| alloc::format!("{}", e))?;
+        list = b.load("__dk_out").map_err(|e| alloc::format!("{}", e))?;
+        em.var_kinds.borrow_mut().insert(var.to_string(), RecvKind::List);
+    }
     let n = b.coll_op(easy_lang_ir::CollOp::Len, &[list]);
     let zero = b.const_i64(0);
     let one = b.const_i64(1);
@@ -2830,7 +2864,15 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
         }
         Expr::Bin(op, l, r) => {
-            let lv = emit_expr(em, b, l)?; let rv = emit_expr(em, b, r)?;
+            let mut lv = emit_expr(em, b, l)?; let mut rv = emit_expr(em, b, r)?;
+            // String concatenation: if either operand is a string, stringify the other
+            // (`42 + ""` in Java/C#/Kotlin/JS yields "42").
+            if *op == BinOp::Add {
+                let ls = expr_is_str(em, l);
+                let rs = expr_is_str(em, r);
+                if ls && !rs { rv = b.builtin(easy_lang_ir::B::Str, &[rv], Ty::Str); }
+                else if rs && !ls { lv = b.builtin(easy_lang_ir::B::Str, &[lv], Ty::Str); }
+            }
             let res = b.bin(*op, lv, rv);
             // 32-bit `int` arithmetic: keep the result typed I32 (the backends narrow the op), so
             // overflow wraps at 32 bits without an extra TruncI32 instruction.
@@ -3499,6 +3541,24 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if (name == "begin" || name == "end" || name == "rbegin" || name == "rend") && args.len() == 1 {
                 return Ok(emit_expr(em, b, &args[0])?);
             }
+            // Java `Collections.sort(xs)` / `List.sort(...)` — in-place ascending sort.
+            if (target == "Collections.sort" || target == "java.util.Collections.sort") && !av.is_empty() {
+                let sorted = b.builtin(easy_lang_ir::B::Sorted, &[av[0]], Ty::Unit);
+                if let Expr::Var(v) = &args[0] { b.define(v, sorted); }
+                return Ok(sorted);
+            }
+            // Java `Arrays.asList(...)` / `List.of(...)` -> list of the arguments.
+            if (target == "Arrays.asList" || target == "List.of" || target == "java.util.Arrays.asList") {
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &av));
+            }
+            // Java `String.join(sep, a, b, ...)` / C# `String.Join(sep, ...)`.
+            if (target == "String.join" || target == "String.Join") && av.len() >= 2 {
+                let sep = av[0];
+                let mut items = alloc::vec![av[1]];
+                for v in av.iter().skip(2) { items.push(*v); }
+                let lst = b.coll_op(easy_lang_ir::CollOp::NewList, &items);
+                return Ok(b.builtin(easy_lang_ir::B::Join, &[sep, lst], Ty::Str));
+            }
             // `sort(xs)` / `sort(xs.begin(), xs.end())` — in-place ascending sort.
             if (name == "sort" || name == "stable_sort") && !em.fns.contains_key("sort") {
                 if args.is_empty() { return Err("demo: sort arity".into()); }
@@ -4083,6 +4143,13 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 return Ok(raw);
             }
             // Dart list properties: `xs.first`, `xs.last`, `xs.isEmpty` (no parens).
+            // KeyValuePair from `foreach (var kv in dict)`: kv.Key / kv.Value (and .key/.value).
+            if matches!(fname.as_str(), "Key" | "key" | "Value" | "value") && matches!(recv_kind_of(em, a), RecvKind::List) {
+                // (see emit_foreach: a dict iterates as [key, value] pair lists)
+                let base = emit_expr(em, b, a)?;
+                let idx = b.const_i64(if matches!(fname.as_str(), "Key" | "key") { 0 } else { 1 });
+                return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[base, idx]));
+            }
             if matches!(fname.as_str(), "first" | "last" | "isEmpty" | "reversed") && matches!(recv_kind_of(em, a), RecvKind::List) {
                 let base = emit_expr(em, b, a)?;
                 if fname == "reversed" {

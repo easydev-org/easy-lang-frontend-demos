@@ -104,6 +104,44 @@ fn tokenize_with(src: &str, interp: bool) -> Result<Vec<Tk>, String> {
             i += 2;
             continue;
         }
+        // C# interpolated string `$"v={x}"` — desugar to `"v=" + str(x)`.
+        if c == b'$' && i + 1 < b.len() && b[i + 1] == b'"' {
+            i += 2;
+            let mut parts: Vec<Tk> = Vec::new();
+            let mut lit = String::new();
+            let mut started = false;
+            macro_rules! join { () => { if started { parts.push(Tk::Op("+")); } started = true; } }
+            macro_rules! flush { () => { if !lit.is_empty() { join!(); parts.push(Tk::Str(core::mem::take(&mut lit))); } } }
+            let mut templ = false;
+            loop {
+                if i >= b.len() { return Err("demo: unterminated string".to_string()); }
+                if b[i] == b'"' { i += 1; break; }
+                if b[i] == b'\\' && i + 1 < b.len() { i += 1; lit.push(match b[i] { b'n' => '\n', b't' => '\t', x => x as char }); i += 1; continue; }
+                if b[i] == b'{' {
+                    flush!();
+                    templ = true;
+                    i += 1;
+                    let st = i;
+                    let mut depth = 1i32;
+                    while i < b.len() && depth > 0 {
+                        if b[i] == b'{' { depth += 1; } else if b[i] == b'}' { depth -= 1; if depth == 0 { break; } }
+                        i += 1;
+                    }
+                    let inner = core::str::from_utf8(&b[st..i]).map_err(|_| "utf8")?.to_string();
+                    i += 1;
+                    join!();
+                    parts.push(Tk::Id(String::from("str"))); parts.push(Tk::Op("("));
+                    for t in tokenize_with(&inner, interp)? { if !matches!(t, Tk::Eof) { parts.push(t); } }
+                    parts.push(Tk::Op(")"));
+                    continue;
+                }
+                lit.push(b[i] as char);
+                i += 1;
+            }
+            if !lit.is_empty() || !templ { flush!(); }
+            out.extend(parts);
+            continue;
+        }
         if c.is_ascii_alphabetic() || c == b'_' || c == b'$' {
             let s = i;
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$') { i += 1; }
@@ -943,16 +981,30 @@ impl P {
                             self.eat_op("{")?;
                             let mut get_body: Option<Vec<Stmt>> = None;
                             let mut set_body: Option<Vec<Stmt>> = None;
+                            let mut auto_get = false;
+                            let mut auto_set = false;
                             while !self.at_op("}") && !matches!(self.peek(), Tk::Eof) {
                                 if self.at_kw("get") || self.at_kw("set") {
                                     let is_get = self.at_kw("get");
                                     self.i += 1;
+                                    if self.at_op(";") {
+                                        // C# auto-property `get;` / `set;`
+                                        self.i += 1;
+                                        if is_get { auto_get = true; } else { auto_set = true; }
+                                        continue;
+                                    }
                                     self.eat_op("{")?;
                                     let prev_cf = core::mem::replace(&mut self.cur_fields, fields.iter().map(|(n, _t): &(String, Ty)| n.clone()).collect());
                                     let b = self.parse_block_body()?;
                                     self.cur_fields = prev_cf;
                                     if is_get { get_body = Some(b); } else { set_body = Some(b); }
                                 } else { self.i += 1; }
+                            }
+                            if auto_get && get_body.is_none() {
+                                get_body = Some(alloc::vec![Stmt::Return(Expr::Field(Box::new(Expr::Var(String::from("this"))), pname.clone()))]);
+                            }
+                            if auto_set && set_body.is_none() {
+                                set_body = Some(alloc::vec![Stmt::FieldAssign(Expr::Var(String::from("this")), pname.clone(), Expr::Var(String::from("value")))]);
                             }
                             self.eat_op("}")?;
                             fields.push((pname.clone(), Ty::I64));
@@ -2492,7 +2544,12 @@ impl P {
                     // A dotted print builtin, e.g. `console.log` or `System.out.println`: the
                     // receiver path joined with this method name matches the syntax's print name.
                     let dotted = alloc::format!("{}.{}", recv_path, f);
-                    if !recv_path.is_empty() && dotted == self.syn.print_builtin {
+                    // Accept the short form too: `using System; Console.WriteLine(...)` when the
+                    // configured print builtin is `System.Console.WriteLine`.
+                    let is_print = !recv_path.is_empty()
+                        && (dotted == self.syn.print_builtin
+                            || (self.syn.print_builtin.ends_with(&alloc::format!(".{}", dotted))));
+                    if is_print {
                         self.i += 1; // consume '('
                         let mut args = Vec::new();
                         args = self.parse_call_args()?;
@@ -2510,7 +2567,8 @@ impl P {
                         args.push(lam);
                     }
                     let is_lib = matches!(recv_path.as_str(), "Math" | "System.Math" | "Integer" | "Long" | "Int32" | "Console" | "String"
-                        | "Arrays" | "Collections" | "Objects" | "Character" | "Boolean" | "Double" | "Float" | "Short" | "Byte" | "System");
+                        | "Arrays" | "Collections" | "Objects" | "Character" | "Boolean" | "Double" | "Float" | "Short" | "Byte" | "System"
+                        | "int" | "long" | "double" | "float" | "bool" | "string" | "char" | "decimal");
                     e = if is_lib {
                         // Static library call (`Math.max`, `String.format`, `Arrays.sort`, ...):
                         // the receiver is a class path, not a value, so keep it in the callee name.
@@ -2846,6 +2904,10 @@ impl P {
                     return Ok(Expr::List(Vec::new()));
                 }
                 Ok(Expr::Call(alloc::format!("__new_{}", tyn), ctor_args))
+            }
+            Tk::Id(w) if is_type_keyword(&w) && matches!(self.peek(), Tk::Op(".")) => {
+                // Type keyword used as a static receiver: `int.Parse`, `string.Format`, `double.Parse`.
+                Ok(Expr::Var(w))
             }
             Tk::Id(w) => {
                 // Generic construction in expression position: `ArrayList<Int>()` / `List<T>()`.
