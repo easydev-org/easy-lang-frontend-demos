@@ -1101,13 +1101,18 @@ impl P {
             let mut skipped = true;
             while skipped {
                 skipped = false;
-                for m in ["public", "private", "protected", "static", "final", "abstract", "override", "virtual", "internal", "sealed", "open", "async"] {
+                for m in ["public", "private", "protected", "static", "final", "abstract", "override", "virtual", "internal", "sealed", "open", "async", "event", "delegate"] {
                     if self.at_kw(m) {
                         if m == "static" { is_static = true; }
                         self.i += 1; skipped = true;
                     }
                 }
                 if self.at_op(":") { self.i += 1; skipped = true; }
+            }
+            if self.at_kw("delegate") {
+                while !self.at_op(";") && !matches!(self.peek(), Tk::Eof) { self.i += 1; }
+                if self.at_op(";") { self.i += 1; }
+                continue;
             }
             if self.at_op(";") { self.i += 1; continue; }
             if self.at_op("}") { break; }
@@ -1893,6 +1898,18 @@ impl P {
 
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
         if self.at_op(";") { self.i += 1; return Ok(Stmt::ExprStmt(Expr::Int(0))); }
+        // C#/Java user-typed local `D d = expr;` where D is a delegate/class/interface type.
+        if matches!(self.peek(), Tk::Id(w) if !self.syn.is_decl_kw(w) && !is_type_keyword(w)
+                && !matches!(w.as_str(), "return" | "if" | "else" | "while" | "for" | "foreach" | "do" | "new" | "this"
+                    | "break" | "continue" | "switch" | "case" | "default" | "try" | "catch" | "finally" | "throw"
+                    | "print" | "println" | "assert" | "synchronized" | "yield" | "await" | "delete" | "typeof"))
+            && matches!(self.peek_n(1), Tk::Id(_)) && matches!(self.peek_n(2), Tk::Op("=") | Tk::Op(";")) {
+            let _ty = self.ident()?;
+            let n = self.ident()?;
+            let init = if self.at_op("=") { self.i += 1; self.expr()? } else { Expr::Int(0) };
+            self.end_stmt()?;
+            return Ok(Stmt::Let(n, None, init));
+        }
         // Dart nullable-typed local declaration: `P? p = null;` / `P? p;`.
         if self.syn.dart && matches!(self.peek(), Tk::Id(w) if !self.syn.is_decl_kw(w) && w != "return" && w != "if" && w != "for" && w != "while")
             && matches!(self.peek_n(1), Tk::Op("?")) && matches!(self.peek_n(2), Tk::Id(_))

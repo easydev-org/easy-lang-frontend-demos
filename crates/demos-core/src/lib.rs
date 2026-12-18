@@ -636,7 +636,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     let static_inits: Vec<(String, u16)> = ordered.iter().enumerate().filter_map(|(i, f)| {
         if f.name.ends_with("____static_init") { Some((f.name.clone(), i as u16)) } else { None }
     }).collect();
-    if !static_inits.is_empty() {
+    if !static_inits.is_empty() || !ast.static_init_classes.is_empty() {
         let main_idx = ordered.iter().position(|f| f.name == "main" || f.name == "Main");
         if let Some(mi) = main_idx {
             let mut mf = ordered[mi].clone();
@@ -3247,6 +3247,11 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
         }
         Expr::Bin(op, l, r) => {
+            // Delegate/event combine `E += handler` (C#): with a single handler, the new delegate
+            // is the handler itself.
+            if *op == BinOp::Add && matches!(r.as_ref(), Expr::Lambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_)) {
+                return emit_expr(em, b, r);
+            }
             // Kotlin operator overloading: `a + b` where a's class declares `operator fun plus`.
             if *op == BinOp::Add && em.kotlin {
                 if let Some(cls) = receiver_class_of(em, l) {
@@ -3745,6 +3750,9 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let f = emit_expr(em, b, &args[0])?;
                 let r = b.apply(f, &[]);
                 let _ = r;
+                return Ok(b.const_i64(0));
+            }
+            if (name.starts_with("greater") || name.starts_with("less")) && args.is_empty() {
                 return Ok(b.const_i64(0));
             }
             // `lists:map(fun, xs)` — apply a function value to each element (higher-order).
@@ -4394,6 +4402,63 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 if (target == "find" || target == "find_first_of") && av.len() == 2 {
                     return Ok(b.builtin(easy_lang_ir::B::Find, &[recv, av[1]], Ty::I64));
                 }
+                // C++ iterator algorithms: `std::find(v.begin(), v.end(), x)` / `std::count(...)`.
+                // `begin`/`end` collapse to the vector (end -> len), find returns the index or len
+                // (so `it != v.end()` is true iff found).
+                if target == "begin" && av.len() == 1 {
+                    return Ok(recv);
+                }
+                if target == "end" && av.len() == 1 {
+                    return Ok(b.coll_op(easy_lang_ir::CollOp::Len, &[recv]));
+                }
+                if (target == "std::find" || target == "find") && av.len() == 3 {
+                    let val = av[2];
+                    let n = b.coll_op(easy_lang_ir::CollOp::Len, &[recv]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    b.define("__fnd_i", zero);
+                    b.define("__fnd_res", n);
+                    b.while_loop(
+                        |bb| { let i = bb.load("__fnd_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(easy_lang_ir::BinOp::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__fnd_i").map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[recv, i]);
+                            let eq = bb.bin(easy_lang_ir::BinOp::Eq, x, val);
+                            let res = bb.load("__fnd_res").map_err(|e| alloc::format!("{}", e))?;
+                            let not_found = bb.bin(easy_lang_ir::BinOp::Eq, res, n);
+                            let first = bb.bin(easy_lang_ir::BinOp::And, eq, not_found);
+                            let res2 = bb.if_else_value(first, |_| Ok(i), |_| Ok(res)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define("__fnd_res", res2);
+                            let i2 = bb.bin(easy_lang_ir::BinOp::Add, i, one);
+                            bb.define("__fnd_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(b.load("__fnd_res").map_err(|e| alloc::format!("{}", e))?);
+                }
+                if (target == "std::count" || target == "count") && av.len() == 3 {
+                    let val = av[2];
+                    let n = b.coll_op(easy_lang_ir::CollOp::Len, &[recv]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    b.define("__cnt_i", zero);
+                    b.define("__cnt_acc", zero);
+                    b.while_loop(
+                        |bb| { let i = bb.load("__cnt_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(easy_lang_ir::BinOp::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__cnt_i").map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[recv, i]);
+                            let eq = bb.bin(easy_lang_ir::BinOp::Eq, x, val);
+                            let acc = bb.load("__cnt_acc").map_err(|e| alloc::format!("{}", e))?;
+                            let acc2 = bb.if_else_value(eq, |b2| Ok(b2.bin(easy_lang_ir::BinOp::Add, acc, one)), |_| Ok(acc)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define("__cnt_acc", acc2);
+                            let i2 = bb.bin(easy_lang_ir::BinOp::Add, i, one);
+                            bb.define("__cnt_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(b.load("__cnt_acc").map_err(|e| alloc::format!("{}", e))?);
+                }
                 if target == "erase" && av.len() == 2 {
                     return Ok(b.const_i64(0));
                 }
@@ -4568,8 +4633,21 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     }
                 }
                 let target_var = base_var(&args[0]);
-                let v = emit_expr(em, b, &args[0])?;
+                let v = if let Some(vn) = target_var { emit_expr(em, b, &Expr::Var(vn.to_string()))? } else { emit_expr(em, b, &args[0])? };
                 let sorted = b.builtin(easy_lang_ir::B::Sorted, &[v], Ty::Unit);
+                // Comparator form `std::sort(v.begin(), v.end(), std::greater<int>())` -> descending.
+                let descending = args.iter().any(|a| {
+                    let mut cur = a;
+                    loop {
+                        match cur {
+                            Expr::Call(f, _) if f.contains("greater") || f == "greater" => return true,
+                            Expr::Call(_, xs) if !xs.is_empty() => cur = &xs[0],
+                            _ => return false,
+                        }
+                    }
+                });
+                let _ = &descending;
+                let sorted = if descending { b.builtin(easy_lang_ir::B::Reversed, &[sorted], Ty::Unit) } else { sorted };
                 if let Some(vn) = target_var { b.define(vn, sorted); }
                 return Ok(sorted);
             }
@@ -4964,6 +5042,19 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     }
                     r
                 }
+            } else if b.load("this").is_ok() && {
+                let cls = em.cur_class.borrow().clone();
+                let field_in_cls = em.structs.get(&cls).map(|sd| sd.fields.iter().any(|(n, _)| n == &target)).unwrap_or(false);
+                let field_any = em.structs.values().any(|sd| sd.fields.iter().any(|(n, _)| n == &target));
+                field_in_cls || field_any
+            } {
+                // Call a closure stored in a field (`E()` inside a method = `this.E()`).
+                let tv = b.load("this").map_err(|e| alloc::format!("{}", e))?;
+                let fv = if ref_objects(em.memory) { b.obj_get(tv, &target) } else { b.field_get(tv, &target) };
+                if av.is_empty() { b.apply(fv, &[]) }
+                else if av.len() == 1 { b.call_ind(fv, av[0]) }
+                else if av.len() == 2 { b.call_ind2(fv, av[0], av[1]) }
+                else { b.apply(fv, &av) }
             } else if !em.methods.contains_key(&target) && args.len() == 1 {
                 // Indirect call through a first-class function value: `f(x)` -> CallInd.
                 if let Ok(fv) = b.load(&target) {

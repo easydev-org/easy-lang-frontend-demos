@@ -1138,6 +1138,20 @@ impl P {
                     if n2 == "npos" { return Ok(Expr::Int(-1)); }
                     // `std::to_string(x)` / `to_string(x)` -> str(x)
                     if n2 == "to_string" { return self.finish_call(String::from("to_string")); }
+                    // `std::greater<int>()` / `std::less<int>()`: template args then call.
+                    if self.at_op("<") {
+                        let mut depth = 0i32;
+                        while !matches!(self.peek(), Tk::Eof) {
+                            if self.at_op("<") { depth += 1; }
+                            else if self.at_op(">") { depth -= 1; if depth == 0 { self.i += 1; break; } }
+                            self.i += 1;
+                        }
+                        let mut full = n2.clone();
+                        // Keep the template name for comparator detection (`greater<int>`).
+                        if matches!(n2.as_str(), "greater" | "less") { full = alloc::format!("{}<>", n2); }
+                        // Any template args consumed; call or bare value.
+                        return self.finish_call(full);
+                    }
                     return self.finish_call(n2);
                 }
                 // Enum constant: a bare identifier declared by an earlier `enum` becomes its value.
@@ -1295,6 +1309,7 @@ mod tests {
         }
     }
 }
+
 
 
 
