@@ -71,7 +71,7 @@ fn infer(e: &Expr, env: &BTreeMap<String, CT>) -> CT {
         Expr::Neg(a) => infer(a, env),
         Expr::Not(_) => CT::Bool,
         Expr::Call(..) => CT::Any,
-        Expr::Method(r, _, _) => infer(r, env),
+        Expr::Method(..) => CT::Any,
         Expr::Index(..) => CT::Any,
         Expr::Record(_) | Expr::Dict(_) | Expr::List(_) => CT::Any,
         Expr::Field(..) => CT::Any,

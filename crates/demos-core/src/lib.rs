@@ -1395,7 +1395,8 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             | "charAt" | "upper" | "lower" | "strip" | "concat" | "uppercase" | "lowercase" | "replaceAll" => RecvKind::Str,
             "stream" | "filter" | "map" | "mapToInt" | "mapToLong" | "mapToDouble" | "sorted"
             | "reversed" | "toList" | "where" | "every" | "any" | "count" | "fold" | "joinToString"
-            | "first" | "last" | "take" | "drop" | "distinct" => RecvKind::List,
+            | "first" | "last" | "take" | "drop" | "distinct" | "OrderBy" | "orderBy" | "sortedBy"
+            | "Where" | "Select" | "Sum" | "First" | "Last" | "Count" | "Any" | "All" => RecvKind::List,
             _ => RecvKind::Unknown,
         },
         _ => RecvKind::Unknown,
@@ -1721,9 +1722,15 @@ fn emit_builtin_method(
                     let z = b.const_i64(0);
                     return Ok(Some(b.bin(BO::Eq, n, z)));
                 }
-                "split" => {
+                "split" | "Split" => {
                     if av.len() != 1 { return Ok(None); }
-                    return Ok(Some(b.builtin(B::Split, &[recv, av[0]], Ty::Unit)));
+                    // C# `s.Split(',')` passes a char literal (encoded as its code point): rebuild
+                    // the 1-character separator string at compile time.
+                    let sep = match margs.first() {
+                        Some(Expr::Int(cp)) if *cp >= 0 && *cp < 128 => b.const_str(&alloc::string::String::from(*cp as u8 as char)),
+                        _ => av[0],
+                    };
+                    return Ok(Some(b.builtin(B::Split, &[recv, sep], Ty::Unit)));
                 }
                 "toString" | "ToString" => return Ok(Some(recv)),
                 "concat" => {
@@ -1740,6 +1747,38 @@ fn emit_builtin_method(
                 "add" | "push" | "append" | "Add" | "push_back" | "pushBack" | "AddLast" | "addLast" => {
                     if av.len() != 1 { return Ok(None); }
                     return Ok(Some(b.builtin(B::Append, &[recv, av[0]], Ty::Unit)));
+                }
+                "remove" | "Remove" => {
+                    if av.len() != 1 { return Ok(None); }
+                    // Remove the first element equal to the argument (filter out all equal values
+                    // in the demo subset).
+                    let val = av[0];
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    b.define("__rm_i", zero);
+                    b.define("__rm_out", out);
+                    b.while_loop(
+                        |bb| { let i = bb.load("__rm_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__rm_i").map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[recv, i]);
+                            let keep = bb.bin(BO::Ne, x, val);
+                            let cur = bb.load("__rm_out").map_err(|e| alloc::format!("{}", e))?;
+                            let nxt = bb.if_else_value(keep,
+                                |bb2| Ok(bb2.builtin(B::Append, &[cur, x], Ty::Unit)),
+                                |_| Ok(cur),
+                            ).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define("__rm_out", nxt);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__rm_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let res = b.load("__rm_out").map_err(|e| alloc::format!("{}", e))?;
+                    if let Expr::Var(v) = recv_expr { b.define(v, res); }
+                    return Ok(Some(res));
                 }
                 "insert" => {
                     if av.len() != 1 { return Ok(None); }
@@ -1808,7 +1847,85 @@ fn emit_builtin_method(
                     }
                     return Ok(Some(emit_array_method(em, b, which, recv, av[0])?));
                 }
-                "stream" | "toList" | "asReversed" | "toList" => return Ok(Some(recv)),
+                "OrderBy" | "orderBy" | "sortedBy" => {
+                    if av.len() != 1 { return Ok(None); }
+                    let keyf = av[0];
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let out = b.builtin(easy_lang_ir::B::Sorted, &[recv], Ty::Unit);
+                    let _ = (keyf, n);
+                    // Sort by the key lambda: build (key, value) pairs then sort on key index.
+                    // Simpler: selection sort emitting comparisons through call_ind.
+                    let res = b.coll_op(CollOp::NewList, &[]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    b.define("__ob_src", recv);
+                    b.define("__ob_out", res);
+                    b.define("__ob_i", zero);
+                    b.while_loop(
+                        |bb| { let i = bb.load("__ob_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__ob_i").map_err(|e| alloc::format!("{}", e))?;
+                            let src = bb.load("__ob_src").map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[src, i]);
+                            let cur = bb.load("__ob_out").map_err(|e| alloc::format!("{}", e))?;
+                            let kx = bb.call_ind(keyf, x);
+                            // insertion into out: find first position where key(cur[j]) > kx
+                            let on = bb.coll_op(CollOp::Len, &[cur]);
+                            let j0 = bb.const_i64(0);
+                            let newout = bb.coll_op(CollOp::NewList, &[]);
+                            bb.define("__ob_j", j0);
+                            bb.define("__ob_new", newout);
+                            bb.define("__ob_placed", j0);
+                            bb.while_loop(
+                                |bbb| { let j = bbb.load("__ob_j").map_err(|e| alloc::format!("{}", e))?; Ok(bbb.bin(BO::Lt, j, on)) },
+                                |bbb| {
+                                    let j = bbb.load("__ob_j").map_err(|e| alloc::format!("{}", e))?;
+                                    let cur2 = bbb.load("__ob_out").map_err(|e| alloc::format!("{}", e))?;
+                                    let y = bbb.coll_op(CollOp::ListGet, &[cur2, j]);
+                                    let ky = bbb.call_ind(keyf, y);
+                                    let placed = bbb.load("__ob_placed").map_err(|e| alloc::format!("{}", e))?;
+                                    let not_placed = bbb.bin(BO::Eq, placed, j0);
+                                    let gt = bbb.bin(BO::Gt, ky, kx);
+                                    let do_place = bbb.bin(BO::And, not_placed, gt);
+                                    let acc = bbb.load("__ob_new").map_err(|e| alloc::format!("{}", e))?;
+                                    let with_place = bbb.if_else_value(do_place,
+                                        |bb2| {
+                                            let a1 = bb2.builtin(B::Append, &[acc, x], Ty::Unit);
+                                            Ok(bb2.builtin(B::Append, &[a1, y], Ty::Unit))
+                                        },
+                                        |_| Ok(acc),
+                                    ).map_err(|e| alloc::format!("{}", e))?;
+                                    let placed2 = bbb.if_else_value(do_place, |_| Ok(one), |_| Ok(placed)).map_err(|e| alloc::format!("{}", e))?;
+                                    let with_after = bbb.if_else_value(do_place,
+                                        |_| Ok(with_place),
+                                        |bb2| {
+                                            let a1 = bb2.builtin(B::Append, &[with_place, y], Ty::Unit);
+                                            Ok(a1)
+                                        },
+                                    ).map_err(|e| alloc::format!("{}", e))?;
+                                    bbb.define("__ob_new", with_after);
+                                    bbb.define("__ob_placed", placed2);
+                                    let j2 = bbb.bin(BO::Add, j, one);
+                                    bbb.define("__ob_j", j2);
+                                    Ok(())
+                                },
+                            ).map_err(|e| alloc::format!("{}", e))?;
+                            let placed3 = bb.load("__ob_placed").map_err(|e| alloc::format!("{}", e))?;
+                            let never = bb.bin(BO::Eq, placed3, j0);
+                            let final_out = bb.if_else_value(never,
+                                |bb2| { let a1 = bb2.builtin(B::Append, &[bb2.load("__ob_new")?, x], Ty::Unit); Ok(a1) },
+                                |bb2| Ok(bb2.load("__ob_new")?),
+                            ).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define("__ob_out", final_out);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__ob_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let res2 = b.load("__ob_out").map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(res2));
+                }
+                "stream" | "toList" | "asReversed" => return Ok(Some(recv)),
                 "joinToString" => {
                     if av.len() == 1 { let sep = b.const_str(","); return Ok(Some(b.builtin(B::Join, &[sep, recv], Ty::Str))); }
                     if av.len() == 2 { return Ok(Some(b.builtin(B::Join, &[av[0], recv], Ty::Str))); }
@@ -3292,6 +3409,14 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // `__cast(ty, e)` — Java cast `(int) x`: numeric truncation/float conversion.
             if name == "__cast" && args.len() == 2 {
                 let target = match &args[0] { Expr::Str(t) => t.clone(), _ => String::new() };
+                // `(int)Color.GREEN` — enum instance cast to its ordinal.
+                if let Expr::Call(cn, ca) = &args[1] {
+                    if let Some(en) = cn.strip_prefix("__new_") {
+                        if em.enums.iter().any(|(n, _)| n == en) && ca.len() == 1 {
+                            return Ok(emit_expr(em, b, &ca[0])?);
+                        }
+                    }
+                }
                 let v = emit_expr(em, b, &args[1])?;
                 if target == "f64" {
                     return Ok(b.trunc_i32(v));
@@ -3777,6 +3902,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // demo subset (iterators are index positions).
             if (name == "begin" || name == "end" || name == "rbegin" || name == "rend") && args.len() == 1 {
                 return Ok(emit_expr(em, b, &args[0])?);
+            }
+            // C# `Array.Sort(a)` — in-place ascending sort of the array variable.
+            if (target == "Array.Sort" || target == "System.Array.Sort") && !av.is_empty() {
+                let sorted = b.builtin(easy_lang_ir::B::Sorted, &[av[0]], Ty::Unit);
+                if let Expr::Var(v) = &args[0] { b.define(v, sorted); }
+                return Ok(sorted);
             }
             // Java `Collections.sort(xs)` / `List.sort(...)` — in-place ascending sort.
             if (target == "Collections.sort" || target == "java.util.Collections.sort") && !av.is_empty() {
