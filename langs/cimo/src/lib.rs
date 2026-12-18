@@ -254,6 +254,15 @@ impl P {
         if self.at_op(")") { self.i += 1; return Ok(ps); }
         loop {
             let t = self.ty()?;
+            // C array parameter suffix: `int xs[]` (also `int xs[N]`) — a list reference.
+            let mut t = t;
+            if self.at_op("[") {
+                self.i += 1;
+                while !self.at_op("]") && !matches!(self.peek(), Tk::Eof) { self.i += 1; }
+                if self.at_op("]") { self.i += 1; }
+                t = Ty::Unit;
+            }
+            while self.at_op("*") || self.at_op("&") { self.i += 1; }
             let n = self.ident()?;
             ps.push((n, t));
             if self.at_op(",") { self.i += 1; } else { break; }
@@ -391,7 +400,20 @@ impl P {
             || self.at_kw("String") || self.at_kw("string") || self.at_kw("char") || self.at_kw("void") {
             self.i += 1;
             while self.at_op("*") || self.at_op("&") { self.i += 1; }
+            // `int[] a` — array type suffix before the name.
+            let mut arr_type = false;
+            while self.at_op("[") {
+                self.i += 1;
+                while !self.at_op("]") && !matches!(self.peek(), Tk::Eof) { self.i += 1; }
+                if self.at_op("]") { self.i += 1; }
+                arr_type = true;
+            }
             let name = self.ident()?;
+            if arr_type {
+                let e = if self.at_op("=") { self.i += 1; let e = self.expr()?; self.eat_op(";")?; e }
+                        else { self.eat_op(";")?; Expr::List(Vec::new()) };
+                return Ok(Stmt::Let(name, Some(Ty::Unit), e));
+            }
             // Array declaration: `int a[N];` or `int a[N] = [..];`
             if self.at_op("[") {
                 self.i += 1;
