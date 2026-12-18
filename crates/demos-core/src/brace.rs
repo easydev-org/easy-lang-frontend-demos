@@ -202,6 +202,31 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
             || p.at_kw("public") || p.at_kw("private") || p.at_kw("internal") {
             p.i += 1;
         }
+        // Foreign declaration: `extern int name(int a, int b) from "ext/<target>/...";`
+        if p.at_kw("extern") {
+            p.i += 1;
+            let _ret = p.ty()?;
+            let name = p.ident()?;
+            if p.at_op("(") {
+                // skip the parameter list
+                let mut depth = 0i32;
+                loop {
+                    if p.at_op("(") { depth += 1; }
+                    else if p.at_op(")") { depth -= 1; if depth == 0 { p.i += 1; break; } }
+                    if matches!(p.peek(), Tk::Eof) { break; }
+                    p.i += 1;
+                }
+            }
+            let mut sym = alloc::string::String::new();
+            if p.at_kw("from") || p.at_op("=") {
+                p.i += 1;
+                if let Tk::Str(x) = p.peek().clone() { sym = x; p.i += 1; }
+            }
+            while !p.at_op(";") && !matches!(p.peek(), Tk::Eof) { p.i += 1; }
+            if p.at_op(";") { p.i += 1; }
+            if !sym.is_empty() { ast.externs.push((name, sym)); }
+            continue;
+        }
         // Go: `type X struct { f T; ... }`
         if p.at_kw("type") && matches!(p.peek_n(1), Tk::Id(_)) && matches!(p.peek_n(2), Tk::Id(t) if t == "struct") {
             ast.structs.push(p.parse_go_struct()?);
@@ -277,11 +302,16 @@ impl P {
 
     fn parse_func(&mut self) -> Result<Func, String> {
         // Skip visibility/modifier keywords (Rust `pub fn`, Zig `export fn`, `async` etc.).
+        // `export` additionally marks the function as a foreign-callable export.
+        let mut is_export = false;
         let mut skipped = true;
         while skipped {
             skipped = false;
             for m in ["pub", "export", "extern", "static", "inline", "const", "async", "unsafe", "public", "private"] {
-                if m != self.syn.func_keyword && self.at_kw(m) { self.i += 1; skipped = true; }
+                if m != self.syn.func_keyword && self.at_kw(m) {
+                    if m == "export" { is_export = true; }
+                    self.i += 1; skipped = true;
+                }
             }
         }
         // Forms:  `func name(params) {..}`  (func_keyword set)   or   `Type name(params) {..}`
@@ -324,7 +354,7 @@ impl P {
                 }
             }
         }
-        Ok(Func { name, tparams: Vec::new(), params, ret, body, is_static: false })
+        Ok(Func { name, tparams: Vec::new(), params, ret, body, is_static: false, is_export })
     }
 
     /// params `(a: T, b)` and optional `-> T` / `: T` return.
@@ -441,7 +471,7 @@ impl P {
                     let prev = core::mem::replace(&mut self.cur_fields, fields.iter().map(|(n,_)| n.clone()).collect());
                     let body = self.parse_block_body()?;
                     self.cur_fields = prev;
-                    methods.push(Func { name: mname, tparams: Vec::new(), params, ret, body, is_static: false });
+                    methods.push(Func { name: mname, tparams: Vec::new(), params, ret, body, is_static: false, is_export: false });
                 } else { self.i += 1; }
             }
             self.eat_op("}")?;
@@ -507,7 +537,7 @@ impl P {
                 let body = self.parse_block_body()?;
                 self.cur_fields = prev;
                 // Stored as a method named `__ctor` (distinct from fields/methods).
-                methods.push(Func { name: String::from("__ctor"), tparams: Vec::new(), params, ret: Ty::Unit, body, is_static: false });
+                methods.push(Func { name: String::from("__ctor"), tparams: Vec::new(), params, ret: Ty::Unit, body, is_static: false, is_export: false });
                 continue;
             }
             // member: Type name ( `(` => method, else field )
@@ -521,7 +551,7 @@ impl P {
                 // Abstract declaration (interface): `Type a();` / `fun a(): T` with no body.
                 if !self.at_op("{") {
                     if self.at_op(";") { self.i += 1; }
-                    methods.push(Func { name: mname, tparams: Vec::new(), params, ret: if ret == Ty::Unit { mt } else { ret }, body: Vec::new(), is_static });
+                    methods.push(Func { name: mname, tparams: Vec::new(), params, ret: if ret == Ty::Unit { mt } else { ret }, body: Vec::new(), is_static, is_export: false });
                     continue;
                 }
                 self.eat_op("{")?;
@@ -532,7 +562,7 @@ impl P {
                 if self.syn.implicit_return && matches!(body.last(), Some(Stmt::ExprStmt(_))) {
                     if let Some(Stmt::ExprStmt(last)) = body.pop() { body.push(Stmt::Return(last)); }
                 }
-                methods.push(Func { name: mname, tparams: Vec::new(), params, ret: if ret == Ty::Unit { mt } else { ret }, body, is_static });
+                methods.push(Func { name: mname, tparams: Vec::new(), params, ret: if ret == Ty::Unit { mt } else { ret }, body, is_static, is_export: false });
             } else {
                 fields.push((mname, mt));
                 if self.at_op(";") { self.i += 1; }

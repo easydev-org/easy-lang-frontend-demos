@@ -342,24 +342,32 @@ impl P {
                         }
                     }
                     self.expect_op(")")?;
-                    // normalise print builtins. `io:format(Format, Args)` prints Args[0].
+                    // `io:format(Format, Args)` / `io:puts(V)` / `io:fwrite(F, Args)`: print EVERY
+                    // argument in order (matching Erlang, where `~p` repeated prints each value).
                     let is_print = a == "io:format" || a == "io:puts" || a == "io:fwrite"
                         || a == "print" || a == "writeln";
                     if is_print {
-                        let printed = match args.len() {
-                            1 => args.into_iter().next().unwrap(),
+                        let printed: alloc::vec::Vec<Expr> = match args.len() {
+                            1 => args.into_iter().collect(),
                             2 => {
                                 let mut it = args.into_iter();
-                                let _fmt = it.next();
+                                let fmt = it.next().unwrap();
                                 let list = it.next().unwrap();
+                                let n = match &fmt {
+                                    Expr::Str(f) => f.matches("~p").count().max(1),
+                                    _ => 1,
+                                };
                                 match list {
-                                    Expr::List(mut xs) if !xs.is_empty() => xs.remove(0),
-                                    other => other,
+                                    Expr::List(xs) if !xs.is_empty() => {
+                                        let m = n.min(xs.len()).max(1);
+                                        xs.into_iter().take(m).collect()
+                                    }
+                                    other => alloc::vec![other],
                                 }
                             }
-                            _ => Expr::Int(0),
+                            _ => alloc::vec![Expr::Int(0)],
                         };
-                        return Ok(Expr::Call("print".to_string(), alloc::vec![printed]));
+                        return Ok(Expr::Call("print".to_string(), printed));
                     }
                     return Ok(Expr::Call(a, args));
                 }
@@ -394,13 +402,26 @@ impl P {
 pub fn parse(src: &str) -> Result<Ast, String> {
     let toks = tokenize(src)?;
     let mut p = P { t: toks, i: 0 };
-    let mut funcs = Vec::new();
+    let mut funcs: Vec<Func> = Vec::new();
+    let mut exported: Vec<String> = Vec::new();
     loop {
         if p.peek().is_none() { break; }
-        // attribute: `-module(name).` / `-export([...]).` — skip to the dot.
+        // attribute: `-module(name).` / `-export([f/1, ...]).` — record exported names, skip to dot.
         if p.at_op("-") {
             p.i += 1;
-            while !matches!(p.peek(), Some(Tok::Dot)) && p.peek().is_some() { p.i += 1; }
+            let is_export = matches!(p.peek(), Some(Tok::Atom(a)) if a == "export");
+            if is_export {
+                p.i += 1;
+                if p.at_op("(") { p.i += 1; }
+                while !matches!(p.peek(), Some(Tok::Dot)) && p.peek().is_some() {
+                    if let Some(Tok::Atom(a)) = p.peek().cloned() {
+                        if !exported.contains(&a) { exported.push(a); }
+                    }
+                    p.i += 1;
+                }
+            } else {
+                while !matches!(p.peek(), Some(Tok::Dot)) && p.peek().is_some() { p.i += 1; }
+            }
             if matches!(p.peek(), Some(Tok::Dot)) { p.i += 1; }
             continue;
         }
@@ -429,7 +450,8 @@ pub fn parse(src: &str) -> Result<Ast, String> {
         let body = p.body()?;
         if !matches!(p.peek(), Some(Tok::Dot)) { return Err("erl: expected . after clause".into()); }
         p.i += 1;
-        funcs.push(Func { name, tparams: Vec::new(), params, ret: Ty::I64, body, is_static: false });
+        let is_export = exported.iter().any(|e| e == &name);
+        funcs.push(Func { name, tparams: Vec::new(), params, ret: Ty::I64, body, is_static: false, is_export });
     }
     if funcs.is_empty() { return Err("erl: no functions".into()); }
     Ok(Ast {
@@ -438,5 +460,6 @@ pub fn parse(src: &str) -> Result<Ast, String> {
         memory: crate::MemoryModel::Dynamic,
         types: crate::TypeStrategy::Dynamic,
         generics: crate::GenericsStrategy::DynamicMap,
+        externs: Vec::new(),
     })
 }

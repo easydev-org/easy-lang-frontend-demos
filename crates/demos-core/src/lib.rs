@@ -129,6 +129,8 @@ pub struct Func {
     /// A `static` class member in a Java/C#-like source. Static members have no `this` receiver
     /// and, when named `main`, become the program entry (not a mangled `Class__main`).
     pub is_static: bool,
+    /// Declared with `export`: exposed to foreign callers under its source name via the target ABI.
+    pub is_export: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -212,10 +214,13 @@ pub struct Ast {
     pub memory: MemoryModel,
     pub types: TypeStrategy,
     pub generics: GenericsStrategy,
+    /// Foreign-symbol declarations: `(local_name, foreign_symbol)` — a call to `local_name` lowers
+    /// to `CallExtern(foreign_symbol)` (the backend maps it to its ecosystem's ABI).
+    pub externs: Vec<(String, String)>,
 }
 
 impl Default for Ast {
-    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono } }
+    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono, externs: Vec::new() } }
 }
 
 impl Ast {
@@ -226,6 +231,8 @@ impl Ast {
     pub fn with_generics(mut self, g: GenericsStrategy) -> Self { self.generics = g; self }
     pub fn func(mut self, f: Func) -> Self { self.funcs.push(f); self }
     pub fn struct_(mut self, s: StructDecl) -> Self { self.structs.push(s); self }
+    /// Declare a foreign symbol: calls to `local` become `ext/<target>/…` foreign calls.
+    pub fn extern_(mut self, local: &str, symbol: &str) -> Self { self.externs.push((String::from(local), String::from(symbol))); self }
 }
 
 // --------------------------------------------------------------------------------------------
@@ -252,6 +259,8 @@ struct Emitter {
     /// method name -> the classes that declare a method of that name (so a chain walk can pick the
     /// most-derived declaration).
     meth_owners: BTreeMap<String, Vec<String>>,
+    /// local name -> foreign symbol string for `extern` declarations.
+    externs: BTreeMap<String, String>,
     memory: MemoryModel,
     generics: GenericsStrategy,
 }
@@ -276,6 +285,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         int_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         array_len: core::cell::RefCell::new(BTreeMap::new()),
         meth_owners: BTreeMap::new(),
+        externs: ast.externs.iter().cloned().collect(),
         memory: ast.memory,
         generics: ast.generics,
     };
@@ -571,7 +581,7 @@ fn lift_lambdas_in_expr(e: &mut Expr, lifted: &mut Vec<Func>, counter: &mut usiz
         }
         let mut lp: Vec<(String, Ty)> = caps.iter().map(|c| (c.clone(), Ty::I64)).collect();
         lp.push((String::from("__arg"), Ty::I64));
-        let lf = Func { name: name.clone(), tparams: Vec::new(), params: lp, ret: Ty::I64, body: else_branch, is_static: false };
+        let lf = Func { name: name.clone(), tparams: Vec::new(), params: lp, ret: Ty::I64, body: else_branch, is_static: false, is_export: false };
         *changed = true;
         lifted.push(lf);
         *e = Expr::ClosureRef(name, caps);
@@ -588,7 +598,7 @@ fn lift_lambdas_in_expr(e: &mut Expr, lifted: &mut Vec<Func>, counter: &mut usiz
         // Lift: params = caps (as i64) then lambda params (as i64); body = lambda body.
         let mut lp: Vec<(String, Ty)> = caps.iter().map(|c| (c.clone(), Ty::I64)).collect();
         for p in params { lp.push((p.clone(), Ty::I64)); }
-        let lf = Func { name: name.clone(), tparams: Vec::new(), params: lp, ret: Ty::I64, body: body.clone(), is_static: false };
+        let lf = Func { name: name.clone(), tparams: Vec::new(), params: lp, ret: Ty::I64, body: body.clone(), is_static: false, is_export: false };
         *changed = true;
         // Also lift lambdas nested inside this lambda's body (so they get indices too).
         lifted.push(lf);
@@ -716,6 +726,7 @@ fn emit_func(em: &Emitter, f: &Func) -> Result<easy_lang_ir::Func, String> {
     em.var_types.borrow_mut().clear();
     let params: Vec<(&str, Ty)> = f.params.iter().map(|(n, t)| (n.as_str(), *t)).collect();
     let mut b = FnBuilder::new(&f.name, &params);
+    if f.is_export { b.set_export(true); }
     for (n, _) in &f.params { let r = b.load(n).map_err(|e| alloc::format!("{}", e))?; let _ = r; }
     emit_block(em, &mut b, &f.body)?;
     // Only add an implicit `return 0` if the body did not already end in a return (a C function may
@@ -1322,6 +1333,14 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             b.load(&res_name).map_err(|e| alloc::format!("{}", e))?
         }
         Expr::Call(name, args) => {
+            // A call to a declared `extern` symbol lowers to an open foreign call (`CallExtern`);
+            // the backend maps the symbol name onto its host ecosystem ABI.
+            if let Some(sym) = em.externs.get(name) {
+                let mut av = Vec::new();
+                for a in args { av.push(emit_expr(em, b, a)?); }
+                let r = b.call_extern(sym, &av, Ty::I64);
+                return Ok(r);
+            }
             // `str(x)` — stringify a value (template-string interpolation).
             if name == "str" && args.len() == 1 {
                 let v = emit_expr(em, b, &args[0])?;
@@ -1706,9 +1725,9 @@ mod generics_tests {
     fn ast(g: GenericsStrategy) -> Ast {
         let tmpl = Func { name: "twice".into(), tparams: vec!["T".into()],
             params: vec![("a".into(), Ty::I64)], ret: Ty::I64,
-            body: vec![Stmt::Return(Expr::Bin(BinOp::Add, Box::new(Expr::Var("a".into())), Box::new(Expr::Var("a".into()))))], is_static: false };
+            body: vec![Stmt::Return(Expr::Bin(BinOp::Add, Box::new(Expr::Var("a".into())), Box::new(Expr::Var("a".into()))))], is_static: false, is_export: false };
         let main = Func { name: "main".into(), tparams: vec![], params: vec![], ret: Ty::Unit,
-            body: vec![Stmt::ExprStmt(Expr::Call("twice<i64>".into(), vec![Expr::Int(21)]))], is_static: false };
+            body: vec![Stmt::ExprStmt(Expr::Call("twice<i64>".into(), vec![Expr::Int(21)]))], is_static: false, is_export: false };
         Ast { funcs: vec![main, tmpl], structs: vec![], memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: g }
     }
     #[test]

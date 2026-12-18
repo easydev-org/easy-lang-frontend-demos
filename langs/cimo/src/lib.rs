@@ -43,7 +43,33 @@ fn parse_ok(src: &str) -> Result<Ast, String> {
     while !matches!(p.peek(), Tk::Eof) {
         if p.at_kw("struct") || p.at_kw("class") { ast.structs.push(p.parse_struct()?); }
         else if p.at_kw("template") { let f = p.parse_template_func()?; ast.funcs.push(f); }
-        else { ast.funcs.push(p.parse_func()?); }
+        else if p.at_kw("extern") {
+            // `extern int name(int a, int b) from "ext/<target>/...";`
+            p.i += 1;
+            let _ret = p.ty()?;
+            let name = p.ident()?;
+            if p.at_op("(") {
+                let mut depth = 0i32;
+                loop {
+                    if p.at_op("(") { depth += 1; }
+                    else if p.at_op(")") { depth -= 1; if depth == 0 { p.i += 1; break; } }
+                    if matches!(p.peek(), Tk::Eof) { break; }
+                    p.i += 1;
+                }
+            }
+            let mut sym = String::new();
+            if p.at_kw("from") { p.i += 1; if let Tk::Str(x) = p.peek().clone() { sym = x; p.i += 1; } }
+            while !p.at_op(";") && !matches!(p.peek(), Tk::Eof) { p.i += 1; }
+            if p.at_op(";") { p.i += 1; }
+            if !sym.is_empty() { ast.externs.push((name, sym)); }
+        }
+        else {
+            let mut exp = false;
+            while p.at_kw("export") { exp = true; p.i += 1; }
+            let mut f = p.parse_func()?;
+            f.is_export = exp;
+            ast.funcs.push(f);
+        }
     }
     Ok(ast)
 }
@@ -148,7 +174,7 @@ impl P {
         let params = self.parse_params()?;
         self.eat_op("{")?;
         let body = self.parse_block_body()?;
-        Ok(Func { name, tparams: Vec::new(), params, ret, body, is_static: false })
+        Ok(Func { name, tparams: Vec::new(), params, ret, body, is_static: false, is_export: false })
     }
 
     fn parse_template_func(&mut self) -> Result<Func, String> {
@@ -167,7 +193,7 @@ impl P {
         let params = self.parse_params()?;
         self.eat_op("{")?;
         let body = self.parse_block_body()?;
-        Ok(Func { name, tparams, params, ret, body, is_static: false })
+        Ok(Func { name, tparams, params, ret, body, is_static: false, is_export: false })
     }
 
     fn parse_params(&mut self) -> Result<Vec<(String, Ty)>, String> {
@@ -238,7 +264,7 @@ impl P {
                 let params = self.parse_params()?;
                 self.eat_op("{")?;
                 let body = self.parse_block_body()?;
-                methods.push(Func { name: mname, tparams: Vec::new(), params, ret: mt, body, is_static: false });
+                methods.push(Func { name: mname, tparams: Vec::new(), params, ret: mt, body, is_static: false, is_export: false });
             } else {
                 self.eat_op(";")?;
                 fields.push((mname, mt));

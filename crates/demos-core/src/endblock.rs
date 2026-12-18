@@ -630,7 +630,7 @@ pub fn parse(src: &str, d: &'static Dialect) -> Result<Ast, String> {
         let mut body = p.block()?;
         if d.implicit_return { implicit_return_body(&mut body); }
         p.expect_end()?;
-        p.funcs.push(Func { name, tparams: Vec::new(), params, ret: Ty::I64, body, is_static: false });
+        p.funcs.push(Func { name, tparams: Vec::new(), params, ret: Ty::I64, body, is_static: false, is_export: false });
     }
     if p.funcs.is_empty() { return Err("end: no functions".into()); }
     let mut all = p.funcs;
@@ -641,6 +641,7 @@ pub fn parse(src: &str, d: &'static Dialect) -> Result<Ast, String> {
         memory: crate::MemoryModel::Dynamic,
         types: crate::TypeStrategy::Dynamic,
         generics: crate::GenericsStrategy::DynamicMap,
+        externs: Vec::new(),
     })
 }
 
