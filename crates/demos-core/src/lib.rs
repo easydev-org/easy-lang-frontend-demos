@@ -1186,6 +1186,7 @@ fn receiver_class_of(em: &Emitter, recv: &Expr) -> Option<String> {
     match recv {
         Expr::Var(n) => em.var_types.borrow().get(n).cloned(),
         Expr::Call(n, _) if n.starts_with("__new_") => Some(n["__new_".len()..].to_string()),
+        Expr::Call(n, _) if em.structs.contains_key(n) => Some(n.clone()),
         _ => None,
     }
 }
@@ -2764,6 +2765,19 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
             if let Expr::Var(n) = a { b.define(n, updated); }
         }
         Stmt::FieldAssign(a, fname, v) => {
+            // Kotlin custom property setter `var x set(v) = ...`: call `__set_x` on the receiver.
+            if em.kotlin {
+                if let Some(cls) = receiver_class_of(em, a) {
+                    let st = alloc::format!("__set_{}", fname);
+                    if let Some(owner) = resolve_method_owner(em, &cls, &st) {
+                        let base = emit_expr(em, b, a)?;
+                        let val = emit_expr(em, b, v)?;
+                        if emit_user_method(em, b, &owner, &st, base, &[val], &[v.clone()])?.is_some() {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
             let base = emit_expr(em, b, a)?;
             let val = emit_expr(em, b, v)?;
             if ref_objects(em.memory) {
@@ -3234,6 +3248,16 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
         }
         Expr::Bin(op, l, r) => {
+            // Kotlin operator overloading: `a + b` where a's class declares `operator fun plus`.
+            if *op == BinOp::Add && em.kotlin {
+                if let Some(cls) = receiver_class_of(em, l) {
+                    if let Some(owner) = resolve_method_owner(em, &cls, "plus") {
+                        let lv = emit_expr(em, b, l)?;
+                        let rv = emit_expr(em, b, r)?;
+                        if let Some(res) = emit_user_method(em, b, &owner, "plus", lv, &[rv], &[(**r).clone()])? { return Ok(res); }
+                    }
+                }
+            }
             let mut lv = emit_expr(em, b, l)?; let mut rv = emit_expr(em, b, r)?;
             // String concatenation: if either operand is a string, stringify the other
             // (`42 + ""` in Java/C#/Kotlin/JS yields "42").
@@ -3970,6 +3994,11 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let v = emit_expr(em, b, &args[0])?;
                 let z = b.const_i64(0);
                 return Ok(b.bin(BinOp::Ne, v, z));
+            }
+            // Kotlin `try { ... } catch (e) { ... }` as an expression: evaluate the try body.
+            if name == "__try_expr" && args.len() == 2 {
+                let f = emit_expr(em, b, &args[0])?;
+                return Ok(b.apply(f, &[]));
             }
             // Kotlin scope functions: `x.let { ... }` / `x.run { ... }` / `x.apply { ... }` / `x.also { ... }`.
             if (name == "let" || name == "run" || name == "apply" || name == "also") && args.len() == 2 && em.kotlin {
@@ -5150,6 +5179,15 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             return Err(alloc::format!("demo: unknown method `{}`", mname));
         }
         Expr::Index(a, i) => {
+            if em.kotlin {
+                if let Some(cls) = receiver_class_of(em, a) {
+                    if let Some(owner) = resolve_method_owner(em, &cls, "get") {
+                        let xv = emit_expr(em, b, a)?;
+                        let yv = emit_expr(em, b, i)?;
+                        if let Some(res) = emit_user_method(em, b, &owner, "get", xv, &[yv], &[i.as_ref().clone()])? { return Ok(res); }
+                    }
+                }
+            }
             let av = emit_expr(em, b, a)?; let iv = emit_expr(em, b, i)?;
             // Fixed array from `new T[n]`: O(1) bounds-checked read. ArrOp is 1-based, so the
             // 0-based user index i becomes i+1, and the length guard is n+1 (capacity).
@@ -5213,6 +5251,16 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
         }
         Expr::Field(a, fname) => {
+            // Kotlin custom property getter `val x get() = ...`: call `__get_x` on the receiver.
+            if em.kotlin {
+                if let Some(cls) = receiver_class_of(em, a) {
+                    let g = alloc::format!("__get_{}", fname);
+                    if let Some(owner) = resolve_method_owner(em, &cls, &g) {
+                        let rv = emit_expr(em, b, a)?;
+                        if let Some(r) = emit_user_method(em, b, &owner, &g, rv, &[], &[])? { return Ok(r); }
+                    }
+                }
+            }
             // Hosted dictionary `.Count` / `.Keys` / `.Values` property access.
             if (em.host_clr || em.host_jvm) && matches!(recv_kind_of(em, a), RecvKind::Dict)
                 && matches!(fname.as_str(), "Count" | "count" | "size" | "Size" | "Keys" | "Values" | "keys" | "values") {

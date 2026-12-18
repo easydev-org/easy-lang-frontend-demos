@@ -1129,6 +1129,85 @@ impl P {
                 let _ = ret;
                 continue;
             }
+            // Kotlin `lateinit var x: T` — strip `lateinit` then fall into the property branch.
+            if self.syn.kotlin && self.at_kw("lateinit") {
+                self.i += 1;
+            }
+            // Kotlin class-body property `var x: Int = 0` / `val y: Int` / `lateinit var z: String`,
+            // with optional custom `get()` / `set(v)` accessors.
+            if self.syn.kotlin && (self.at_kw("val") || self.at_kw("var")) {
+                self.i += 1;
+                let pname = self.ident()?;
+                if self.at_op(":") { self.i += 1; let _ = self.ty()?; }
+                let init = if self.at_op("=") { self.i += 1; self.expr()? } else { Expr::Int(0) };
+                let mut getter: Option<Vec<Stmt>> = None;
+                let mut setter: Option<(String, Vec<Stmt>)> = None;
+                loop {
+                    if self.at_kw("get") && matches!(self.peek_n(1), Tk::Op("(")) {
+                        self.i += 1;
+                        self.eat_op("(")?; self.eat_op(")")?;
+                        if self.at_op("=") { self.i += 1; let e = self.expr()?; getter = Some(alloc::vec![Stmt::Return(e)]); }
+                        else if self.at_op("{") { self.i += 1; getter = Some(self.parse_block_body()?); }
+                        let _ = self.end_stmt();
+                        continue;
+                    }
+                    if self.at_kw("set") && matches!(self.peek_n(1), Tk::Op("(")) {
+                        self.i += 1;
+                        self.eat_op("(")?;
+                        let vname = self.ident()?;
+                        self.eat_op(")")?;
+                        let prev_loc = core::mem::replace(&mut self.cur_locals, alloc::vec![vname.clone()]);
+                        if self.at_op("=") { self.i += 1; let e = self.expr()?; setter = Some((vname.clone(), alloc::vec![Stmt::FieldAssign(Expr::Var(String::from("this")), pname.clone(), e)])); }
+                        else if self.at_op("{") { self.i += 1; let b = self.parse_block_body()?; setter = Some((vname.clone(), b)); }
+                        self.cur_locals = prev_loc;
+                        let _ = self.end_stmt();
+                        continue;
+                    }
+                    break;
+                }
+                let _ = self.end_stmt();
+                // Kotlin `field` keyword refers to the backing property.
+                fn subst_field(e: &mut Expr, pname: &str) {
+                    match e {
+                        Expr::Var(n) if n == "field" => { *e = Expr::Field(Box::new(Expr::Var(String::from("this"))), pname.to_string()); }
+                        Expr::Bin(_, a, b) => { subst_field(a, pname); subst_field(b, pname); }
+                        Expr::Neg(a) | Expr::Not(a) => subst_field(a, pname),
+                        Expr::Call(_, a) => for x in a { subst_field(x, pname); },
+                        Expr::Method(r, _, a) => { subst_field(r, pname); for x in a { subst_field(x, pname); } }
+                        Expr::Index(a, b) => { subst_field(a, pname); subst_field(b, pname); }
+                        Expr::Field(a, _) => subst_field(a, pname),
+                        _ => {}
+                    }
+                }
+                fn subst_field_stmts(b: &mut Vec<Stmt>, pname: &str) {
+                    for st in b.iter_mut() {
+                        match st {
+                            Stmt::FieldAssign(a, f, v) if f == "field" => { *a = Expr::Var(String::from("this")); subst_field(v, pname); }
+                            Stmt::Assign(n, v) if n == "field" => {
+                                subst_field(v, pname);
+                                let val = core::mem::replace(v, Expr::Int(0));
+                                *st = Stmt::FieldAssign(Expr::Var(String::from("this")), pname.to_string(), val);
+                            }
+                            Stmt::ExprStmt(e) | Stmt::Return(e) => subst_field(e, pname),
+                            Stmt::Assign(_, e) => subst_field(e, pname),
+                            _ => {}
+                        }
+                    }
+                }
+                if let Some(ref mut g) = getter { subst_field_stmts(g, &pname); }
+                if let Some((_, ref mut st)) = setter { subst_field_stmts(st, &pname); }
+                fields.push((pname.clone(), Ty::I64));
+                field_inits.push((pname.clone(), init));
+                if let Some(g) = getter {
+                    methods.push(Func { name: alloc::format!("__get_{}", pname), tparams: Vec::new(), params: Vec::new(), ret: Ty::I64, body: g, is_static: false, is_export: false, defaults: Vec::new() });
+                }
+                if let Some((vname, mut stb)) = setter {
+                    subst_field_stmts(&mut stb, &pname);
+                    methods.push(Func { name: alloc::format!("__set_{}", pname), tparams: Vec::new(), params: alloc::vec![(vname, Ty::I64)], ret: Ty::Unit, body: stb, is_static: false, is_export: false, defaults: Vec::new() });
+                    continue;
+                }
+                continue;
+            }
             // Kotlin `init { ... }` instance initializer block.
             if self.syn.kotlin && self.at_kw("init") && matches!(self.peek_n(1), Tk::Op("{")) {
                 self.i += 2;
@@ -1312,6 +1391,10 @@ impl P {
                     else if self.at_op(">") { depth -= 1; if depth == 0 { self.i += 1; break; } }
                     self.i += 1;
                 }
+            }
+            // Kotlin member function modifiers: `operator fun plus` / `infix fun` / `suspend fun`.
+            while self.syn.kotlin && matches!(self.peek(), Tk::Id(w) if matches!(w.as_str(), "operator" | "infix" | "suspend" | "inline" | "tailrec" | "lateinit")) {
+                self.i += 1;
             }
             // Kotlin member function `fun m(...) : T { ... }` / `fun m() = expr` inside a class.
             if self.syn.kotlin && self.at_kw("fun") {
@@ -3057,6 +3140,24 @@ impl P {
                     return Ok(Expr::Call(alloc::string::String::from("__cast"), alloc::vec![Expr::Str(ty.to_string()), inner]));
                 }
             }
+        }
+        if self.at_kw("try") && (self.syn.kotlin || self.syn.dart) {
+            // `try { body } catch (e: E) { handler }` in expression position.
+            self.i += 1;
+            self.eat_op("{")?;
+            let tbody = self.parse_block_body()?;
+            let mut hbody: Vec<Stmt> = Vec::new();
+            if self.at_kw("catch") {
+                self.i += 1;
+                if self.at_op("(") { self.i += 1; while !self.at_op(")") && !matches!(self.peek(), Tk::Eof) { self.i += 1; } self.eat_op(")")?; }
+                if self.at_op("{") { self.i += 1; hbody = self.parse_block_body()?; }
+            }
+            let mk = |b: Vec<Stmt>| {
+                let mut bb = b;
+                if let Some(Stmt::ExprStmt(e)) = bb.last().cloned() { bb.pop(); bb.push(Stmt::Return(e)); }
+                Expr::Lambda(Vec::new(), bb)
+            };
+            return Ok(Expr::Call(alloc::string::String::from("__try_expr"), alloc::vec![mk(tbody), mk(hbody)]));
         }
         if self.at_kw("await") { self.i += 1; if let Some(e) = self.try_lambda()? { return Ok(e); } return Ok(Expr::Call(alloc::string::String::from("__await"), alloc::vec![self.unary()?])); }
         if self.at_op("-") { self.i += 1; return Ok(Expr::Neg(Box::new(self.unary()?))); }
