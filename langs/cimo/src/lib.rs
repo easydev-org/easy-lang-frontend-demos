@@ -398,6 +398,7 @@ impl P {
         if self.at_kw("int") || self.at_kw("let") || self.at_kw("const") || self.at_kw("auto")
             || self.at_kw("var") || self.at_kw("float") || self.at_kw("double") || self.at_kw("bool")
             || self.at_kw("String") || self.at_kw("string") || self.at_kw("char") || self.at_kw("void") {
+            let kw = match self.peek() { Tk::Id(k) => k.clone(), _ => String::new() };
             self.i += 1;
             while self.at_op("*") || self.at_op("&") { self.i += 1; }
             // `int[] a` — array type suffix before the name.
@@ -434,7 +435,13 @@ impl P {
             self.eat_op("=")?;
             let e = self.expr()?;
             self.eat_op(";")?;
-            return Ok(Stmt::Let(name, None, e));
+            let dt = match kw.as_str() {
+                "int" | "bool" => Some(Ty::I32),
+                "double" | "float" => Some(Ty::F64),
+                "String" | "string" => Some(Ty::Str),
+                _ => None,
+            };
+            return Ok(Stmt::Let(name, dt, e));
         }
         // `vector<T> name;` / `vector<T> name = ...` / `std::vector<T> name` — a growable list.
         // (`std::` is tokenized as `std :: vector`.)

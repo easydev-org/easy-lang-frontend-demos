@@ -972,7 +972,7 @@ fn is_object_expr(e: &Expr) -> bool {
 /// end) and inserting `retain` when an owning variable is copied into another.
 fn emit_stmt_arc(em: &Emitter, b: &mut FnBuilder, s: &Stmt, owned: &mut Vec<String>) -> Result<(), String> {
     match s {
-        Stmt::Let(n, _ty, e) => {
+        Stmt::Let(n, dt, e) => {
             // `let x = if c then a else b` -> a REAL value branch (`if_else_value`): only the taken
             // arm runs (recursion-safe), the value joins through a block parameter, and variables
             // defined before the branch stay live after it.
@@ -991,10 +991,16 @@ fn emit_stmt_arc(em: &Emitter, b: &mut FnBuilder, s: &Stmt, owned: &mut Vec<Stri
                     return Ok(());
                 }
             }
-            let v = emit_expr(em, b, e)?;
+            let mut v = emit_expr(em, b, e)?;
             // Copying from an owning variable into a new one needs +1 (two owners now).
             if let Expr::Var(src) = e {
                 if owned.iter().any(|x| x == src) { b.obj_retain(v); }
+            }
+            // 32-bit `int` variable: type the register as I32 so arithmetic wraps at 32 bits
+            // (matching Java/C# and the non-ARC path).
+            if matches!(dt, Some(Ty::I32)) {
+                em.int_vars.borrow_mut().insert(n.clone());
+                v = b.as_i32(v);
             }
             b.define(n, v);
             record_var_class(em, n, e);
