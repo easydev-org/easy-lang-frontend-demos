@@ -3564,6 +3564,92 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let b1 = b.bin(BinOp::Add, bb, one);
                 return Ok(b.builtin(easy_lang_ir::B::Range, &[a, b1], Ty::Unit));
             }
+            // Kotlin `a..b step n` — build the arithmetic progression.
+            if name == "__range_step" && args.len() == 3 {
+                let rng = emit_expr(em, b, &args[1])?;
+                let step = emit_expr(em, b, &args[2])?;
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[rng]);
+                let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                let zero = b.const_i64(0);
+                b.define("__rs_i", zero);
+                b.define("__rs_out", out);
+                b.while_loop(
+                    |bb| { let i = bb.load("__rs_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__rs_i").map_err(|e| alloc::format!("{}", e))?;
+                        let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[rng, i]);
+                        let cur = bb.load("__rs_out").map_err(|e| alloc::format!("{}", e))?;
+                        let nxt = bb.builtin(easy_lang_ir::B::Append, &[cur, x], Ty::Unit);
+                        bb.define("__rs_out", nxt);
+                        let i2 = bb.bin(BinOp::Add, i, step);
+                        bb.define("__rs_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return Ok(b.load("__rs_out").map_err(|e| alloc::format!("{}", e))?);
+            }
+            // Kotlin `a downTo b` — descending inclusive list.
+            if name == "__down_to" && args.len() == 2 {
+                let a = emit_expr(em, b, &args[0])?;
+                let c = emit_expr(em, b, &args[1])?;
+                let z = b.const_i64(0);
+                let one = b.const_i64(1);
+                // [b..a] reversed
+                let up = b.bin(BinOp::Add, a, one);
+                let rng = b.builtin(easy_lang_ir::B::Range, &[c, up], Ty::Unit);
+                let _ = z;
+                return Ok(b.builtin(easy_lang_ir::B::Reversed, &[rng], Ty::Unit));
+            }
+            // Kotlin `a until b` — [a, b).
+            if name == "__until" && args.len() == 2 {
+                let a = emit_expr(em, b, &args[0])?;
+                let c = emit_expr(em, b, &args[1])?;
+                return Ok(b.builtin(easy_lang_ir::B::Range, &[a, c], Ty::Unit));
+            }
+            // Kotlin scope functions: `x.let { ... }` / `x.run { ... }` / `x.apply { ... }` / `x.also { ... }`.
+            if (name == "let" || name == "run" || name == "apply" || name == "also") && args.len() == 2 && em.kotlin {
+                let recv = emit_expr(em, b, &args[0])?;
+                let f = emit_expr(em, b, &args[1])?;
+                if name == "apply" || name == "also" {
+                    let _ = b.call_ind(f, recv);
+                    return Ok(recv);
+                }
+                return Ok(b.call_ind(f, recv));
+            }
+            // Kotlin `xs.sumOf { it * 2 }` — map then sum.
+            if name == "sumOf" && args.len() == 2 && em.kotlin {
+                let xs = emit_expr(em, b, &args[0])?;
+                let f = emit_expr(em, b, &args[1])?;
+                let mapped = emit_array_method(em, b, "map", xs, f)?;
+                return Ok(b.builtin(easy_lang_ir::B::Sum, &[mapped], Ty::I64));
+            }
+            // Kotlin `xs.forEachIndexed { i, x -> ... }`.
+            if name == "forEachIndexed" && args.len() == 2 && em.kotlin {
+                let xs = emit_expr(em, b, &args[0])?;
+                let f = emit_expr(em, b, &args[1])?;
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[xs]);
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                b.define("__fi_i", zero);
+                b.while_loop(
+                    |bb| { let i = bb.load("__fi_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__fi_i").map_err(|e| alloc::format!("{}", e))?;
+                        let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[xs, i]);
+                        let _ = bb.call_ind2(f, i, x);
+                        let i2 = bb.bin(BinOp::Add, i, one);
+                        bb.define("__fi_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return Ok(b.const_i64(0));
+            }
+            // Kotlin `with(x) { ... }` — apply the lambda to x.
+            if name == "with" && args.len() == 2 && em.kotlin {
+                let x = emit_expr(em, b, &args[0])?;
+                let f = emit_expr(em, b, &args[1])?;
+                return Ok(b.call_ind(f, x));
+            }
             // Kotlin safe call `__safe(recv, lambda)`: 0 -> 0, else lambda(recv).
             if name == "__safe" && args.len() == 2 {
                 let v = emit_expr(em, b, &args[0])?;
@@ -4398,6 +4484,13 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // Unknown receiver kind (dynamic languages, closures, generic values): preserve the
             // legacy receiver-as-first-arg call path.
             if kind == RecvKind::Unknown {
+                let mut c = alloc::vec![(**recv).clone()];
+                c.extend(margs.iter().cloned());
+                return emit_expr(em, b, &Expr::Call(mname.clone(), c));
+            }
+            // Kotlin/Dart scope + HOF methods with lambda arguments that need the receiver as an
+            // argument (sumOf/forEachIndexed/let/run/apply/also): route through the Call handler.
+            if (em.kotlin || em.dart) && matches!(mname.as_str(), "sumOf" | "forEachIndexed" | "let" | "run" | "apply" | "also") {
                 let mut c = alloc::vec![(**recv).clone()];
                 c.extend(margs.iter().cloned());
                 return emit_expr(em, b, &Expr::Call(mname.clone(), c));

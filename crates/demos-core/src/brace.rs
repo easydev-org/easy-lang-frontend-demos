@@ -289,7 +289,7 @@ fn tokenize_with(src: &str, interp: bool) -> Result<Vec<Tk>, String> {
                 b"&&" => Some("&&"), b"||" => Some("||"), b"+=" => Some("+="), b"-=" => Some("-="),
                 b"++" => Some("++"), b"--" => Some("--"), b"*=" => Some("*="), b"/=" => Some("/="),
                 b"->" => Some("->"), b"=>" => Some("=>"), b"<-" => Some("<-"), b"::" => Some("::"), b".." => Some(".."),
-                b":=" => Some(":="), b"?." => Some("?."), b"?:" => Some("?:"), b"??" => Some("??"),
+                b":=" => Some(":="), b"?." => Some("?."), b"?:" => Some("?:"), b"??" => Some("??"), b"!!" => Some("!!"),
                 _ => None,
             }
         } else { None };
@@ -2216,6 +2216,17 @@ impl P {
             }
         }
         let mut cond = self.or()?;
+        // Kotlin infix ranges: `a downTo b` (descending) and `a until b` (exclusive).
+        while self.syn.kotlin && (self.at_kw("downTo") || self.at_kw("until")) {
+            let down = self.at_kw("downTo");
+            self.i += 1;
+            let v = self.or()?;
+            if down {
+                cond = Expr::Call(alloc::string::String::from("__down_to"), alloc::vec![cond, v]);
+            } else {
+                cond = Expr::Call(alloc::string::String::from("__until"), alloc::vec![cond, v]);
+            }
+        }
         // Kotlin infix `k to v` -> Pair(k, v) (for mapOf).
         while self.syn.kotlin && self.at_kw("to") {
             self.i += 1;
@@ -2412,7 +2423,13 @@ impl P {
             if self.syn.kotlin && self.at_op("..") {
                 self.i += 1;
                 let r = self.mul()?;
-                l = Expr::Call(alloc::string::String::from("__range"), alloc::vec![l, r]);
+                let mut rng = Expr::Call(alloc::string::String::from("__range"), alloc::vec![l.clone(), r]);
+                if self.at_kw("step") {
+                    self.i += 1;
+                    let st = self.mul()?;
+                    rng = Expr::Call(alloc::string::String::from("__range_step"), alloc::vec![l, rng, st]);
+                }
+                l = rng;
                 continue;
             }
             let op = if self.at_op("+") { BinOp::Add } else if self.at_op("-") { BinOp::Sub } else { break };
@@ -2455,6 +2472,11 @@ impl P {
     fn postfix(&mut self) -> Result<Expr, String> {
         let mut e = self.primary()?;
         loop {
+            if self.at_op("!!") && self.syn.kotlin {
+                // Kotlin non-null assertion `s!!` — no-op in the demo subset.
+                self.i += 1;
+                continue;
+            }
             if self.at_op("?.") && self.syn.kotlin {
                 // Kotlin safe call `s?.length` / `s?.f()`: evaluate receiver, if null result is 0,
                 // else property/method. Lowered as `__safe(recv, __lambda)`.
