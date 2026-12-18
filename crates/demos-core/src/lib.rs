@@ -251,10 +251,12 @@ pub struct Ast {
     pub extern_sigs: Vec<(String, easy_lang_ir::FnSig)>,
     /// True for a hosted-JVM language: standard-library types lower to `ext/jvm/...` symbols.
     pub host_jvm: bool,
+    /// True for a hosted-CLR language: standard-library types lower to `ext/clr/...` symbols.
+    pub host_clr: bool,
 }
 
 impl Default for Ast {
-    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono, externs: Vec::new(), static_init_classes: Vec::new(), extern_types: Vec::new(), extern_sigs: Vec::new(), host_jvm: false } }
+    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono, externs: Vec::new(), static_init_classes: Vec::new(), extern_types: Vec::new(), extern_sigs: Vec::new(), host_jvm: false, host_clr: false } }
 }
 
 impl Ast {
@@ -319,6 +321,8 @@ struct Emitter {
     generics: GenericsStrategy,
     /// Hosted-JVM language: stdlib types lower to `ext/jvm/...` calls instead of simulation.
     host_jvm: bool,
+    /// Hosted-CLR language: stdlib types lower to `ext/clr/...` calls instead of simulation.
+    host_clr: bool,
 }
 
 /// Compile an AST to the canonical `easy_lang_ir::Program`.
@@ -354,6 +358,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         memory: ast.memory,
         generics: ast.generics,
         host_jvm: ast.host_jvm,
+        host_clr: ast.host_clr,
     };
     // Register structs with BASE FIELDS FLATTENED IN (single inheritance), so a subclass object
     // stores its superclass's fields too. Base-before-derived order keeps offsets/field names sane.
@@ -1062,6 +1067,35 @@ fn emit_list_hof(em: &Emitter, b: &mut FnBuilder, which: &str, f: u32, xs: u32) 
     b.load("__hof_out").map_err(|e| alloc::format!("{}", e))
 }
 
+/// CLR ext symbols use the same language-level call shapes as `ext/jvm`:
+///   `ext/clr/new/<Owner><desc>`                construct
+///   `ext/clr/type-method/<Owner>/<M><desc>`    class-qualified (static) call
+///   `ext/clr/obj-method/<Owner>/<M><desc>`     instance method call
+///   `ext/clr/iface-method/<Owner>/<M><desc>`   interface method call
+///   `ext/clr/field/<Owner>/<F><desc>`          field access
+/// Type names are CLR `ilasm` type names (e.g. `[mscorlib]System.Text.StringBuilder`).
+fn clr_sym_new(owner: &str, desc: &str) -> String { alloc::format!("ext/clr/new/{}{}", owner, desc) }
+fn clr_sym_type(owner: &str, method: &str, desc: &str) -> String { alloc::format!("ext/clr/type-method/{}/{}{}", owner, method, desc) }
+fn clr_sym_obj(owner: &str, method: &str, desc: &str) -> String { alloc::format!("ext/clr/obj-method/{}/{}{}", owner, method, desc) }
+
+const CLR_SB: &str = "[mscorlib]System.Text.StringBuilder";
+const CLR_OBJ: &str = "object";
+const CLR_STR: &str = "string";
+
+/// Wrap a value handle as a CLR `object` argument for a hosted .NET call: strings go through
+/// `ext/clr/box-str`, ints through `ext/clr/box-int`, already-boxed objects pass through.
+fn clr_box_arg(em: &Emitter, b: &mut FnBuilder, e: &Expr, v: u32) -> u32 {
+    if expr_is_str(em, e) {
+        b.call_extern("ext/clr/box-str(i64)i64", &[v], Ty::I64)
+    } else {
+        match recv_kind_of(em, e) {
+            RecvKind::Str => b.call_extern("ext/clr/box-str(i64)i64", &[v], Ty::I64),
+            RecvKind::Dict | RecvKind::List | RecvKind::StrBuilder => v,
+            RecvKind::Unknown => b.call_extern("ext/clr/box-int(i64)i64", &[v], Ty::I64),
+        }
+    }
+}
+
 /// JVM ext symbols use language-level call shapes:
 ///   `ext/jvm/new/<Owner><desc>`                construct
 ///   `ext/jvm/type-method/<Owner>/<M><desc>`    class-qualified (static) call
@@ -1166,6 +1200,104 @@ fn jvm_box_arg(em: &Emitter, b: &mut FnBuilder, e: &Expr, v: u32) -> u32 {
             RecvKind::Dict | RecvKind::List | RecvKind::StrBuilder => v,
             RecvKind::Unknown => b.call_extern("ext/jvm/box-int(J)J", &[v], Ty::I64),
         }
+    }
+}
+
+/// Hosted-CLR (.NET) method dispatch for stdlib objects: `StringBuilder` -> real
+/// `System.Text.StringBuilder`; `Dictionary`/`HashMap` -> real `Dictionary<object, object>`.
+fn emit_host_clr_method(
+    em: &Emitter, b: &mut FnBuilder, kind: RecvKind, name: &str,
+    recv: u32, recv_expr: &Expr, av: &[u32], margs: &[Expr],
+) -> Result<Option<u32>, String> {
+    let _ = recv_expr;
+    match kind {
+        RecvKind::StrBuilder => {
+            match name {
+                "append" | "Append" => {
+                    if av.len() != 1 { return Ok(None); }
+                    // C# StringBuilder.Append overloads: string / int / long / object / char
+                    let arg_ty = if margs.first().map(|e| expr_is_str(em, e)).unwrap_or(false) { CLR_STR }
+                        else if margs.first().map(|e| matches!(e, Expr::Float(_))).unwrap_or(false) { "float64" }
+                        else { "int64" };
+                    let desc = alloc::format!("({}){}", arg_ty, CLR_SB);
+                    let sym = clr_sym_obj(CLR_SB, "Append", &desc);
+                    return Ok(Some(b.call_extern(&sym, &[recv, av[0]], Ty::I64)));
+                }
+                "toString" | "ToString" => {
+                    let sym = clr_sym_obj(CLR_SB, "ToString", "()string");
+                    return Ok(Some(b.call_extern(&sym, &[recv], Ty::Str)));
+                }
+                "length" | "Length" => {
+                    let sym = clr_sym_obj(CLR_SB, "get_Length", "()int32");
+                    return Ok(Some(b.call_extern(&sym, &[recv], Ty::I64)));
+                }
+                "clear" | "Clear" => {
+                    let desc = alloc::format!("(){}", CLR_SB);
+                    let sym = clr_sym_obj(CLR_SB, "Clear", &desc);
+                    return Ok(Some(b.call_extern(&sym, &[recv], Ty::I64)));
+                }
+                _ => Ok(None),
+            }
+        }
+        RecvKind::Dict => {
+            // C# Dictionary<object, object>: indexer set_Item/get_Item, ContainsKey, Count, Keys, Values.
+            const DICT: &str = "class [mscorlib]System.Collections.Generic.Dictionary`2<object, object>";
+            match name {
+                "put" | "Put" => {
+                    if av.len() != 2 { return Ok(None); }
+                    let k = clr_box_arg(em, b, &margs[0], av[0]);
+                    let v = clr_box_arg(em, b, &margs[1], av[1]);
+                    let sym = clr_sym_obj(DICT, "set_Item", "(!0,!1)void");
+                    return Ok(Some(b.call_extern(&sym, &[recv, k, v], Ty::I64)));
+                }
+                "Add" => {
+                    if av.len() != 2 { return Ok(None); }
+                    let k = clr_box_arg(em, b, &margs[0], av[0]);
+                    let v = clr_box_arg(em, b, &margs[1], av[1]);
+                    let sym = clr_sym_obj(DICT, "Add", "(!0,!1)void");
+                    return Ok(Some(b.call_extern(&sym, &[recv, k, v], Ty::I64)));
+                }
+                "get" | "Get" => {
+                    if av.len() != 1 { return Ok(None); }
+                    let k = clr_box_arg(em, b, &margs[0], av[0]);
+                    let sym = clr_sym_obj(DICT, "get_Item", "(!0)!1");
+                    let raw = b.call_extern(&sym, &[recv, k], Ty::I64);
+                    return Ok(Some(b.call_extern("ext/clr/unbox(i64)i64", &[raw], Ty::I64)));
+                }
+                "containsKey" | "ContainsKey" => {
+                    if av.len() != 1 { return Ok(None); }
+                    let k = clr_box_arg(em, b, &margs[0], av[0]);
+                    let sym = clr_sym_obj(DICT, "ContainsKey", "(!0)bool");
+                    return Ok(Some(b.call_extern(&sym, &[recv, k], Ty::Bool)));
+                }
+                "remove" | "Remove" => {
+                    if av.len() != 1 { return Ok(None); }
+                    let k = clr_box_arg(em, b, &margs[0], av[0]);
+                    let sym = clr_sym_obj(DICT, "Remove", "(!0)bool");
+                    return Ok(Some(b.call_extern(&sym, &[recv, k], Ty::Bool)));
+                }
+                "size" | "Size" | "count" | "Count" => {
+                    let sym = clr_sym_obj(DICT, "get_Count", "()int32");
+                    return Ok(Some(b.call_extern(&sym, &[recv], Ty::I64)));
+                }
+                "clear" | "Clear" => {
+                    let sym = clr_sym_obj(DICT, "Clear", "()void");
+                    return Ok(Some(b.call_extern(&sym, &[recv], Ty::I64)));
+                }
+                "keySet" | "keys" | "Keys" => {
+                    let sym = clr_sym_obj(DICT, "get_Keys", "()object");
+                    let raw = b.call_extern(&sym, &[recv], Ty::Unit);
+                    return Ok(Some(b.call_extern("ext/clr/list-from-obj(i64)i64", &[raw], Ty::Unit)));
+                }
+                "values" | "Values" => {
+                    let sym = clr_sym_obj(DICT, "get_Values", "()object");
+                    let raw = b.call_extern(&sym, &[recv], Ty::Unit);
+                    return Ok(Some(b.call_extern("ext/clr/list-from-obj(i64)i64", &[raw], Ty::Unit)));
+                }
+                _ => Ok(None),
+            }
+        }
+        _ => Ok(None),
     }
 }
 
@@ -1298,6 +1430,9 @@ fn emit_builtin_method(
     // JVM objects; dispatch their methods to `ext/jvm/...` hosted calls instead of simulating.
     if em.host_jvm && matches!(kind, RecvKind::StrBuilder | RecvKind::Dict) {
         if let Some(v) = emit_host_jvm_method(em, b, kind, name, recv, recv_expr, av, margs)? { return Ok(Some(v)); }
+    }
+    if em.host_clr && matches!(kind, RecvKind::StrBuilder | RecvKind::Dict) {
+        if let Some(v) = emit_host_clr_method(em, b, kind, name, recv, recv_expr, av, margs)? { return Ok(Some(v)); }
     }
     match kind {
         RecvKind::Str => {
@@ -1860,6 +1995,28 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
             let v = emit_expr(em, b, e)?; b.ret(v);
         }
         Stmt::IndexAssign(a, i, v) => {
+            // C# Dictionary / HashMap indexer assignment `d[k] = v` -> hosted set_Item/put.
+            if em.host_clr || em.host_jvm {
+                if let Expr::Var(vn) = a {
+                    if matches!(recv_kind_of(em, a), RecvKind::Dict) {
+                        let base = emit_expr(em, b, a)?;
+                        let key = emit_expr(em, b, i)?;
+                        let val = emit_expr(em, b, v)?;
+                        if em.host_clr {
+                            let k = clr_box_arg(em, b, i, key);
+                            let vv = clr_box_arg(em, b, v, val);
+                            let sym = clr_sym_obj("class [mscorlib]System.Collections.Generic.Dictionary`2<object, object>", "set_Item", "(!0,!1)void");
+                            b.call_extern(&sym, &[base, k, vv], Ty::Unit);
+                        } else {
+                            let k = jvm_box_arg(em, b, i, key);
+                            let vv = jvm_box_arg(em, b, v, val);
+                            let sym = jvm_sym_obj("java/util/HashMap", "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
+                            b.call_extern(&sym, &[base, k, vv], Ty::I64);
+                        }
+                        return Ok(());
+                    }
+                }
+            }
             let arr = emit_expr(em, b, a)?;
             let idx = emit_expr(em, b, i)?;
             let val = emit_expr(em, b, v)?;
@@ -2317,9 +2474,25 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let r = b.call_extern(sym, &av, Ty::I64);
                 return Ok(r);
             }
-            // Java/C# static library helpers: `Math.max(a,b)`, `Math.min`, `Math.abs`,
-            // `Integer.parseInt(s)` / `Long.parseLong(s)` / `int.Parse(s)`.
+            // C# hosted .NET static calls: `String.Format`, `String.Concat`, `Array.Sort`,
+            // `Console.WriteLine` (only when host_clr).
             let name_full = name.strip_prefix("System.").unwrap_or(name.as_str()).to_string();
+            if em.host_clr {
+                if (name == "String.Format" || name_full == "String.Format") && !args.is_empty() {
+                    // String.Format(string, object, ...) — the descriptor is built from the actual
+                    // argument count (string + N objects) so the exact overload is called.
+                    let mut obj_specs: Vec<&str> = alloc::vec![CLR_STR];
+                    let mut vals = alloc::vec![emit_expr(em, b, &args[0])?];
+                    for a in args.iter().skip(1) {
+                        obj_specs.push(CLR_OBJ);
+                        let v = emit_expr(em, b, a)?;
+                        vals.push(clr_box_arg(em, b, a, v));
+                    }
+                    let desc = alloc::format!("({})string", obj_specs.join(","));
+                    let sym = clr_sym_type(CLR_STR, "Format", &desc);
+                    return Ok(b.call_extern(&sym, &vals, Ty::Str));
+                }
+            }
             let name = name_full.as_str();
             if (name == "Math.max" || name == "Math.Max" || name == "math.max") && args.len() == 2 {
                 let a = emit_expr(em, b, &args[0])?; let bb = emit_expr(em, b, &args[1])?;
@@ -2593,6 +2766,22 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let tyname = tyname_full.rsplit('.').next().unwrap_or(tyname_full).trim_end_matches("<>");
                 if matches!(tyname, "ArrayList" | "LinkedList") {
                     return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[]));
+                }
+                if em.host_clr {
+                    if matches!(tyname, "StringBuilder" | "StringBuffer") {
+                        let sym = clr_sym_new(CLR_SB, "()void");
+                        return Ok(b.call_extern(&sym, &[], Ty::Unit));
+                    }
+                    if matches!(tyname, "Dictionary" | "HashMap" | "Map") {
+                        let owner = "class [mscorlib]System.Collections.Generic.Dictionary`2<object, object>";
+                        let sym = clr_sym_new(owner, "()void");
+                        return Ok(b.call_extern(&sym, &[], Ty::Unit));
+                    }
+                    if matches!(tyname, "List" | "ArrayList") {
+                        let owner = "class [mscorlib]System.Collections.ArrayList";
+                        let sym = clr_sym_new(owner, "()void");
+                        return Ok(b.call_extern(&sym, &[], Ty::Unit));
+                    }
                 }
                 if matches!(tyname, "HashMap" | "TreeMap" | "LinkedHashMap" | "Map" | "Dict" | "Dictionary") {
                     if em.host_jvm && tyname != "Dict" && tyname != "Dictionary" {
@@ -3139,6 +3328,22 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     return Ok(b.arr_index_bounded(av, i1, l1));
                 }
             }
+            // Hosted dictionary read: `d[k]` -> get_Item / Map.get.
+            if em.host_clr || em.host_jvm {
+                if matches!(recv_kind_of(em, a), RecvKind::Dict) {
+                    if em.host_clr {
+                        let k = clr_box_arg(em, b, i, iv);
+                        let sym = clr_sym_obj("class [mscorlib]System.Collections.Generic.Dictionary`2<object, object>", "get_Item", "(!0)!1");
+                        let raw = b.call_extern(&sym, &[av, k], Ty::I64);
+                        return Ok(b.call_extern("ext/clr/unbox(i64)i64", &[raw], Ty::I64));
+                    } else {
+                        let k = jvm_box_arg(em, b, i, iv);
+                        let sym = jvm_sym_obj("java/util/HashMap", "get", "(Ljava/lang/Object;)Ljava/lang/Object;");
+                        let raw = b.call_extern(&sym, &[av, k], Ty::I64);
+                        return Ok(b.call_extern("ext/jvm/unbox(J)J", &[raw], Ty::I64));
+                    }
+                }
+            }
             let elem_ty = list_elem_ty(em, a);
             b.coll_op_ty(easy_lang_ir::CollOp::ListGet, &[av, iv], elem_ty)
         }
@@ -3174,6 +3379,33 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
         }
         Expr::Field(a, fname) => {
+            // Hosted dictionary `.Count` / `.Keys` / `.Values` property access.
+            if (em.host_clr || em.host_jvm) && matches!(recv_kind_of(em, a), RecvKind::Dict)
+                && matches!(fname.as_str(), "Count" | "count" | "size" | "Size" | "Keys" | "Values" | "keys" | "values") {
+                let base = emit_expr(em, b, a)?;
+                let clr = em.host_clr;
+                let sym = if clr {
+                    match fname.as_str() {
+                        "Count" | "count" | "size" | "Size" => clr_sym_obj("class [mscorlib]System.Collections.Generic.Dictionary`2<object, object>", "get_Count", "()int32"),
+                        "Keys" | "keys" => clr_sym_obj("class [mscorlib]System.Collections.Generic.Dictionary`2<object, object>", "get_Keys", "()object"),
+                        _ => clr_sym_obj("class [mscorlib]System.Collections.Generic.Dictionary`2<object, object>", "get_Values", "()object"),
+                    }
+                } else {
+                    let owner = "java/util/HashMap";
+                    match fname.as_str() {
+                        "Count" | "count" | "size" | "Size" => jvm_sym_obj(owner, "size", "()I"),
+                        "Keys" | "keys" => jvm_sym_obj(owner, "keySet", "()Ljava/util/Set;"),
+                        _ => jvm_sym_obj(owner, "values", "()Ljava/util/Collection;"),
+                    }
+                };
+                let raw = b.call_extern(&sym, &[base], if clr { Ty::I64 } else { Ty::Unit });
+                let f = fname.to_ascii_lowercase();
+                if f == "keys" || f == "values" {
+                    let list = if clr { "ext/clr/list-from-obj(i64)i64" } else { "ext/jvm/list-from-obj(J)J" };
+                    return Ok(b.call_extern(list, &[raw], Ty::Unit));
+                }
+                return Ok(raw);
+            }
             // C# `task.Result` / `Task<T>.Value`: async methods return their resolved value
             // directly in the demo subset, so `.Result` is the value itself.
             if fname == "Result" {

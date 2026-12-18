@@ -18,6 +18,7 @@ const SYN: Syntax = Syntax {
     memory: MemoryModel::Arc,
     implicit_return: false,
     host_jvm: false,
+    host_clr: false,
 };
 
 struct Simo;

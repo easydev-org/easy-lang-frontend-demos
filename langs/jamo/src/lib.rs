@@ -18,6 +18,7 @@ const SYN: Syntax = Syntax {
     memory: MemoryModel::Tracing,
     implicit_return: false,
     host_jvm: true,
+    host_clr: false,
 };
 
 struct Jamo;

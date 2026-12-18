@@ -646,6 +646,7 @@ pub fn parse(src: &str, d: &'static Dialect) -> Result<Ast, String> {
         extern_types: Vec::new(),
         extern_sigs: Vec::new(),
         host_jvm: false,
+        host_clr: false,
     })
 }
 

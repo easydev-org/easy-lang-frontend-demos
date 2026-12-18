@@ -19,6 +19,7 @@ const SYN: Syntax = Syntax {
     memory: MemoryModel::Ownership,
     implicit_return: false,
     host_jvm: false,
+    host_clr: false,
 };
 
 /// Parse + ownership check (single source of truth for both `check` and `lower_program`).

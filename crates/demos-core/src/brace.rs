@@ -59,6 +59,9 @@ pub struct Syntax {
     /// `Arrays`, `String.format`, ...) lower to `ext/jvm/...` hosted calls instead of
     /// engine-internal simulations.
     pub host_jvm: bool,
+    /// Hosted-CLR language (chamo): standard-library types (`StringBuilder`, `Dictionary`,
+    /// `String.Format`, `Array.Sort`, ...) lower to `ext/clr/...` hosted calls to real .NET.
+    pub host_clr: bool,
 }
 
 impl Syntax {
@@ -205,6 +208,7 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
     let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false, no_brace_lit: false, cur_fields: Vec::new(), cur_locals: Vec::new(), enums: Vec::new(), cur_class: String::new(), static_fields: Vec::new() };
     let mut ast = Ast::new().with_memory(syn.memory).with_types(syn.types).with_generics(syn.generics);
     ast.host_jvm = syn.host_jvm;
+    ast.host_clr = syn.host_clr;
     while !matches!(p.peek(), Tk::Eof) {
         // C# `using ...;` directive — skip the statement (names resolve by qualified name at emit).
         if p.at_kw("using") {

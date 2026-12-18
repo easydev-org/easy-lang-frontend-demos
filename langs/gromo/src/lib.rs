@@ -18,6 +18,7 @@ const SYN: Syntax = Syntax {
     memory: MemoryModel::Dynamic,
     implicit_return: true,
     host_jvm: false,
+    host_clr: false,
 };
 
 struct Gromo;
