@@ -1717,6 +1717,18 @@ fn emit_builtin_method(
                     let end = b.bin(BO::Add, av[0], one);
                     return Ok(Some(b.coll_op(CollOp::Slice, &[recv, av[0], end])));
                 }
+                "insert" => {
+                    if av.len() == 2 {
+                        // `s.insert(pos, str)` — rebuild as slice(0,pos) + str + slice(pos,len).
+                        let n = b.coll_op(CollOp::Len, &[recv]);
+                        let z0 = b.const_i64(0);
+                        let pre = b.coll_op(CollOp::Slice, &[recv, z0, av[0]]);
+                        let suf = b.coll_op(CollOp::Slice, &[recv, av[0], n]);
+                        let mid = b.bin(BO::Add, pre, av[1]);
+                        return Ok(Some(b.bin(BO::Add, mid, suf)));
+                    }
+                    return Ok(None);
+                }
                 "indexOf" | "find" => {
                     if av.len() != 1 { return Ok(None); }
                     return Ok(Some(b.builtin(B::Find, &[recv, av[0]], Ty::I64)));
@@ -4032,6 +4044,11 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if em.kotlin && name == "delay" {
                 return Ok(b.const_i64(0));
             }
+            // C++ `*it` deref: with our iterator = index, the caller passes `*it` as the index;
+            // here it is the identity on the value produced by the iterator expression.
+            if name == "__deref" && args.len() == 1 {
+                return emit_expr(em, b, &args[0]);
+            }
             // Kotlin `try { ... } catch (e) { ... }` as an expression: evaluate the try body.
             if name == "__try_expr" && args.len() == 2 {
                 let f = emit_expr(em, b, &args[0])?;
@@ -4385,6 +4402,17 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 if (target == "get" || target == "Get" || target == "elementAt") && av.len() == 2 {
                     return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[recv, av[1]]));
                 }
+                if target == "insert" && av.len() == 3 && matches!(recv_kind_of(em, &args[0]), RecvKind::Str) {
+                    // string.insert(pos, str) — slice(0,pos) + str + slice(pos,len).
+                    let n = b.coll_op(easy_lang_ir::CollOp::Len, &[recv]);
+                    let z0 = b.const_i64(0);
+                    let pre = b.coll_op(easy_lang_ir::CollOp::Slice, &[recv, z0, av[1]]);
+                    let suf = b.coll_op(easy_lang_ir::CollOp::Slice, &[recv, av[1], n]);
+                    let mid = b.bin(easy_lang_ir::BinOp::Add, pre, av[2]);
+                    let res = b.bin(easy_lang_ir::BinOp::Add, mid, suf);
+                    if let Expr::Var(v) = &args[0] { b.define(v, res); }
+                    return Ok(res);
+                }
                 if target == "insert" && av.len() == 3 {
                     // vector.insert(index, value): rebuild with value inserted at index.
                     let idx = av[1];
@@ -4430,7 +4458,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     return Ok(out);
                 }
                 if (target == "find" || target == "find_first_of") && av.len() == 2 {
-                    return Ok(b.builtin(easy_lang_ir::B::Find, &[recv, av[1]], Ty::I64));
+                    let needle = match args.get(1) {
+                        Some(Expr::Int(cp)) if *cp >= 0 && *cp < 128 && matches!(recv_kind_of(em, &args[0]), RecvKind::Str) =>
+                            b.const_str(&alloc::string::String::from(*cp as u8 as char)),
+                        _ => av[1],
+                    };
+                    return Ok(b.builtin(easy_lang_ir::B::Find, &[recv, needle], Ty::I64));
                 }
                 // C++ iterator algorithms: `std::find(v.begin(), v.end(), x)` / `std::count(...)`.
                 // `begin`/`end` collapse to the vector (end -> len), find returns the index or len
@@ -4492,6 +4525,91 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 if target == "erase" && av.len() == 2 {
                     return Ok(b.const_i64(0));
                 }
+                if (target == "front" || target == "Front") && av.len() == 1 {
+                    let z = b.const_i64(0);
+                    return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[recv, z]));
+                }
+                if (target == "back" || target == "Back") && av.len() == 1 {
+                    let n = b.coll_op(easy_lang_ir::CollOp::Len, &[recv]);
+                    let one = b.const_i64(1);
+                    let i = b.bin(easy_lang_ir::BinOp::Sub, n, one);
+                    return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[recv, i]));
+                }
+                if (target == "clear" || target == "Clear") && av.len() == 1 {
+                    let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                    if let Expr::Var(v) = &args[0] { b.define(v, out); }
+                    return Ok(out);
+                }
+                if target == "swap" && av.len() == 2 {
+                    // `a.swap(b)` — swap two list variables' contents.
+                    if let (Expr::Var(av1), Expr::Var(av2)) = (&args[0], &args[1]) {
+                        let x = av[0]; let y = av[1];
+                        b.define(av1, y); b.define(av2, x);
+                        return Ok(b.const_i64(0));
+                    }
+                    return Ok(b.const_i64(0));
+                }
+                if (target == "std::swap" || target == "swap") && av.len() == 2 {
+                    // `std::swap(a, b)` for scalar variables.
+                    if let (Expr::Var(av1), Expr::Var(av2)) = (&args[0], &args[1]) {
+                        let x = av[0]; let y = av[1];
+                        b.define(av1, y); b.define(av2, x);
+                        return Ok(b.const_i64(0));
+                    }
+                    return Ok(b.const_i64(0));
+                }
+                if (target == "std::accumulate" || target == "accumulate") && av.len() == 3 {
+                    let init = av[2];
+                    let n = b.coll_op(easy_lang_ir::CollOp::Len, &[recv]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    b.define("__acc_acc", init);
+                    b.define("__acc_i", zero);
+                    b.while_loop(
+                        |bb| { let i = bb.load("__acc_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(easy_lang_ir::BinOp::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__acc_i").map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[recv, i]);
+                            let acc = bb.load("__acc_acc").map_err(|e| alloc::format!("{}", e))?;
+                            let s2 = bb.bin(easy_lang_ir::BinOp::Add, acc, x);
+                            bb.define("__acc_acc", s2);
+                            let i2 = bb.bin(easy_lang_ir::BinOp::Add, i, one);
+                            bb.define("__acc_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(b.load("__acc_acc").map_err(|e| alloc::format!("{}", e))?);
+                }
+                if (target == "std::max_element" || target == "max_element" || target == "std::min_element" || target == "min_element") && av.len() == 2 {
+                    // Returns the index of the max/min element (compatible with `*it` deref).
+                    let is_max = target.ends_with("max_element");
+                    let n = b.coll_op(easy_lang_ir::CollOp::Len, &[recv]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let first = b.coll_op(easy_lang_ir::CollOp::ListGet, &[recv, zero]);
+                    b.define("__me_best", first);
+                    b.define("__me_idx", zero);
+                    b.define("__me_i", one);
+                    b.while_loop(
+                        |bb| { let i = bb.load("__me_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(easy_lang_ir::BinOp::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__me_i").map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[recv, i]);
+                            let best = bb.load("__me_best").map_err(|e| alloc::format!("{}", e))?;
+                            let cmp = if is_max { bb.bin(easy_lang_ir::BinOp::Gt, x, best) } else { bb.bin(easy_lang_ir::BinOp::Lt, x, best) };
+                            let idx = bb.load("__me_idx").map_err(|e| alloc::format!("{}", e))?;
+                            let best2 = bb.if_else_value(cmp, |_| Ok(x), |_| Ok(best)).map_err(|e| alloc::format!("{}", e))?;
+                            let idx2 = bb.if_else_value(cmp, |_| Ok(i), |_| Ok(idx)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define("__me_best", best2);
+                            bb.define("__me_idx", idx2);
+                            let i2 = bb.bin(easy_lang_ir::BinOp::Add, i, one);
+                            bb.define("__me_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    // Yield the element value itself; `*it` then simply forwards it.
+                    return Ok(b.load("__me_best").map_err(|e| alloc::format!("{}", e))?);
+                }
                 if (target == "pop_back" || target == "pop") && av.len() == 1 {
                     let n = b.coll_op(easy_lang_ir::CollOp::Len, &[recv]);
                     let one = b.const_i64(1);
@@ -4522,6 +4640,9 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     let n = b.coll_op(easy_lang_ir::CollOp::Len, &[recv]);
                     let z = b.const_i64(0);
                     return Ok(b.bin(easy_lang_ir::BinOp::Eq, n, z));
+                }
+                if (target == "at" || target == "At") && av.len() == 2 {
+                    return Ok(b.coll_op(easy_lang_ir::CollOp::DictGet, &[recv, av[1]]));
                 }
                 if (target == "count" || target == "Count") && av.len() == 2 {
                     // For a map/dict receiver, count occurrences of the key via its Keys list.

@@ -321,6 +321,12 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
     ast.dart = syn.dart;
     while !matches!(p.peek(), Tk::Eof) {
         // C# `using ...;` directive — skip the statement (names resolve by qualified name at emit).
+        // JS `export const N = 42;` / `export default function f() {}` / `export function f() {}`:
+        // the export wrapper is stripped (single-module demo subset).
+        if p.at_kw("export") && matches!(p.peek_n(1), Tk::Id(_)) {
+            p.i += 1;
+            if p.at_kw("default") { p.i += 1; }
+        }
         // JS `async function f() {}` — the demo subset executes it synchronously.
         if p.at_kw("async") && matches!(p.peek_n(1), Tk::Id(w) if w == syn.func_keyword || w == "function") {
             p.i += 1;
@@ -458,6 +464,19 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
         // canonical constructor + accessor methods.
         if p.at_kw("record") && matches!(p.peek_n(1), Tk::Id(_)) && matches!(p.peek_n(2), Tk::Op("(")) {
             ast.structs.push(p.parse_java_record()?);
+            continue;
+        }
+        // JS/TS top-level `const N = 42;` / `let N = ...` (e.g. `export const N = 42;`): a 0-arg
+        // getter function registered as a constant.
+        if p.syn.func_keyword == "function" && matches!(p.peek(), Tk::Id(w) if matches!(w.as_str(), "const" | "let" | "var"))
+            && matches!(p.peek_n(1), Tk::Id(_)) && matches!(p.peek_n(2), Tk::Op("=")) {
+            p.i += 1;
+            let n = p.ident()?;
+            p.eat_op("=")?;
+            let e = p.expr()?;
+            p.end_stmt()?;
+            ast.funcs.push(Func { name: n.clone(), tparams: Vec::new(), params: Vec::new(), ret: Ty::I64, body: alloc::vec![Stmt::Return(e)], is_static: true, is_export: false, defaults: Vec::new() });
+            p.const_names.push(n);
             continue;
         }
         // Dart top-level `const int N = 42;` / `final int N = 42;` — desugar to a 0-arg function.

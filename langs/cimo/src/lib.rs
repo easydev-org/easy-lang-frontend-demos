@@ -295,6 +295,17 @@ fn tokenize(src: &str) -> Result<Vec<Tk>, String> {
             out.push(Tk::Num(core::str::from_utf8(&b[s..i]).map_err(|_| "utf8")?.parse::<i64>().map_err(|_| "int")?));
             continue;
         }
+        if c == b'\'' {
+            // C++ char literal 'x' -> "#c<code>\u{1}<char>".
+            i += 1;
+            if i >= b.len() { return Err("cimo: unterminated char".into()); }
+            let ch = if b[i] == b'\\' && i + 1 < b.len() { i += 1; b[i] } else { b[i] };
+            i += 1;
+            if i >= b.len() || b[i] != b'\'' { return Err("cimo: unterminated char".into()); }
+            i += 1;
+            out.push(Tk::Str(alloc::format!("#c{}\u{1}{}", ch as u32, ch as char)));
+            continue;
+        }
         if c == b'"' {
             i += 1;
             let mut st = String::new();
@@ -1108,7 +1119,8 @@ impl P {
     fn unary(&mut self) -> Result<Expr, String> {
         if self.at_op("-") { self.i += 1; return Ok(Expr::Neg(alloc::boxed::Box::new(self.unary()?))); }
         if self.at_op("!") { self.i += 1; return Ok(Expr::Not(alloc::boxed::Box::new(self.unary()?))); }
-        if self.at_op("&") || self.at_op("*") { self.i += 1; return self.unary(); } // ref/deref: mock pass-through
+        if self.at_op("*") { self.i += 1; let inner = self.unary()?; return Ok(Expr::Call(String::from("__deref"), alloc::vec![inner])); }
+        if self.at_op("&") { self.i += 1; return self.unary(); } // address-of: mock pass-through
         self.postfix()
     }
     fn postfix(&mut self) -> Result<Expr, String> {
@@ -1141,7 +1153,11 @@ impl P {
     fn primary(&mut self) -> Result<Expr, String> {
         match self.bump() {
             Tk::Num(n) => Ok(Expr::Int(n)),
-            Tk::Str(st) => if let Some(f) = st.strip_prefix("#f") { Ok(Expr::Float(f.parse::<f64>().map_err(|_| "float")?)) } else { Ok(Expr::Str(st)) },
+            Tk::Str(st) => if let Some(f) = st.strip_prefix("#f") { Ok(Expr::Float(f.parse::<f64>().map_err(|_| "float")?)) }
+                else if let Some(rest) = st.strip_prefix("#c") {
+                    let code: i64 = rest.split_once('\u{1}').map(|(c, _)| c).unwrap_or(rest).parse().unwrap_or(0);
+                    Ok(Expr::Int(code))
+                } else { Ok(Expr::Str(st)) },
             Tk::Id(w) if w == "true" => Ok(Expr::Bool(true)),
             Tk::Id(w) if w == "false" => Ok(Expr::Bool(false)),
             Tk::Id(w) if w == "nullptr" || w == "NULL" => Ok(Expr::Int(0)),
@@ -1339,6 +1355,7 @@ mod tests {
         }
     }
 }
+
 
 
 
