@@ -1450,6 +1450,16 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             } else { name_full.clone() };
             let mut av = Vec::new();
             for a in args { av.push(emit_expr(em, b, a)?); }
+            // A call to a LOCAL variable holding a closure value (`const add = (a,b) => ...;
+            // add(1,2)`) must take priority over the collection-API name heuristics below
+            // (`add`/`push`/`get`/`size`) when the name is not a declared function/method.
+            if !em.fns.contains_key(&target) && !em.methods.contains_key(&target)
+                && !em.structs.contains_key(&target) && b.load(&target).is_ok() {
+                let fv = b.load(&target).map_err(|e| alloc::format!("{}", e))?;
+                if av.len() == 1 { return Ok(b.call_ind(fv, av[0])); }
+                if av.len() == 2 { return Ok(b.call_ind2(fv, av[0], av[1])); }
+                return Ok(b.apply(fv, &av));
+            }
             // Generic-collection API methods (Java ArrayList<T>, C# List<T>, Kotlin MutableList):
             // `add(v)` -> Append, `get(i)`/`get(idx)` -> ListGet, `size()` -> Len, `push`/`append`.
             // Only when the name is NOT a user-defined function or method (so `add(40,2)` calls the
@@ -1511,9 +1521,9 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 return Ok(b.coll_op(easy_lang_ir::CollOp::Len, &[av[0]]));
             }
             // String methods on a receiver: `s.upper()` / `s.lower()` and Java/C#/JS spellings.
-            if !av.is_empty() && args.len() == 1 {
-                if target == "upper" || target == "toUpperCase" { return Ok(b.builtin(easy_lang_ir::B::Upper, &[av[0]], Ty::Str)); }
-                if target == "lower" || target == "toLowerCase" { return Ok(b.builtin(easy_lang_ir::B::Lower, &[av[0]], Ty::Str)); }
+            if !av.is_empty() && av.len() == 1 {
+                if target == "upper" || target == "toUpperCase" || target == "ToUpper" { return Ok(b.builtin(easy_lang_ir::B::Upper, &[av[0]], Ty::Str)); }
+                if target == "lower" || target == "toLowerCase" || target == "ToLower" { return Ok(b.builtin(easy_lang_ir::B::Lower, &[av[0]], Ty::Str)); }
                 if target == "length" || target == "Length" { return Ok(b.coll_op(easy_lang_ir::CollOp::Len, &[av[0]])); }
                 if target == "trim" || target == "Trim" || target == "strip" { return Ok(b.builtin(easy_lang_ir::B::Strip, &[av[0]], Ty::Str)); }
             }
