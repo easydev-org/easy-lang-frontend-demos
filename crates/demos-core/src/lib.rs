@@ -359,7 +359,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     // no special notion; this is exactly how Kael lowers `fun Recv.name`).
     for s in &ast.structs {
         for m in &s.methods {
-            if m.name == "__ctor" { /* constructors are inlined at allocation sites below */ }
+            if m.name == "__ctor" { continue; }
             let mut m2 = m.clone();
             // `static` members have no receiver. A `static main` is the program entry: emit it as
             // plain `main` (so ProgramBuilder moves it to funcs[0]) rather than `Class__main`.
@@ -1512,7 +1512,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         _ if ref_objects(em.memory) => { let ns: Vec<&str> = sd.fields.iter().map(|(n,_)| n.as_str()).collect(); let o = b.new_obj(&ns); for (n,_) in &sd.fields { b.obj_set(o, n, zero); } o }
                         _ => b.new_rec(&field_refs),
                     };
-                    // If the class declares a constructor, allocate then call `T__ctor(obj, args…)`.
+                    // Field initializers (`class P { x = 1; }`) run first, then the constructor.
+                    let init_name = alloc::format!("{}__fieldinit", tyname);
+                    if let Some(&fi) = em.fns.get(&init_name) {
+                        let rt = ret_ty_of(em, fi);
+                        b.call(fi, &[obj], rt);
+                    }
                     let ctor_name = alloc::format!("{}____ctor", tyname);
                     if em.fns.contains_key(&ctor_name) {
                         let mut av = alloc::vec![obj];

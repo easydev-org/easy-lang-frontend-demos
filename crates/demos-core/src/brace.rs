@@ -206,9 +206,12 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
             if p.at_op(";") { p.i += 1; }
             continue;
         }
-        // Skip top-level class modifiers (`open class`, `abstract class`, `sealed class`, `final class`).
-        while p.at_kw("open") || p.at_kw("abstract") || p.at_kw("sealed") || p.at_kw("final")
-            || p.at_kw("public") || p.at_kw("private") || p.at_kw("internal") {
+        // Skip top-level modifiers (`export`, `open class`, `abstract class`, `sealed class`,
+        // `final class`, `public`, `private`, `internal`).
+        let mut top_export = false;
+        while p.at_kw("export") || p.at_kw("open") || p.at_kw("abstract") || p.at_kw("sealed") || p.at_kw("final")
+            || p.at_kw("public") || p.at_kw("private") || p.at_kw("internal") || p.at_kw("default") {
+            if p.at_kw("export") { top_export = true; }
             p.i += 1;
         }
         // Foreign declaration: `extern int name(int a, int b) from "ext/<target>/...";`
@@ -253,7 +256,11 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
         }
         if p.at_kw("interface") { ast.structs.push(p.parse_class()?); }
         else if syn.class_keyword != "" && p.at_kw(syn.class_keyword) { ast.structs.push(p.parse_class()?); }
-        else { ast.funcs.push(p.parse_func()?); }
+        else {
+            let mut f = p.parse_func()?;
+            if top_export { f.is_export = true; }
+            ast.funcs.push(f);
+        }
     }
     Ok(ast)
 }
@@ -517,6 +524,7 @@ impl P {
         }
         self.eat_op("{")?;
         let mut fields = Vec::new();
+        let mut field_inits: Vec<(String, Expr)> = Vec::new();
         let mut methods = Vec::new();
         while !self.at_op("}") {
             // Skip access/qualifier modifiers (public static final ...), then parse the member.
@@ -537,7 +545,7 @@ impl P {
             if self.at_op("}") { break; }
             // Constructor: `ClassName(params) { body }` — a bare identifier (not a type keyword)
             // immediately followed by `(`, named after the class.
-            if matches!(self.peek(), Tk::Id(w) if w.as_str() == name.as_str() && !is_type_keyword(w))
+            if matches!(self.peek(), Tk::Id(w) if (w.as_str() == name.as_str() || w == "constructor") && !is_type_keyword(w))
                 && matches!(self.peek_n(1), Tk::Op(o) if &**o == "(") {
                 self.i += 1; // class name
                 let (params, _ret) = self.parse_sig()?;
@@ -547,6 +555,37 @@ impl P {
                 self.cur_fields = prev;
                 // Stored as a method named `__ctor` (distinct from fields/methods).
                 methods.push(Func { name: String::from("__ctor"), tparams: Vec::new(), params, ret: Ty::Unit, body, is_static: false, is_export: false });
+                continue;
+            }
+            // JS/TS class field: `name = expr;` or `name;` (no leading type keyword), including
+            // `this.x = ...` assignments in constructors (handled here as an initializer).
+            if matches!(self.peek(), Tk::Id(w) if !is_type_keyword(w))
+                && matches!(self.peek_n(1), Tk::Op(o) if &**o == "=" || &**o == ";" || &**o == "(")
+            {
+                // Could be a JS method `m(...) {}` or a field `x = e;`.
+                let nm = self.ident()?;
+                if self.at_op("(") {
+                    // JS/TS method without return type: `m(params) { body }`
+                    let (params, _ret) = self.parse_sig()?;
+                    if self.at_op(":") { self.i += 1; let _ = self.ty()?; }
+                    self.eat_op("{")?;
+                    let prev = core::mem::replace(&mut self.cur_fields, fields.iter().map(|(n, _t): &(String, Ty)| n.clone()).collect());
+                    let body = self.parse_block_body()?;
+                    self.cur_fields = prev;
+                    methods.push(Func { name: nm, tparams: Vec::new(), params, ret: Ty::I64, body, is_static: false, is_export: false });
+                    continue;
+                }
+                let mut init = Expr::Int(0);
+                if self.at_op("=") {
+                    self.i += 1;
+                    init = self.expr()?;
+                }
+                if self.at_op(";") { self.i += 1; }
+                // Store as a field plus a synthetic `__fieldinit` method body entry: the class
+                // initializer runs at construction. Keep the initializer expression in a field
+                // initializer list on the StructDecl (see `field_inits`).
+                fields.push((nm.clone(), Ty::I64));
+                field_inits.push((nm, init));
                 continue;
             }
             // member: Type name ( `(` => method, else field )
@@ -580,6 +619,14 @@ impl P {
         }
         self.eat_op("}")?;
         if self.at_op(";") { self.i += 1; }
+        if !field_inits.is_empty() {
+            // Field initializers run at construction: synthesize a `__fieldinit` method that the
+            // emitter calls right after object allocation (before any explicit `__ctor`).
+            let body: Vec<Stmt> = field_inits.into_iter().map(|(n, e)| {
+                Stmt::FieldAssign(Expr::Var(String::from("this")), n, e)
+            }).collect();
+            methods.push(Func { name: String::from("__fieldinit"), tparams: Vec::new(), params: Vec::new(), ret: Ty::Unit, body, is_static: false, is_export: false });
+        }
         Ok(StructDecl { name, tparams: Vec::new(), base, ifaces, fields, methods })
     }
 
@@ -1408,9 +1455,12 @@ impl P {
                 if self.at_op(".") && self.syn.memory == MemoryModel::Dynamic {
                     let save = self.i;
                     self.i += 1;
-                    // If this is a `.method(` call, keep field/method handling; else concat.
-                    let is_call = matches!(self.peek(), Tk::Id(_)) && matches!(self.peek_n(1), Tk::Op("("));
-                    if !is_call {
+                    // Keep `.method(`, `.field =`, `.field(...)`, `.field[...]`, `.field.` as member
+                    // access; only a bare PHP-style `$a . $b` (receiver starts with `$`) is concat.
+                    let is_member = matches!(self.peek(), Tk::Id(_))
+                        && matches!(self.peek_n(1), Tk::Op(o) if ["(", "=", "[", "."].iter().any(|x| *x == &**o));
+                        let is_php = matches!(&e, Expr::Var(n) if n.starts_with('$'));
+                    if !is_member && is_php {
                         let rhs = self.unary()?;
                         e = Expr::Bin(BinOp::Add, Box::new(e), Box::new(rhs));
                         continue;
