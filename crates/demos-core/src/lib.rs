@@ -1341,6 +1341,39 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let r = b.call_extern(sym, &av, Ty::I64);
                 return Ok(r);
             }
+            // Java/C# static library helpers: `Math.max(a,b)`, `Math.min`, `Math.abs`,
+            // `Integer.parseInt(s)` / `Long.parseLong(s)` / `int.Parse(s)`.
+            let name_full = name.strip_prefix("System.").unwrap_or(name.as_str()).to_string();
+            let name = name_full.as_str();
+            if (name == "Math.max" || name == "Math.Max" || name == "math.max") && args.len() == 2 {
+                let a = emit_expr(em, b, &args[0])?; let bb = emit_expr(em, b, &args[1])?;
+                return Ok(b.builtin(easy_lang_ir::B::Max, &[a, bb], Ty::I64));
+            }
+            if (name == "Math.min" || name == "Math.Min" || name == "math.min") && args.len() == 2 {
+                let a = emit_expr(em, b, &args[0])?; let bb = emit_expr(em, b, &args[1])?;
+                return Ok(b.builtin(easy_lang_ir::B::Min, &[a, bb], Ty::I64));
+            }
+            if (name == "Math.abs" || name == "Math.Abs" || name == "math.abs") && args.len() == 1 {
+                let a = emit_expr(em, b, &args[0])?;
+                return Ok(b.builtin(easy_lang_ir::B::Abs, &[a], Ty::I64));
+            }
+            if (name == "Integer.parseInt" || name == "Long.parseLong" || name == "int.Parse" || name == "Int32.Parse") && args.len() == 1 {
+                let a = emit_expr(em, b, &args[0])?;
+                return Ok(b.builtin(easy_lang_ir::B::StrToInt, &[a], Ty::I64));
+            }
+            // Erlang stdlib calls: `lists:sum(xs)`, `lists:reverse`, `lists:sort`, `length(x)`.
+            if name == "lists:sum" && args.len() == 1 {
+                let a = emit_expr(em, b, &args[0])?;
+                return Ok(b.builtin(easy_lang_ir::B::Sum, &[a], Ty::I64));
+            }
+            if name == "lists:reverse" && args.len() == 1 {
+                let a = emit_expr(em, b, &args[0])?;
+                return Ok(b.builtin(easy_lang_ir::B::Reversed, &[a], Ty::Unit));
+            }
+            if (name == "lists:sort" || name == "lists:sort") && args.len() == 1 {
+                let a = emit_expr(em, b, &args[0])?;
+                return Ok(b.builtin(easy_lang_ir::B::Sorted, &[a], Ty::Unit));
+            }
             // `str(x)` — stringify a value (template-string interpolation).
             if name == "str" && args.len() == 1 {
                 let v = emit_expr(em, b, &args[0])?;
@@ -1412,9 +1445,9 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     // Erasure / Dictionary: all instantiations share the single bare impl.
                     GenericsStrategy::Erasure | GenericsStrategy::Dictionary => base,
                     // Mono: a distinct function per instantiation.
-                    _ => if em.fns.contains_key(&mangle(&base, &targs)) { mangle(&base, &targs) } else { name.clone() },
+                    _ => if em.fns.contains_key(&mangle(&base, &targs)) { mangle(&base, &targs) } else { name_full.clone() },
                 }
-            } else { name.clone() };
+            } else { name_full.clone() };
             let mut av = Vec::new();
             for a in args { av.push(emit_expr(em, b, a)?); }
             // Generic-collection API methods (Java ArrayList<T>, C# List<T>, Kotlin MutableList):
@@ -1477,10 +1510,20 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if target == "String.length" && args.len() == 1 {
                 return Ok(b.coll_op(easy_lang_ir::CollOp::Len, &[av[0]]));
             }
-            // String methods on a receiver: `s.upper()` / `s.lower()`.
+            // String methods on a receiver: `s.upper()` / `s.lower()` and Java/C#/JS spellings.
             if !av.is_empty() && args.len() == 1 {
-                if target == "upper" { return Ok(b.builtin(easy_lang_ir::B::Upper, &[av[0]], Ty::Str)); }
-                if target == "lower" { return Ok(b.builtin(easy_lang_ir::B::Lower, &[av[0]], Ty::Str)); }
+                if target == "upper" || target == "toUpperCase" { return Ok(b.builtin(easy_lang_ir::B::Upper, &[av[0]], Ty::Str)); }
+                if target == "lower" || target == "toLowerCase" { return Ok(b.builtin(easy_lang_ir::B::Lower, &[av[0]], Ty::Str)); }
+                if target == "length" || target == "Length" { return Ok(b.coll_op(easy_lang_ir::CollOp::Len, &[av[0]])); }
+                if target == "trim" || target == "Trim" || target == "strip" { return Ok(b.builtin(easy_lang_ir::B::Strip, &[av[0]], Ty::Str)); }
+            }
+            // `s.substring(a, b)` (Java: [a, b)) / `s.Substring(a, len)` — normalize to slice.
+            if (target == "substring" || target == "Substring" || target == "slice") && (av.len() == 2 || av.len() == 3) {
+                if av.len() == 2 {
+                    return Ok(b.coll_op(easy_lang_ir::CollOp::Slice, &[av[0], av[1], av[1]]));
+                }
+                let end = b.bin(BinOp::Add, av[1], av[2]);
+                return Ok(b.coll_op(easy_lang_ir::CollOp::Slice, &[av[0], av[1], end]));
             }
             // `a.equals(b)` (Java) / `a.Equals(b)` (C#) -> string equality.
             if (target == "equals" || target == "Equals") && av.len() == 2 {

@@ -12,7 +12,7 @@ use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::{Ast, BinOp, Expr, Func, Stmt, Ty};
+use crate::{Ast, BinOp, Expr, Func, Stmt, Ty, LambdaPat};
 
 #[derive(Clone, Debug, PartialEq)]
 enum Tok {
@@ -66,7 +66,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
         }
         if c == '.' { out.push(Tok::Dot); i += 1; continue; }
         let two: String = b[i..core::cmp::min(i + 2, b.len())].iter().collect();
-        if matches!(two.as_str(), "->" | "==" | "!=" | "<=" | ">=" | "=/=" | "<<" | ">>") {
+        if matches!(two.as_str(), "->" | "==" | "!=" | "<=" | ">=" | "=/=" | "<<" | ">>" | "++") {
             out.push(Tok::Op(two)); i += 2; continue;
         }
         if "+-*/<>=(),[];|:".contains(c) {
@@ -83,6 +83,76 @@ impl P {
     fn peek(&self) -> Option<&Tok> { self.t.get(self.i) }
     fn at_op(&self, s: &str) -> bool { matches!(self.peek(), Some(Tok::Op(x)) if x == s) }
     fn at_atom(&self, s: &str) -> bool { matches!(self.peek(), Some(Tok::Atom(x)) if x == s) }
+    fn at_kw_or_atom(&self, s: &str) -> bool { self.at_atom(s) || matches!(self.peek(), Some(Tok::Id(x)) if x == s) }
+    /// Parse `(...)` clause parameters; returns the parameter list and, for the FIRST
+    /// parameter, the pattern (`0` literal, `_` wildcard, `N` binder, `"s"` string literal).
+    fn parse_clause_params(&mut self) -> Result<(Vec<(String, Ty)>, Option<LambdaPat>), String> {
+        let mut params: Vec<(String, Ty)> = Vec::new();
+        let mut pat0: Option<LambdaPat> = None;
+        if !self.at_op("(") { return Ok((params, pat0)); }
+        self.i += 1;
+        if self.at_op(")") { self.i += 1; return Ok((params, pat0)); }
+        let mut k = 0usize;
+        loop {
+            match self.bump() {
+                Some(Tok::Id(v)) => {
+                    if k == 0 {
+                        pat0 = Some(if v == "_" { LambdaPat::Wild } else { LambdaPat::Bind(v.clone()) });
+                    }
+                    params.push((v, Ty::I64));
+                }
+                Some(Tok::Atom(a)) => {
+                    if k == 0 { pat0 = Some(LambdaPat::Lit(Expr::Var(a.clone()))); }
+                    params.push((a, Ty::I64));
+                }
+                Some(Tok::Num(n)) => {
+                    if k == 0 { pat0 = Some(LambdaPat::Lit(Expr::Int(n))); }
+                    params.push((alloc::format!("__lit{}", k), Ty::I64));
+                }
+                Some(Tok::Str(t)) => {
+                    if k == 0 { pat0 = Some(LambdaPat::Lit(Expr::Str(t))); }
+                    params.push((alloc::format!("__lit{}", k), Ty::I64));
+                }
+                _ => return Err("erl: bad param".into()),
+            }
+            k += 1;
+            if self.at_op(",") { self.i += 1; } else { break; }
+        }
+        self.expect_op(")")?;
+        Ok((params, pat0))
+    }
+
+    /// `case Expr of P1 -> B1; P2 -> B2 end` — desugar to a single-argument multi-clause lambda
+    /// applied to the scrutinee (pattern equality for literal clauses, wildcard for `_`).
+    fn parse_case_expr(&mut self) -> Result<Expr, String> {
+        self.i += 1; // case
+        let scrut = self.expr()?;
+        if !self.at_atom("of") { return Err("erl: expected of".into()); }
+        self.i += 1;
+        let mut cases: Vec<(LambdaPat, Vec<Stmt>)> = Vec::new();
+        loop {
+            let pat = self.expr()?;
+            if !self.at_op("->") { return Err("erl: expected -> in case".into()); }
+            self.i += 1;
+            let mut body = Vec::new();
+            loop {
+                let e = self.expr()?;
+                if self.at_op(",") { self.i += 1; body.push(Stmt::ExprStmt(e)); continue; }
+                body.push(Stmt::Return(e));
+                break;
+            }
+            let p = match &pat {
+                Expr::Var(v) if v == "_" => LambdaPat::Wild,
+                _ => LambdaPat::Lit(pat.clone()),
+            };
+            cases.push((p, body));
+            if self.at_op(";") { self.i += 1; continue; }
+            break;
+        }
+        if !self.at_kw_or_atom("end") { return Err("erl: expected end".into()); }
+        self.i += 1;
+        Ok(Expr::Call(String::from("__apply"), alloc::vec![Expr::LambdaCases(cases), scrut]))
+    }
     fn peek_n(&self, n: usize) -> Option<&Tok> { self.t.get(self.i + n) }
     fn bump(&mut self) -> Option<Tok> { let r = self.t.get(self.i).cloned(); self.i += 1; r }
     fn expect_op(&mut self, s: &str) -> Result<(), String> {
@@ -197,7 +267,7 @@ impl P {
                     break;
                 }
             }
-            let e = self.expr()?;
+            let e = if self.at_kw_or_atom("case") { self.parse_case_expr()? } else { self.expr()? };
             if self.at_op(",") {
                 out.push(Stmt::ExprStmt(e));
                 self.i += 1;
@@ -236,10 +306,10 @@ impl P {
     fn addsub(&mut self) -> Result<Expr, String> {
         let mut l = self.muldiv()?;
         loop {
-            let op = match self.peek() { Some(Tok::Op(o)) if o == "+" || o == "-" => o.clone(), _ => break };
+            let op = match self.peek() { Some(Tok::Op(o)) if o == "+" || o == "-" || o == "++" => o.clone(), _ => break };
             self.i += 1;
             let r = self.muldiv()?;
-            l = Expr::Bin(if op == "+" { BinOp::Add } else { BinOp::Sub }, Box::new(l), Box::new(r));
+            l = Expr::Bin(if op == "+" || op == "++" { BinOp::Add } else { BinOp::Sub }, Box::new(l), Box::new(r));
         }
         Ok(l)
     }
@@ -406,7 +476,7 @@ pub fn parse(src: &str) -> Result<Ast, String> {
     let mut exported: Vec<String> = Vec::new();
     loop {
         if p.peek().is_none() { break; }
-        // attribute: `-module(name).` / `-export([f/1, ...]).` — record exported names, skip to dot.
+        // attribute: `-module(name).` / `-export([f/1, ...]).` / `-compile(...).`
         if p.at_op("-") {
             p.i += 1;
             let is_export = matches!(p.peek(), Some(Tok::Atom(a)) if a == "export");
@@ -425,32 +495,59 @@ pub fn parse(src: &str) -> Result<Ast, String> {
             if matches!(p.peek(), Some(Tok::Dot)) { p.i += 1; }
             continue;
         }
-        // function: atom ( params ) -> body .
+        // function: atom ( params ) -> body . [ ; same-name clauses ... ]
         let name = match p.bump() {
             Some(Tok::Atom(n)) => n,
             _ => return Err("erl: expected a function name".into()),
         };
-        let mut params = Vec::new();
-        if p.at_op("(") {
+        let mut clauses: Vec<(Vec<(String, Ty)>, Option<LambdaPat>, Vec<Stmt>)> = Vec::new();
+        loop {
+            let (params, pat0) = p.parse_clause_params()?;
+            if !p.at_op("->") { return Err("erl: expected ->".into()); }
             p.i += 1;
-            if !p.at_op(")") {
-                loop {
-                    match p.bump() {
-                        Some(Tok::Id(v)) => params.push((v, Ty::I64)),
-                        Some(Tok::Atom(a)) => params.push((a, Ty::I64)),
-                        _ => return Err("erl: bad param".into()),
-                    }
-                    if p.at_op(",") { p.i += 1; } else { break; }
-                }
-            }
-            p.expect_op(")")?;
+            let body = p.body()?;
+            clauses.push((params, pat0, body));
+            if !p.at_op(";") { break; }
+            let save = p.i;
+            p.i += 1;
+            if !matches!(p.peek(), Some(Tok::Atom(n)) if *n == name) { p.i = save; break; }
+            p.i += 1;
+            if !p.at_op("(") { p.i = save; break; }
         }
-        if !p.at_op("->") { return Err("erl: expected ->".into()); }
-        p.i += 1;
-        let body = p.body()?;
         if !matches!(p.peek(), Some(Tok::Dot)) { return Err("erl: expected . after clause".into()); }
         p.i += 1;
         let is_export = exported.iter().any(|e| e == &name);
+        let params = clauses[0].0.clone();
+        let body = if clauses.len() == 1 {
+            clauses.into_iter().next().unwrap().2
+        } else {
+            let arg0 = params.first().map(|(v, _)| v.clone()).unwrap_or_else(|| String::from("__arg"));
+            // Every clause's bodies reference their own parameter names. Bind the extra params
+            // (arity>1) from outer names via `let` inside each clause; the first param comes from
+            // the lambda argument.
+            let mut cases: Vec<(LambdaPat, Vec<Stmt>)> = Vec::new();
+            for (ps, pat, b) in clauses.into_iter() {
+                let mut binds: Vec<Stmt> = Vec::new();
+                for (k, (pn, _)) in ps.iter().enumerate() {
+                    if k == 0 {
+                        // The lifted multi-clause lambda binds its argument as `__arg`; copy it
+                        // into this clause's parameter name (skipping literals / wildcards).
+                        if !pn.starts_with("__lit") && pn != "_" {
+                            binds.push(Stmt::Let(pn.clone(), None, Expr::Var(String::from("__arg"))));
+                        }
+                    } else {
+                        binds.push(Stmt::Let(pn.clone(), None, Expr::Var(pn.clone())));
+                    }
+                }
+                let mut body2 = binds;
+                body2.extend(b);
+                let p = pat.unwrap_or_else(|| LambdaPat::Bind(arg0.clone()));
+                cases.push((p, body2));
+            }
+            let lam = Expr::LambdaCases(cases);
+            let call = Expr::Call(String::from("__apply"), alloc::vec![lam, Expr::Var(arg0)]);
+            alloc::vec![Stmt::Return(call)]
+        };
         funcs.push(Func { name, tparams: Vec::new(), params, ret: Ty::I64, body, is_static: false, is_export });
     }
     if funcs.is_empty() { return Err("erl: no functions".into()); }

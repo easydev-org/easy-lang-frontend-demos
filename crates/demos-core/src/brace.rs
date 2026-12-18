@@ -997,8 +997,14 @@ impl P {
         if let Tk::Id(a) = self.peek().clone() {
             // `Type name` only when the SECOND token is an identifier that is NOT the `in` separator.
             let second_is_var = matches!(self.peek_n(1), Tk::Id(n) if n != "in" && n != "range");
-            if second_is_var {
-                self.i += 1; // skip type
+            if second_is_var || matches!(self.peek_n(1), Tk::Op("[")) {
+                // skip an optional array suffix (`string[]`, `int[]`) after the element type
+                self.i += 1;
+                while self.at_op("[") {
+                    self.i += 1;
+                    while !self.at_op("]") && !matches!(self.peek(), Tk::Eof) { self.i += 1; }
+                    if self.at_op("]") { self.i += 1; }
+                }
                 if let Tk::Id(n) = self.peek().clone() { var = Some(n); self.i += 1; }
             } else {
                 var = Some(a); self.i += 1;
@@ -1136,14 +1142,7 @@ impl P {
 
     /// Go for-post: `i = i + 1` (assignment) or `i++`-like expression.
     fn parse_go_for_post(&mut self) -> Result<Stmt, String> {
-        let e = self.expr()?;
-        if self.at_op("=") {
-            self.i += 1;
-            let rhs = self.expr()?;
-            if let Expr::Var(n) = e { return Ok(Stmt::Assign(n, rhs)); }
-            return Ok(Stmt::ExprStmt(rhs));
-        }
-        Ok(Stmt::ExprStmt(e))
+        self.parse_expr_stmt_nosemi()
     }
 
     /// Go for-init: `i := 0`, `i = 0`, or `var i = 0`.
@@ -1168,8 +1167,34 @@ impl P {
     }
     fn parse_expr_stmt_nosemi(&mut self) -> Result<Stmt, String> {
         let e = self.expr()?;
+        // Postfix increment/decrement: `i++` / `i--` (C-style for-post).
+        if self.at_op("++") || self.at_op("--") {
+            let op = if self.at_op("++") { BinOp::Add } else { BinOp::Sub };
+            self.i += 1;
+            let one = || Box::new(Expr::Int(1));
+            return Ok(match e {
+                Expr::Var(n) => { let r = Expr::Var(n.clone()); Stmt::Assign(n, Expr::Bin(op, Box::new(r), one())) }
+                Expr::Field(b, f) => { let r = Expr::Field(b.clone(), f.clone()); Stmt::FieldAssign(*b, f, Expr::Bin(op, Box::new(r), one())) }
+                Expr::Index(a, idx) => { let r = Expr::Index(a.clone(), idx.clone()); Stmt::IndexAssign(*a, *idx, Expr::Bin(op, Box::new(r), one())) }
+                _ => return Err("demo: bad ++ target".to_string()),
+            });
+        }
         if self.at_op(":=") { self.i += 1; let rhs = self.expr()?; if let Expr::Var(n)=e { return Ok(Stmt::Let(n,None,rhs)); } }
-        if self.at_op("=") { self.i += 1; let rhs = self.expr()?; if let Expr::Var(n)=e { return Ok(Stmt::Assign(n,rhs)); } }
+        let compound = if self.at_op("+=") { Some(BinOp::Add) }
+            else if self.at_op("-=") { Some(BinOp::Sub) }
+            else if self.at_op("*=") { Some(BinOp::Mul) }
+            else if self.at_op("/=") { Some(BinOp::Div) } else { None };
+        if self.at_op("=") || compound.is_some() {
+            self.i += 1;
+            let rhs0 = self.expr()?;
+            let rhs = match compound { Some(op) => Expr::Bin(op, Box::new(e.clone()), Box::new(rhs0)), None => rhs0 };
+            return Ok(match e {
+                Expr::Var(n) => Stmt::Assign(n, rhs),
+                Expr::Field(b, f) => Stmt::FieldAssign(*b, f, rhs),
+                Expr::Index(a, idx) => Stmt::IndexAssign(*a, *idx, rhs),
+                _ => return Err("demo: bad assignment target".to_string()),
+            });
+        }
         Ok(Stmt::ExprStmt(e))
     }
 
@@ -1342,6 +1367,17 @@ impl P {
         let mut e = self.primary()?;
         loop {
             if self.at_op(".") || self.at_op("->") || self.at_op("::") {
+                // JS/TS property-style length: `xs.length` / `s.length` -> Len(xs). Must be checked
+                // before the dynamic-language `.` concatenation shortcut below.
+                if self.at_op(".") && self.syn.memory == MemoryModel::Dynamic {
+                    if let Tk::Id(p) = self.peek_n(1).clone() {
+                        if p == "length" || p == "size" {
+                            self.i += 2;
+                            e = Expr::Call(alloc::string::String::from("len"), alloc::vec![e]);
+                            continue;
+                        }
+                    }
+                }
                 // PHP-style string concatenation `$a . $b`: in a dynamic/weak language a bare `.`
                 // between operands (not a `.method(` call) is concatenation -> Bin(Add).
                 if self.at_op(".") && self.syn.memory == MemoryModel::Dynamic {
@@ -1362,6 +1398,11 @@ impl P {
                 // `System.out.println`, `System.Console.WriteLine`, `io.println`. We rebuild the
                 // path seen so far (receiver expression as text) and match it against the syntax's
                 // print spelling.
+                // JS/TS property-style length: `xs.length` / `s.length` -> Len(xs).
+                if !self.at_op("(") && self.syn.memory == MemoryModel::Dynamic && (f == "length" || f == "size") {
+                    e = Expr::Call(alloc::string::String::from("len"), alloc::vec![e]);
+                    continue;
+                }
                 let recv_path = expr_path(&e);
                 if self.at_op("(") {
                     // A dotted print builtin, e.g. `console.log` or `System.out.println`: the
@@ -1379,7 +1420,14 @@ impl P {
                     let mut args = alloc::vec![e];
                     if !self.at_op(")") { loop { args.push(self.expr()?); if self.at_op(",") { self.i += 1; } else { break; } } }
                     self.eat_op(")")?;
-                    e = Expr::Call(f, args);
+                    // Library static calls: `Math.max(...)`, `System.Math.Max(...)`, `Integer.parseInt(...)`
+                    // — keep the receiver path in the callee name so the emitter can map them.
+                    let is_lib = matches!(recv_path.as_str(), "Math" | "System.Math" | "Integer" | "Long" | "Int32" | "Console" | "String");
+                    e = if is_lib {
+                        Expr::Call(alloc::format!("{}.{}", recv_path, f), args[1..].to_vec())
+                    } else {
+                        Expr::Call(f, args)
+                    };
                 } else {
                     e = Expr::Field(Box::new(e), f);
                 }
@@ -1500,6 +1548,18 @@ impl P {
             }
             Tk::Op("(") => { let e = self.expr()?; self.eat_op(")")?; Ok(e) }
             Tk::Op("{") => {
+                // `{ "a", "b" }` (C#/Java array initializer) vs `{ f: v, ... }` (record literal):
+                // a record starts with `ident :`.
+                let is_record = matches!(self.peek(), Tk::Id(_)) && matches!(self.peek_n(1), Tk::Op(":"));
+                if !is_record {
+                    let mut xs = Vec::new();
+                    while !self.at_op("}") {
+                        xs.push(self.expr()?);
+                        if self.at_op(",") { self.i += 1; } else { break; }
+                    }
+                    self.eat_op("}")?;
+                    return Ok(Expr::List(xs));
+                }
                 let mut fs = Vec::new();
                 while !self.at_op("}") {
                     let n = self.ident()?;

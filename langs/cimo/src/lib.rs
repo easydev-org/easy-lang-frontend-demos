@@ -36,7 +36,7 @@ impl Plugin for Cimo {
 }
 easy_lang_plugin!(Cimo);
 
-fn parse_ok(src: &str) -> Result<Ast, String> {
+pub fn parse_ok(src: &str) -> Result<Ast, String> {
     let toks = tokenize(src)?;
     let mut p = P { t: toks, i: 0, cur_fields: Vec::new() };
     let mut ast = Ast::new().with_memory(MemoryModel::Arc); // C++ objects => ARC
@@ -96,6 +96,14 @@ fn tokenize(src: &str) -> Result<Vec<Tk>, String> {
         if c.is_ascii_digit() {
             let s = i;
             while i < b.len() && b[i].is_ascii_digit() { i += 1; }
+            // floating literal: digits '.' digits -> encode as `#f<value>` string token
+            if i < b.len() && b[i] == b'.' && i + 1 < b.len() && b[i + 1].is_ascii_digit() {
+                i += 1;
+                while i < b.len() && b[i].is_ascii_digit() { i += 1; }
+                let txt = core::str::from_utf8(&b[s..i]).map_err(|_| "utf8")?.to_string();
+                out.push(Tk::Str(alloc::format!("#f{}", txt)));
+                continue;
+            }
             out.push(Tk::Num(core::str::from_utf8(&b[s..i]).map_err(|_| "utf8")?.parse::<i64>().map_err(|_| "int")?));
             continue;
         }
@@ -116,6 +124,7 @@ fn tokenize(src: &str) -> Result<Vec<Tk>, String> {
                 b"==" => Some("=="), b"!=" => Some("!="), b"<=" => Some("<="), b">=" => Some(">="),
                 b"&&" => Some("&&"), b"||" => Some("||"), b"+=" => Some("+="), b"-=" => Some("-="),
                 b"->" => Some("->"), b"<<" => Some("<<"), b">>" => Some(">>"), b"::" => Some("::"),
+                b"++" => Some("++"), b"--" => Some("--"), b"*=" => Some("*="), b"/=" => Some("/="),
                 _ => None,
             }
         } else { None };
@@ -298,13 +307,19 @@ impl P {
             if self.at_op("=") {
                 self.i += 1;
                 let e = self.expr()?;
-                return Ok(Stmt::Let(name, None, e));
+                return Ok(Stmt::Let(name, Some(Ty::I64), e));
             }
-            return Ok(Stmt::Let(name, None, Expr::Int(0)));
+            return Ok(Stmt::Let(name, Some(Ty::I64), Expr::Int(0)));
         }
-        // `i = e` / `i += e` / bare increment
+        // `i = e` / `i += e` / `i++` / `i--`
         let name = self.ident()?;
-        let compound = if self.at_op("+=") { Some(BinOp::Add) } else if self.at_op("-=") { Some(BinOp::Sub) } else { None };
+        if self.at_op("++") || self.at_op("--") {
+            let op = if self.at_op("++") { BinOp::Add } else { BinOp::Sub };
+            self.i += 1;
+            let v = Expr::Var(name.clone()); return Ok(Stmt::Assign(name, Expr::Bin(op, alloc::boxed::Box::new(v), alloc::boxed::Box::new(Expr::Int(1)))));
+        }
+        let compound = if self.at_op("+=") { Some(BinOp::Add) } else if self.at_op("-=") { Some(BinOp::Sub) }
+            else if self.at_op("*=") { Some(BinOp::Mul) } else { None };
         if self.at_op("=") || compound.is_some() {
             self.i += 1;
             let rhs = self.expr()?;
@@ -326,8 +341,9 @@ impl P {
         if self.at_op(";") { self.i += 1; return Ok(Stmt::ExprStmt(Expr::Int(0))); }
         if self.at_kw("int") || self.at_kw("let") || self.at_kw("const") || self.at_kw("auto")
             || self.at_kw("var") || self.at_kw("float") || self.at_kw("double") || self.at_kw("bool")
-            || self.at_kw("String") || self.at_kw("string") {
+            || self.at_kw("String") || self.at_kw("string") || self.at_kw("char") || self.at_kw("void") {
             self.i += 1;
+            while self.at_op("*") || self.at_op("&") { self.i += 1; }
             let name = self.ident()?;
             // Array declaration: `int a[N];` or `int a[N] = [..];`
             if self.at_op("[") {
@@ -379,6 +395,16 @@ impl P {
                 };
                 self.eat_op(";")?;
                 return Ok(Stmt::Let(name, None, e));
+            }
+        }
+        // `std::string s = "hi";`
+        if self.at_kw("std") && matches!(self.peek_n(1), Tk::Op("::")) && matches!(self.peek_n(2), Tk::Id(w) if w == "string" || w == "cout") {
+            if matches!(self.peek_n(2), Tk::Id(w) if w == "string") {
+                self.i += 3;
+                let name = self.ident()?;
+                let e = if self.at_op("=") { self.i += 1; self.expr()? } else { Expr::Str(String::new()) };
+                self.eat_op(";")?;
+                return Ok(Stmt::Let(name, Some(Ty::Str), e));
             }
         }
         // `struct P p;` / `class P p;` — optional struct/class keyword, then `Type name`.
@@ -486,6 +512,85 @@ impl P {
             self.eat_op(";")?;
             return Ok(Stmt::Return(e));
         }
+        // `printf("fmt", args...)` — print the format with `%d`/`%s` filled from args (a simple
+        // C-style printf: each `%d` / `%s` / `%%` consumes one argument).
+        if self.at_kw("printf") {
+            self.i += 1;
+            self.eat_op("(")?;
+            let mut args = Vec::new();
+            if !self.at_op(")") {
+                loop { args.push(self.expr()?); if self.at_op(",") { self.i += 1; } else { break; } }
+            }
+            self.eat_op(")")?;
+            self.eat_op(";")?;
+            if args.is_empty() { return Ok(Stmt::ExprStmt(Expr::Call(String::from("print"), Vec::new()))); }
+            let fmt = args.remove(0);
+            let mut parts: Vec<Expr> = Vec::new();
+            if let Expr::Str(s) = &fmt {
+                let mut lit = String::new();
+                let mut ai = 0usize;
+                let ch: Vec<char> = s.chars().collect();
+                let mut k = 0usize;
+                while k < ch.len() {
+                    if ch[k] == '%' && k + 1 < ch.len() {
+                        let spec = ch[k + 1];
+                        if spec == '%' { lit.push('%'); k += 2; continue; }
+                        if spec == 'd' || spec == 's' || spec == 'i' || spec == 'u' || spec == 'x' {
+                            if !lit.is_empty() { parts.push(Expr::Str(core::mem::take(&mut lit))); }
+                            if ai < args.len() { parts.push(args[ai].clone()); ai += 1; }
+                            k += 2; continue;
+                        }
+                    }
+                    lit.push(ch[k]); k += 1;
+                }
+                if !lit.is_empty() { parts.push(Expr::Str(lit)); }
+            } else {
+                parts.push(fmt);
+            }
+            let call = if parts.is_empty() {
+                Expr::Call(String::from("print"), Vec::new())
+            } else if parts.len() == 1 {
+                let p0 = parts.remove(0);
+                if matches!(p0, Expr::Str(ref s) if s.ends_with('\n')) {
+                    // print adds its own newline; strip the format's trailing newline.
+                    if let Expr::Str(mut s) = p0 { if s.ends_with('\n') { s.pop(); } Expr::Call(String::from("print"), alloc::vec![Expr::Str(s)]) }
+                    else { unreachable!() }
+                } else { Expr::Call(String::from("print"), alloc::vec![p0]) }
+            } else {
+                // Coerce each non-string part to a string via `str(x)` so concatenation is a real
+                // string concatenation (`Str + Str`), not dynamic `ValToStr`.
+                let parts: Vec<Expr> = parts.into_iter().map(|x| match x {
+                    Expr::Str(_) => x,
+                    other => Expr::Call(String::from("str"), alloc::vec![other]),
+                }).collect();
+                let mut acc = parts[0].clone();
+                for x in parts.into_iter().skip(1) { acc = Expr::Bin(BinOp::Add, alloc::boxed::Box::new(acc), alloc::boxed::Box::new(x)); }
+                Expr::Call(String::from("print"), alloc::vec![acc])
+            };
+            return Ok(Stmt::ExprStmt(call));
+        }
+        // `std::cout << a << "x" << std::endl;` — C++ stream print.
+        if self.at_kw("std") && matches!(self.peek_n(1), Tk::Op("::")) && matches!(self.peek_n(2), Tk::Id(w) if w == "cout") {
+            self.i += 3;
+            let mut acc: Option<Expr> = None;
+            loop {
+                self.eat_op("<<")?;
+                if self.at_kw("std") && matches!(self.peek_n(1), Tk::Op("::")) && matches!(self.peek_n(2), Tk::Id(w) if w == "endl") {
+                    self.i += 3;
+                    break;
+                }
+                if self.at_op(";") { break; }
+                let x = self.expr()?;
+                acc = Some(match acc {
+                    None => x,
+                    Some(p) => Expr::Bin(BinOp::Add, alloc::boxed::Box::new(p), alloc::boxed::Box::new(x)),
+                });
+                if self.at_op(";") { break; }
+            }
+            self.eat_op(";")?;
+            let call = match acc { Some(a) => Expr::Call(String::from("print"), alloc::vec![a]), None => Expr::Call(String::from("print"), Vec::new()) };
+            return Ok(Stmt::ExprStmt(call));
+        }
         // assignment / field / index / expr  (`=`, `+=`, `-=`)
         let e = self.expr()?;
         let compound = if self.at_op("+=") { Some(BinOp::Add) } else if self.at_op("-=") { Some(BinOp::Sub) } else { None };
@@ -591,9 +696,10 @@ impl P {
     fn primary(&mut self) -> Result<Expr, String> {
         match self.bump() {
             Tk::Num(n) => Ok(Expr::Int(n)),
-            Tk::Str(st) => Ok(Expr::Str(st)),
+            Tk::Str(st) => if let Some(f) = st.strip_prefix("#f") { Ok(Expr::Float(f.parse::<f64>().map_err(|_| "float")?)) } else { Ok(Expr::Str(st)) },
             Tk::Id(w) if w == "true" => Ok(Expr::Bool(true)),
             Tk::Id(w) if w == "false" => Ok(Expr::Bool(false)),
+            Tk::Id(w) if w == "nullptr" || w == "NULL" => Ok(Expr::Int(0)),
             Tk::Id(w) if w == "this" => { self.finish_call(String::from("this")) }
             Tk::Id(w) if w == "new" => {
                 // `new Type` -> a default record of that type (mock). `new Type()` handled too.
