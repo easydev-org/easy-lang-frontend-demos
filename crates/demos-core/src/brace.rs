@@ -251,7 +251,7 @@ fn tokenize_with(src: &str, interp: bool) -> Result<Vec<Tk>, String> {
                 b"&&" => Some("&&"), b"||" => Some("||"), b"+=" => Some("+="), b"-=" => Some("-="),
                 b"++" => Some("++"), b"--" => Some("--"), b"*=" => Some("*="), b"/=" => Some("/="),
                 b"->" => Some("->"), b"=>" => Some("=>"), b"<-" => Some("<-"), b"::" => Some("::"), b".." => Some(".."),
-                b":=" => Some(":="), b"?." => Some("?."), b"?:" => Some("?:"),
+                b":=" => Some(":="), b"?." => Some("?."), b"?:" => Some("?:"), b"??" => Some("??"),
                 _ => None,
             }
         } else { None };
@@ -374,6 +374,17 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
             ast.structs.push(p.parse_java_record()?);
             continue;
         }
+        // Kotlin top-level constant `const val N = 42` — desugar to a zero-arg function returning the value.
+        if p.at_kw("const") && matches!(p.peek_n(1), Tk::Id(w) if w == "val" || w == "var") {
+            p.i += 2;
+            let n = p.ident()?;
+            if p.at_op(":") { p.i += 1; let _ = p.ty()?; }
+            p.eat_op("=")?;
+            let e = p.expr()?;
+            p.end_stmt()?;
+            ast.funcs.push(Func { name: n, tparams: Vec::new(), params: Vec::new(), ret: Ty::I64, body: alloc::vec![Stmt::Return(e)], is_static: true, is_export: false });
+            continue;
+        }
         if p.at_kw("interface") { ast.structs.push(p.parse_class()?); }
         else if syn.class_keyword != "" && p.at_kw(syn.class_keyword) { ast.structs.push(p.parse_class()?); }
         else {
@@ -386,6 +397,7 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
     // pseudo-object created once at entry; static field reads/writes inside static methods and
     // `__static_init` are rewritten to that instance's fields (via a global `__staticinit_<Class>`
     // variable in the emitter).
+    ast.enums = p.enums.clone();
     ast.static_init_classes = p.static_fields.iter().filter(|(c, f)| {
         ast.structs.iter().any(|s| &s.name == c && (s.methods.iter().any(|m| m.name == "__static_init") || s.fields.iter().any(|(fname, _)| fname == f)))
     }).map(|(c, _)| c.clone()).collect();
@@ -452,6 +464,8 @@ impl P {
                     "void"|"unit"|"()" => Ty::Unit,
                     _ => Ty::I64, // user type / type param / unknown -> i64 handle
                 };
+                // Dart nullable type `T?`.
+                if self.syn.dart && self.at_op("?") { self.i += 1; }
                 // Kotlin nullable type `T?` / generic `List<T>` suffix.
                 if self.syn.kotlin {
                     if self.at_op("?") { self.i += 1; }
@@ -592,9 +606,15 @@ impl P {
     fn parse_sig(&mut self) -> Result<(Vec<(String, Ty)>, Ty), String> {
         self.eat_op("(")?;
         let mut ps = Vec::new();
-        if !self.at_op(")") {
+        // Dart named parameters `{int a = 1, int b = 2}`: parsed as ordinary positional params.
+        let named_brace = self.syn.dart && self.at_op("{");
+        if named_brace { self.i += 1; }
+        if !self.at_op(")") && !(named_brace && self.at_op("}")) {
             loop {
-                if self.at_op(")") { break; }
+                if self.at_op(")") || (named_brace && self.at_op("}")) { break; }
+                // Kotlin `vararg xs: Int` — variadic parameter marker (packs trailing args like Java varargs).
+                let mut is_vararg = false;
+                if self.at_kw("vararg") { self.i += 1; is_vararg = true; }
                 // `name: Type` or `Type name` or bare `name`
                 let save = self.i;
                 let first = self.ident()?;
@@ -632,10 +652,17 @@ impl P {
                         let t = self.ty()?; (first, t)
                     }
                 } else { let _ = save; (first, Ty::I64) };
-                ps.push((pn, pt));
+                if is_vararg {
+                    ps.push((alloc::format!("{}__va", pn), Ty::Unit));
+                } else {
+                    ps.push((pn, pt));
+                }
+                // optional default value `= expr` (Dart named params / Kotlin defaults) — skip
+                if self.at_op("=") { self.i += 1; let _ = self.expr()?; }
                 if self.at_op(",") { self.i += 1; } else { break; }
             }
         }
+        if named_brace && self.at_op("}") { self.i += 1; }
         self.eat_op(")")?;
         let ret = if self.at_op("->") || self.at_op(":") {
             self.i += 1; self.ty()?
@@ -699,34 +726,68 @@ impl P {
             base = Some(self.ident()?);
             if self.at_op("(") { self.i += 1; if !self.at_op(")") { let _ = self.expr()?; } self.eat_op(")")?; }
         }
+        let mut ctor_params: Vec<(String, Ty)> = Vec::new();
         if self.at_op("(") {
             self.i += 1;
             while !self.at_op(")") && !matches!(self.peek(), Tk::Eof) {
-                // optional `val`/`var`
-                while self.at_kw("val") || self.at_kw("var") { self.i += 1; }
+                // optional `val`/`var`/`private val`/`override val`
+                while self.at_kw("val") || self.at_kw("var") || self.at_kw("private") || self.at_kw("public") || self.at_kw("override") { self.i += 1; }
                 let fname = self.ident()?;
                 if self.at_op(":") { self.i += 1; let _ = self.ty()?; }
-                fields.push((fname, Ty::I64));
+                fields.push((fname.clone(), Ty::I64));
+                ctor_params.push((fname, Ty::I64));
                 if self.at_op(",") { self.i += 1; } else { break; }
             }
             self.eat_op(")")?;
         }
-        // optional body `{ fun m() {..} }`
+        // optional body `{ fun m() {..} / fun m() = expr / init { ... } }`
         if self.at_op("{") {
             self.i += 1;
+            let mut init_body: Vec<Stmt> = Vec::new();
             while !self.at_op("}") && !matches!(self.peek(), Tk::Eof) {
                 if self.at_kw("fun") {
                     self.i += 1;
                     let mname = self.ident()?;
                     let (params, ret) = self.parse_sig()?;
+                    let mut body;
+                    if self.at_op("=") {
+                        self.i += 1;
+                        let prev = core::mem::replace(&mut self.cur_fields, fields.iter().map(|(n,_)| n.clone()).collect());
+                        let prev_loc = core::mem::replace(&mut self.cur_locals, params.iter().map(|(n,_)| n.clone()).collect());
+                        let expr = self.expr()?;
+                        self.end_stmt()?;
+                        self.cur_fields = prev;
+                        self.cur_locals = prev_loc;
+                        body = alloc::vec![Stmt::Return(expr)];
+                    } else if self.at_op("{") {
+                        self.i += 1;
+                        let prev = core::mem::replace(&mut self.cur_fields, fields.iter().map(|(n,_)| n.clone()).collect());
+                        let prev_loc = core::mem::replace(&mut self.cur_locals, params.iter().map(|(n,_)| n.clone()).collect());
+                        body = self.parse_block_body()?;
+                        self.cur_fields = prev;
+                        self.cur_locals = prev_loc;
+                    } else {
+                        body = Vec::new();
+                    }
+                    methods.push(Func { name: mname, tparams: Vec::new(), params, ret, body, is_static: false, is_export: false });
+                } else if self.at_kw("init") {
+                    self.i += 1;
                     self.eat_op("{")?;
                     let prev = core::mem::replace(&mut self.cur_fields, fields.iter().map(|(n,_)| n.clone()).collect());
-                    let body = self.parse_block_body()?;
+                    let b = self.parse_block_body()?;
                     self.cur_fields = prev;
-                    methods.push(Func { name: mname, tparams: Vec::new(), params, ret, body, is_static: false, is_export: false });
+                    init_body.extend(b);
                 } else { self.i += 1; }
             }
             self.eat_op("}")?;
+            if !ctor_params.is_empty() {
+                let mut body: Vec<Stmt> = ctor_params.iter().map(|(n, _)| Stmt::FieldAssign(Expr::Var(String::from("this")), n.clone(), Expr::Var(n.clone()))).collect();
+                body.extend(init_body);
+                methods.push(Func { name: String::from("__ctor"), tparams: Vec::new(), params: ctor_params, ret: Ty::Unit, body, is_static: false, is_export: false });
+            }
+        } else if !ctor_params.is_empty() {
+            let body: Vec<Stmt> = ctor_params.iter().map(|(n, _)| Stmt::FieldAssign(Expr::Var(String::from("this")), n.clone(), Expr::Var(n.clone()))).collect();
+            methods.push(Func { name: String::from("__ctor"), tparams: Vec::new(), params: ctor_params, ret: Ty::Unit, body, is_static: false, is_export: false });
         }
         // Kotlin also allows the superclass after the body-less header, handled above.
         Ok(StructDecl { name, tparams: Vec::new(), base, ifaces: Vec::new(), fields, methods })
@@ -1218,6 +1279,19 @@ impl P {
         Ok(StructDecl { name, tparams: Vec::new(), base: None, ifaces: Vec::new(), fields, methods })
     }
 
+    /// Parse the value of a `when` arm: a braced block becomes a zero-arg thunk `__do(lambda)`
+    /// (lazily evaluated only when that arm is selected); otherwise a plain expression.
+    fn parse_when_arm_value(&mut self) -> Result<Expr, String> {
+        if self.at_op("{") {
+            let b = self.parse_block_as_stmts()?;
+            return Ok(Expr::Call(alloc::string::String::from("__do"), alloc::vec![Expr::Lambda(Vec::new(), b)]));
+        }
+        // Always wrap arm expressions in a zero-arg thunk so only the selected arm evaluates
+        // (Kotlin `when` arms are lazy: `1 -> println(10)` must not print for other scrutinees).
+        let e = self.expr()?;
+        Ok(Expr::Call(alloc::string::String::from("__do"), alloc::vec![Expr::Lambda(Vec::new(), alloc::vec![Stmt::Return(e)])]))
+    }
+
     fn parse_block_as_stmts(&mut self) -> Result<Vec<Stmt>, String> {
         // Java/C allow a single unbraced statement as a control-flow body: `for (...) s += x;`.
         if !self.at_op("{") {
@@ -1258,6 +1332,8 @@ impl P {
                 // C/Java array type: `int[] a` — consume `[]` after the type keyword. An array
                 // local holds a list reference, so its type is Unit (a reference), not a scalar.
                 while self.at_op("[") { self.i += 1; if self.at_op("]") { self.i += 1; } decl_ty = Some(Ty::Unit); }
+                // nullable type annotation `String? s` (Kotlin/Dart).
+                if (self.syn.kotlin || self.syn.dart) && self.at_op("?") { self.i += 1; }
                 // `let x: int = ...` optional type annotation
                 let name = self.ident()?;
                 let ann = if self.at_op(":") { self.i += 1; Some(self.ty()?) } else { None };
@@ -1360,6 +1436,13 @@ impl P {
         }
         // `when (x) { v -> body; ... else -> body }` (Kotlin) and `match x { v => body, _ => body }`
         // (Rust) and `switch x { case v: body; default: body }` (Go/C) — all desugar to if-else.
+        if self.syn.kotlin && self.at_kw("when") {
+            // Parse `when` as an expression (supports `in a..b`, subject-less, multi patterns);
+            // as a statement, just evaluate it.
+            let e = self.expr()?;
+            self.end_stmt()?;
+            return Ok(Stmt::ExprStmt(e));
+        }
         if self.at_kw("when") || self.at_kw("match") || self.at_kw("switch") {
             return self.parse_case_stmt();
         }
@@ -1609,9 +1692,22 @@ impl P {
             if self.at_op(";") || self.at_op(",") { self.i += 1; continue; }
             // default/wildcard arm: `else`, `default:`, `_ ->`
             let is_default = self.at_kw("else") || self.at_kw("default") || self.at_kw("_");
+            // Kotlin `when` statement form: compile each arm into a full `__switchv`-style chain.
+            // Collect all arms as (pattern-condition, body) and emit nested ifs at the end.
+            if self.syn.kotlin && self.at_kw("when") {
+                // Handled specially below by falling through to the generic parser after building.
+            }
             let pat = if is_default {
                 self.i += 1; // consume else/default/_
                 None
+            } else if self.at_kw("in") {
+                // range pattern `in a..b`
+                self.i += 1;
+                let lo = self.expr()?;
+                if self.at_op("..") { self.i += 1; }
+                let hi = self.expr()?;
+                let cond = Expr::Bin(BinOp::And, Box::new(Expr::Bin(BinOp::Ge, Box::new(scrut.clone()), Box::new(lo))), Box::new(Expr::Bin(BinOp::Le, Box::new(scrut.clone()), Box::new(hi))));
+                Some(cond)
             } else {
                 if self.at_kw("case") { self.i += 1; } // Go/C `case v:`
                 // Arm pattern is a simple literal (int/string/bool) — parse just the atom so we
@@ -1975,6 +2071,26 @@ impl P {
     }
 
     // expression precedence
+    /// Parse a parenthesized call argument list (already consumed the `(`). Handles Dart named
+    /// arguments `name: expr` (the label is dropped: positional order is used) and Kotlin trailing
+    /// lambda blocks after the closing `)`.
+    fn parse_call_args(&mut self) -> Result<Vec<Expr>, String> {
+        let mut args = Vec::new();
+        if !self.at_op(")") {
+            loop {
+                if self.at_op(")") { break; }
+                // Named argument `label: expr` (Dart) / `label = expr` (Kotlin).
+                if self.syn.dart && matches!(self.peek(), Tk::Id(_)) && matches!(self.peek_n(1), Tk::Op(":")) {
+                    self.i += 2;
+                }
+                args.push(self.expr()?);
+                if self.at_op(",") { self.i += 1; } else { break; }
+            }
+        }
+        self.eat_op(")")?;
+        Ok(args)
+    }
+
     fn expr(&mut self) -> Result<Expr, String> {
         // Lambda: `x -> body` / `x => body` (single param) or `(a, b) -> body` / `(a, b) => body`.
         if let Some(lam) = self.try_lambda()? { return Ok(lam); }
@@ -2000,7 +2116,21 @@ impl P {
                 self.i = save;
             }
         }
-        let cond = self.or()?;
+        let mut cond = self.or()?;
+        // Kotlin infix `k to v` -> Pair(k, v) (for mapOf).
+        while self.syn.kotlin && self.at_kw("to") {
+            self.i += 1;
+            let v = self.or()?;
+            cond = Expr::Call(alloc::string::String::from("Pair"), alloc::vec![cond, v]);
+        }
+        // Elvis `a ?: b` (Kotlin) / null-coalescing `a ?? b` (Dart): if a is "null" (0) use b.
+        if self.at_op("?:") || self.at_op("??") {
+            self.i += 1;
+            let b = self.expr()?;
+            let z = Expr::Int(0);
+            let is_null = Expr::Bin(BinOp::Eq, Box::new(cond.clone()), Box::new(z));
+            return Ok(Expr::Call(alloc::string::String::from("__ternary"), alloc::vec![is_null, b, cond]));
+        }
         if self.at_op("?") {
             self.i += 1;
             let a = self.expr()?;
@@ -2048,6 +2178,13 @@ impl P {
         if let Some(Tk::Id(w)) = self.t.get(self.i + 1) {
             if w == "it" { return true; }
         }
+        // Zero-parameter trailing block lambda `repeat(4) { s += 1 }` / `xs.forEach { ... }`:
+        // any brace block that is not a record/map literal (`ident :`) qualifies when used as a
+        // trailing argument after `)`.
+        if self.syn.kotlin || self.syn.dart {
+            let is_record = matches!(self.t.get(self.i + 1), Some(Tk::Id(_))) && matches!(self.t.get(self.i + 2), Some(Tk::Op(o)) if *o == ":");
+            if !is_record { return true; }
+        }
         false
     }
 
@@ -2067,6 +2204,11 @@ impl P {
         // `{ it * 2 }` form: starts with `it`.
         if let Some(Tk::Id(w)) = self.t.get(self.i) {
             if w == "it" { return true; }
+        }
+        // Zero-parameter trailing block lambda `{ s += 1 }` (after a call, never a record literal).
+        if self.syn.kotlin || self.syn.dart {
+            let is_record = matches!(self.t.get(self.i), Some(Tk::Id(_))) && matches!(self.t.get(self.i + 1), Some(Tk::Op(o)) if *o == ":");
+            if !is_record { return true; }
         }
         false
     }
@@ -2210,8 +2352,7 @@ impl P {
                 if self.at_op("(") {
                     self.i += 1;
                     let mut args = Vec::new();
-                    if !self.at_op(")") { loop { args.push(self.expr()?); if self.at_op(",") { self.i += 1; } else { break; } } }
-                    self.eat_op(")")?;
+                    args = self.parse_call_args()?;
                     let call = Expr::Call(f, alloc::vec![e.clone()].into_iter().chain(args).collect());
                     let body = Expr::Lambda(alloc::vec![String::from("__v")], alloc::vec![Stmt::Return(call)]);
                     e = Expr::Call(alloc::string::String::from("__safe"), alloc::vec![e, body]);
@@ -2224,7 +2365,7 @@ impl P {
                 }
                 continue;
             }
-            if self.at_op(".") || self.at_op("->") || self.at_op("::") {
+            if self.at_op(".") || (self.at_op("->") && !(self.syn.kotlin || self.syn.dart)) || self.at_op("::") {
                 // JS/TS property-style length: `xs.length` / `s.length` -> Len(xs). Must be checked
                 // before the dynamic-language `.` concatenation shortcut below.
                 if self.at_op(".") && self.syn.memory == MemoryModel::Dynamic {
@@ -2283,11 +2424,9 @@ impl P {
                 }
                 let recv_path = expr_path(&e);
                 // Kotlin trailing lambda with no parens: `xs.map { it * 2 }`.
-                if self.syn.kotlin && !self.at_op("(") && self.at_op("{") && self.is_brace_lambda_at(1) {
+                if (self.syn.kotlin || self.syn.dart) && !self.at_op("(") && self.at_op("{") && self.is_brace_lambda_at(1) {
                     let lam = self.primary()?;
-                    let mut call_args = alloc::vec![e];
-                    call_args.push(lam);
-                    e = Expr::Call(f, call_args);
+                    e = Expr::Method(Box::new(e), f, alloc::vec![lam]);
                     continue;
                 }
                 if self.at_op("(") {
@@ -2297,15 +2436,13 @@ impl P {
                     if !recv_path.is_empty() && dotted == self.syn.print_builtin {
                         self.i += 1; // consume '('
                         let mut args = Vec::new();
-                        if !self.at_op(")") { loop { args.push(self.expr()?); if self.at_op(",") { self.i += 1; } else { break; } } }
-                        self.eat_op(")")?;
+                        args = self.parse_call_args()?;
                         e = Expr::Call(alloc::string::String::from("print"), args);
                         continue;
                     }
                     self.i += 1;
                     let mut args = Vec::new();
-                    if !self.at_op(")") { loop { args.push(self.expr()?); if self.at_op(",") { self.i += 1; } else { break; } } }
-                    self.eat_op(")")?;
+                    args = self.parse_call_args()?;
                     // Library static calls: `Math.max(...)`, `System.Math.Max(...)`, `Integer.parseInt(...)`
                     // — keep the receiver path in the callee name so the emitter can map them.
                     // Kotlin trailing lambda: `xs.map { it * 2 }` -> `xs.map({ it * 2 })`.
@@ -2356,8 +2493,12 @@ impl P {
                 // call on a bare name: primary already returned Var -> convert
                 self.i += 1;
                 let mut args = Vec::new();
-                if !self.at_op(")") { loop { args.push(self.expr()?); if self.at_op(",") { self.i += 1; } else { break; } } }
-                self.eat_op(")")?;
+                args = self.parse_call_args()?;
+                // Kotlin/Dart trailing lambda: `repeat(4) { s += 1 }` / `fold(0) { a, b -> a + b }`.
+                if (self.syn.kotlin || self.syn.dart) && self.at_op("{") && self.is_brace_lambda_at(1) {
+                    let lam = self.primary()?;
+                    args.push(lam);
+                }
                 e = match e {
                     Expr::Var(n) => {
                         let n = if n == self.syn.print_builtin { alloc::string::String::from("print") } else { n };
@@ -2405,35 +2546,78 @@ impl P {
             }
             Tk::Id(w) if w == "when" && self.syn.kotlin => {
                 // Kotlin `when (scrut) { pat -> expr; ... else -> expr }` in expression position.
+                // Also subject-less `when { cond -> v; else -> d }` and `in a..b -> v` range arms.
                 let paren = self.at_op("(");
-                if paren { self.i += 1; }
-                self.no_brace_lit = true;
-                let scrut = self.expr()?;
-                self.no_brace_lit = false;
-                if paren { self.eat_op(")")?; }
+                let mut scrut_opt: Option<Expr> = None;
+                if paren {
+                    self.i += 1;
+                    self.no_brace_lit = true;
+                    scrut_opt = Some(self.expr()?);
+                    self.no_brace_lit = false;
+                    self.eat_op(")")?;
+                } else {
+                    self.no_brace_lit = true;
+                }
                 self.eat_op("{")?;
-                let mut items: Vec<Expr> = alloc::vec![scrut];
+                let scrut = scrut_opt.clone().unwrap_or(Expr::Int(0));
+                let subjectless = scrut_opt.is_none();
+                let mut items: Vec<Expr> = alloc::vec![scrut.clone()];
                 let mut default: Option<Expr> = None;
                 while !self.at_op("}") && !matches!(self.peek(), Tk::Eof) {
                     if self.at_op(";") || self.at_op(",") { self.i += 1; continue; }
                     if self.at_kw("else") {
                         self.i += 1;
                         if self.at_op("->") { self.i += 1; }
-                        let v = self.expr()?;
+                        let v = self.parse_when_arm_value()?;
+                        default = Some(v);
+                    } else if subjectless {
+                        // `cond -> expr`
+                        let c = self.expr()?;
+                        if self.at_op("->") { self.i += 1; }
+                        let v = self.parse_when_arm_value()?;
+                        items.push(Expr::Call(alloc::string::String::from("__cond"), alloc::vec![c]));
+                        items.push(v);
+                    } else if self.at_kw("in") || self.at_kw("is") {
+                        // range arm `in 1..3 -> v`
+                        let is_in = self.at_kw("in");
+                        self.i += 1;
+                        if is_in {
+                            let lo = self.mul()?;
+                            if self.at_op("..") {
+                                self.i += 1;
+                                let hi = self.mul()?;
+                                let cond = Expr::Bin(BinOp::And, Box::new(Expr::Bin(BinOp::Ge, Box::new(scrut.clone()), Box::new(lo))), Box::new(Expr::Bin(BinOp::Le, Box::new(scrut.clone()), Box::new(hi))));
+                                if self.at_op("->") { self.i += 1; }
+                                let v = self.parse_when_arm_value()?;
+                                items.push(Expr::Call(alloc::string::String::from("__cond"), alloc::vec![cond]));
+                                items.push(v);
+                                if self.at_op(";") || self.at_op(",") { self.i += 1; }
+                                continue;
+                            }
+                            let cond = Expr::Bin(BinOp::Eq, Box::new(scrut.clone()), Box::new(lo));
+                            if self.at_op("->") { self.i += 1; }
+                            let v = self.parse_when_arm_value()?;
+                            items.push(cond);
+                            items.push(v);
+                            if self.at_op(";") || self.at_op(",") { self.i += 1; }
+                            continue;
+                        }
+                        let _ = self.primary()?;
+                        if self.at_op("->") { self.i += 1; }
+                        let v = self.parse_when_arm_value()?;
                         default = Some(v);
                     } else {
                         let p = self.primary()?;
                         if self.at_op("->") { self.i += 1; } else {
-                            // multi-condition arm `1, 2 -> v`: parse remaining patterns as same value
                             let mut pats = alloc::vec![p];
                             while self.at_op(",") { self.i += 1; pats.push(self.primary()?); }
                             if self.at_op("->") { self.i += 1; }
-                            let v = self.expr()?;
+                            let v = self.parse_when_arm_value()?;
                             for pp in pats { items.push(pp); items.push(v.clone()); }
                             if self.at_op(";") || self.at_op(",") { self.i += 1; }
                             continue;
                         }
-                        let v = self.expr()?;
+                        let v = self.parse_when_arm_value()?;
                         items.push(p);
                         items.push(v);
                     }
@@ -2441,6 +2625,20 @@ impl P {
                 }
                 self.eat_op("}")?;
                 let def = default.unwrap_or(Expr::Int(0));
+                // Subject-less `when`: evaluate conditions directly; reuse __switchv on condition values.
+                if subjectless {
+                    let mut cond_items: Vec<Expr> = alloc::vec![Expr::Int(1)];
+                    // items = [scrut, c1, v1, c2, v2, ...] -> match c_i != 0
+                    let mut k = 1usize;
+                    while k + 1 < items.len() {
+                        let c = items[k].clone();
+                        let v = items[k + 1].clone();
+                        cond_items.push(c);
+                        cond_items.push(v);
+                        k += 2;
+                    }
+                    return Ok(Expr::Call(alloc::string::String::from("__switchv"), alloc::vec![Expr::List(cond_items), def]));
+                }
                 Ok(Expr::Call(alloc::string::String::from("__switchv"), alloc::vec![Expr::List(items), def]))
             }
             Tk::Id(w) if w == "switch" => {
@@ -2623,6 +2821,36 @@ impl P {
                 }
                 Ok(Expr::Var(w))
             }
+            Tk::Op("<") if self.syn.dart => {
+                // Dart typed collection literals `<int>[1,2]` and `<String,int>{}`.
+                let mut depth = 1i32;
+                while !matches!(self.peek(), Tk::Eof) {
+                    if self.at_op("<") { depth += 1; }
+                    else if self.at_op(">") { depth -= 1; if depth == 0 { self.i += 1; break; } }
+                    self.i += 1;
+                }
+                if self.at_op("[") {
+                    self.i += 1;
+                    let mut xs = Vec::new();
+                    while !self.at_op("]") { xs.push(self.expr()?); if self.at_op(",") { self.i += 1; } else { break; } }
+                    self.eat_op("]")?;
+                    return Ok(Expr::List(xs));
+                }
+                if self.at_op("{") {
+                    self.i += 1;
+                    let mut pairs = Vec::new();
+                    while !self.at_op("}") {
+                        let k = self.expr()?;
+                        self.eat_op(":")?;
+                        let v = self.expr()?;
+                        pairs.push(k); pairs.push(v);
+                        if self.at_op(",") { self.i += 1; } else { break; }
+                    }
+                    self.eat_op("}")?;
+                    return Ok(Expr::Call(alloc::string::String::from("__new_Map"), alloc::vec![Expr::List(pairs)]));
+                }
+                return Err("demo: bad typed literal".to_string());
+            }
             Tk::Op("(") => { let e = self.expr()?; self.eat_op(")")?; Ok(e) }
             Tk::Op("{") if self.syn.kotlin && self.is_brace_lambda() => {
                 // Kotlin lambda `{ x -> ... }` / `{ x: Int -> ... }` / `{ it * 2 }` (the `{` is
@@ -2669,6 +2897,20 @@ impl P {
                 Ok(Expr::Lambda(params, body))
             }
             Tk::Op("{") => {
+                // Dart map literal `{"a": 1, "b": 2}` (string/expr keys followed by `:`).
+                if self.syn.dart && matches!(self.peek(), Tk::Str(_)) && matches!(self.peek_n(1), Tk::Op(":")) {
+                    let mut pairs = Vec::new();
+                    while !self.at_op("}") {
+                        let k = self.expr()?;
+                        self.eat_op(":")?;
+                        let v = self.expr()?;
+                        pairs.push(k);
+                        pairs.push(v);
+                        if self.at_op(",") { self.i += 1; } else { break; }
+                    }
+                    self.eat_op("}")?;
+                    return Ok(Expr::Call(alloc::string::String::from("__new_Map"), alloc::vec![Expr::List(pairs)]));
+                }
                 // `{ "a", "b" }` (C#/Java array initializer) vs `{ f: v, ... }` (record literal):
                 // a record starts with `ident :`.
                 let is_record = matches!(self.peek(), Tk::Id(_)) && matches!(self.peek_n(1), Tk::Op(":"));

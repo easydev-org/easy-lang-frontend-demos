@@ -650,6 +650,7 @@ pub fn parse(src: &str, d: &'static Dialect) -> Result<Ast, String> {
         host_js: false,
         kotlin: false,
     dart: false,
+        enums: Vec::new(),
     })
 }
 

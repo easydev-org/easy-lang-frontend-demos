@@ -646,5 +646,6 @@ pub fn parse(src: &str, print: &'static str) -> Result<Ast, String> {
         host_js: false,
         kotlin: false,
     dart: false,
+        enums: Vec::new(),
     })
 }

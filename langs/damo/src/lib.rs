@@ -8,7 +8,7 @@ use demos_core::brace::Syntax;
 use easy_lang_sdk::{easy_lang_plugin, Plugin};
 
 const SYN: Syntax = Syntax {
-    decl_keywords: &["var", "int", "double", "bool", "final"],
+    decl_keywords: &["var", "int", "double", "bool", "final", "String"],
     func_keyword: "void",
     class_keyword: "class",
     semicolon_optional: true,

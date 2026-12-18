@@ -714,5 +714,6 @@ pub fn parse_dialect(src: &str, d: &'static IndentDialect) -> Result<Ast, String
         host_js: false,
         kotlin: false,
     dart: false,
+        enums: Vec::new(),
     })
 }

@@ -259,10 +259,12 @@ pub struct Ast {
     pub kotlin: bool,
     /// Dart-style surface features (`=> expr` arrow bodies, `P(this.x)` constructor init, `$x`).
     pub dart: bool,
+    /// Enum declarations: `(name, constants)` so `Color.values()` can build the instance list.
+    pub enums: Vec<(String, Vec<String>)>,
 }
 
 impl Default for Ast {
-    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono, externs: Vec::new(), static_init_classes: Vec::new(), extern_types: Vec::new(), extern_sigs: Vec::new(), host_jvm: false, host_clr: false, host_js: false, kotlin: false, dart: false } }
+    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono, externs: Vec::new(), static_init_classes: Vec::new(), extern_types: Vec::new(), extern_sigs: Vec::new(), host_jvm: false, host_clr: false, host_js: false, kotlin: false, dart: false, enums: Vec::new() } }
 }
 
 impl Ast {
@@ -321,6 +323,8 @@ struct Emitter {
     label_depth: core::cell::RefCell<Vec<(String, usize)>>,
     /// Current loop nesting depth while emitting loops.
     loop_depth: core::cell::Cell<usize>,
+    /// Enum declarations: (name, constants).
+    enums: Vec<(String, Vec<String>)>,
     /// Names of abstract/interface methods (empty body) — calls on a closure variable go indirect.
     abstract_methods: alloc::collections::BTreeSet<String>,
     memory: MemoryModel,
@@ -374,6 +378,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         host_js: ast.host_js,
         kotlin: ast.kotlin,
         dart: ast.dart,
+        enums: ast.enums.clone(),
     };
     // Register structs with BASE FIELDS FLATTENED IN (single inheritance), so a subclass object
     // stores its superclass's fields too. Base-before-derived order keeps offsets/field names sane.
@@ -515,6 +520,9 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
             while idx < ordered.len() {
                 let mut f = ordered[idx].clone();
                 let mut body = core::mem::take(&mut f.body);
+                // Box outer locals that a nested lambda assigns, so mutations are visible to the
+                // enclosing function: `var s = 0; xs.forEach { s += it }`.
+                box_lambda_mutated_locals(&mut body);
                 lift_lambdas_in_stmts(&mut body, &mut lifted, &mut counter, &mut changed);
                 f.body = body;
                 ordered[idx] = f;
@@ -634,6 +642,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         }
     }
     let mut pb = ProgramBuilder::new();
+    em.funcs = ordered.clone();
     for f in &ordered {
         let func = emit_func(&em, f)?;
         pb.add(func);
@@ -731,7 +740,6 @@ fn collect_bound(body: &[Stmt], bound: &mut alloc::collections::BTreeSet<String>
     for s in body {
         match s {
             Stmt::Let(n, _, _) | Stmt::ForEach(n, _, _) => { bound.insert(n.clone()); }
-            Stmt::Assign(n, _) => { bound.insert(n.clone()); }
             Stmt::If(_, t, e) => { collect_bound(t, bound); collect_bound(e, bound); }
             Stmt::While(_, b) | Stmt::Block(b) => collect_bound(b, bound),
             Stmt::Try(t, cv, _, h, fin) => {
@@ -859,14 +867,198 @@ fn lift_lambdas_in_expr(e: &mut Expr, lifted: &mut Vec<Func>, counter: &mut usiz
         // set (we only have `lifted` names here, which is fine — user functions resolve by name at
         // emit and a bare name that's a function becomes a closure value, not a capture).
         lambda_free_vars(params, body, &mut caps);
+        // Mutable captures: a captured outer variable that the lambda assigns (`s += 1`) must
+        // mutate the caller's variable, not a local copy. Box such captures in a 1-element list:
+        // at the closure site pass `[s]`, and inside the lambda rewrite reads `s` -> `s[0]` and
+        // writes `s = e` -> `s[0] = e`. We mark boxed caps in `caps` with a leading `&`.
+        let mut assigned: alloc::collections::BTreeSet<String> = alloc::collections::BTreeSet::new();
+        collect_assigned(body, &mut assigned);
+        let mut boxed: Vec<String> = Vec::new();
+        for c in caps.iter() {
+            if assigned.contains(c) { boxed.push(c.clone()); }
+        }
+        let mut bbody = body.clone();
+        for c in &boxed {
+            rewrite_var_box(&mut bbody, c);
+        }
+        let marked_caps: Vec<String> = caps.clone();
         // Lift: params = caps (as i64) then lambda params (as i64); body = lambda body.
         let mut lp: Vec<(String, Ty)> = caps.iter().map(|c| (c.clone(), Ty::I64)).collect();
         for p in params { lp.push((p.clone(), Ty::I64)); }
-        let lf = Func { name: name.clone(), tparams: Vec::new(), params: lp, ret: Ty::I64, body: body.clone(), is_static: false, is_export: false };
+        let lf = Func { name: name.clone(), tparams: Vec::new(), params: lp, ret: Ty::I64, body: bbody, is_static: false, is_export: false };
         *changed = true;
         // Also lift lambdas nested inside this lambda's body (so they get indices too).
         lifted.push(lf);
-        *e = Expr::ClosureRef(name, caps);
+        *e = Expr::ClosureRef(name, marked_caps);
+    }
+}
+
+/// For a function body, find local variables (`Let`) that some nested `Expr::Lambda` assigns, and
+/// convert them to 1-element box lists throughout the outer body (not inside the lambdas). The
+/// lambda lifting step then rewrites its captured reads/writes to `box[0]`, giving by-reference
+/// capture semantics for mutable locals.
+fn box_lambda_mutated_locals(body: &mut Vec<Stmt>) {
+    let mut declared: alloc::collections::BTreeSet<String> = alloc::collections::BTreeSet::new();
+    collect_let_names_in(body, &mut declared);
+    let mut assigned_in_lambda: alloc::collections::BTreeSet<String> = alloc::collections::BTreeSet::new();
+    collect_lambda_assigned_stmts(body, &mut assigned_in_lambda);
+    let boxed: Vec<String> = declared.intersection(&assigned_in_lambda).cloned().collect();
+    if boxed.is_empty() { return; }
+    for v in &boxed {
+        box_outer_stmts(body, v);
+    }
+}
+fn collect_let_names_in(body: &[Stmt], out: &mut alloc::collections::BTreeSet<String>) {
+    for s in body {
+        match s {
+            Stmt::Let(n, _, _) => { out.insert(n.clone()); }
+            Stmt::If(_, t, e) => { collect_let_names_in(t, out); collect_let_names_in(e, out); }
+            Stmt::While(_, b) | Stmt::Block(b) => collect_let_names_in(b, out),
+            Stmt::ForEach(n, _, b) => { out.insert(n.clone()); collect_let_names_in(b, out); }
+            Stmt::Try(t, _, _, h, fin) => { collect_let_names_in(t, out); collect_let_names_in(h, out); collect_let_names_in(fin, out); }
+            _ => {}
+        }
+    }
+}
+fn collect_lambda_assigned_stmts(body: &[Stmt], out: &mut alloc::collections::BTreeSet<String>) {
+    for s in body {
+        match s {
+            Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => collect_lambda_assigned_expr(e, out),
+            Stmt::If(c, t, e) => { collect_lambda_assigned_expr(c, out); collect_lambda_assigned_stmts(t, out); collect_lambda_assigned_stmts(e, out); }
+            Stmt::While(c, b) => { collect_lambda_assigned_expr(c, out); collect_lambda_assigned_stmts(b, out); }
+            Stmt::Block(b) => collect_lambda_assigned_stmts(b, out),
+            Stmt::ForEach(_, c, b) => { collect_lambda_assigned_expr(c, out); collect_lambda_assigned_stmts(b, out); }
+            Stmt::IndexAssign(a, i, v) => { collect_lambda_assigned_expr(a, out); collect_lambda_assigned_expr(i, out); collect_lambda_assigned_expr(v, out); }
+            Stmt::FieldAssign(a, _, v) => { collect_lambda_assigned_expr(a, out); collect_lambda_assigned_expr(v, out); }
+            _ => {}
+        }
+    }
+}
+fn collect_lambda_assigned_expr(e: &Expr, out: &mut alloc::collections::BTreeSet<String>) {
+    match e {
+        Expr::Lambda(_, b) => collect_assigned(b, out),
+        Expr::Bin(_, a, b) => { collect_lambda_assigned_expr(a, out); collect_lambda_assigned_expr(b, out); }
+        Expr::Neg(a) | Expr::Not(a) => collect_lambda_assigned_expr(a, out),
+        Expr::Call(_, a) => for x in a { collect_lambda_assigned_expr(x, out); },
+        Expr::Method(r, _, a) => { collect_lambda_assigned_expr(r, out); for x in a { collect_lambda_assigned_expr(x, out); } }
+        Expr::Index(a, b) => { collect_lambda_assigned_expr(a, out); collect_lambda_assigned_expr(b, out); }
+        Expr::Field(a, _) => collect_lambda_assigned_expr(a, out),
+        Expr::List(xs) => for x in xs { collect_lambda_assigned_expr(x, out); },
+        _ => {}
+    }
+}
+/// Rewrite outer-level uses of variable `v` to box access `v[0]`, not descending into lambdas.
+fn box_outer_stmts(body: &mut Vec<Stmt>, v: &str) {
+    for s in body.iter_mut() {
+        match s {
+            Stmt::Let(n, _, e) if n == v => {
+                box_outer_expr(e, v);
+                let init = core::mem::replace(e, Expr::Int(0));
+                *e = Expr::List(alloc::vec![init]);
+            }
+            Stmt::Assign(n, e) if n == v => {
+                box_outer_expr(e, v);
+                let val = core::mem::replace(e, Expr::Int(0));
+                *s = Stmt::IndexAssign(Expr::Var(v.to_string()), Expr::Int(0), val);
+            }
+            Stmt::Assign(_, e) | Stmt::Let(_, _, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => box_outer_expr(e, v),
+            Stmt::IndexAssign(a, i, val) => { box_outer_expr(a, v); box_outer_expr(i, v); box_outer_expr(val, v); }
+            Stmt::FieldAssign(a, _, val) => { box_outer_expr(a, v); box_outer_expr(val, v); }
+            Stmt::If(c, t, e) => { box_outer_expr(c, v); box_outer_stmts(t, v); box_outer_stmts(e, v); }
+            Stmt::While(c, b) => { box_outer_expr(c, v); box_outer_stmts(b, v); }
+            Stmt::Block(b) => box_outer_stmts(b, v),
+            Stmt::ForEach(_, c, b) => { box_outer_expr(c, v); box_outer_stmts(b, v); }
+            Stmt::Try(t, _, _, h, fin) => { box_outer_stmts(t, v); box_outer_stmts(h, v); box_outer_stmts(fin, v); }
+            _ => {}
+        }
+    }
+}
+fn box_outer_expr(e: &mut Expr, v: &str) {
+    match e {
+        Expr::Var(n) if n == v => {
+            let old = core::mem::replace(e, Expr::Int(0));
+            *e = Expr::Index(Box::new(old), Box::new(Expr::Int(0)));
+        }
+        // Do not descend into nested lambdas: their lifting handles box access itself.
+        Expr::Lambda(..) => {}
+        Expr::Bin(_, a, b) => { box_outer_expr(a, v); box_outer_expr(b, v); }
+        Expr::Neg(a) | Expr::Not(a) => box_outer_expr(a, v),
+        Expr::Call(_, a) => for x in a { box_outer_expr(x, v); },
+        Expr::Method(r, _, a) => { box_outer_expr(r, v); for x in a { box_outer_expr(x, v); } }
+        Expr::Index(a, b) => { box_outer_expr(a, v); box_outer_expr(b, v); }
+        Expr::Field(a, _) => box_outer_expr(a, v),
+        Expr::List(xs) => for x in xs { box_outer_expr(x, v); },
+        _ => {}
+    }
+}
+
+/// Names of outer variables assigned somewhere in `body` (so a lambda mutating them needs boxing).
+fn collect_assigned(body: &[Stmt], out: &mut alloc::collections::BTreeSet<String>) {
+    for s in body {
+        match s {
+            Stmt::Assign(n, e) => { out.insert(n.clone()); collect_assigned_expr(e, out); }
+            Stmt::IndexAssign(a, i, v) => { collect_assigned_expr(a, out); collect_assigned_expr(i, out); collect_assigned_expr(v, out); }
+            Stmt::FieldAssign(a, _, v) => { collect_assigned_expr(a, out); collect_assigned_expr(v, out); }
+            Stmt::Let(_, _, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => collect_assigned_expr(e, out),
+            Stmt::If(c, t, e) => { collect_assigned_expr(c, out); collect_assigned(t, out); collect_assigned(e, out); }
+            Stmt::While(c, b) | Stmt::ForEach(_, c, b) => { collect_assigned_expr(c, out); collect_assigned(b, out); }
+            Stmt::Block(b) => collect_assigned(b, out),
+            Stmt::Labeled(_, inner) => collect_assigned(core::slice::from_ref(&**inner), out),
+            Stmt::Try(t, _, _, h, fin) => { collect_assigned(t, out); collect_assigned(h, out); collect_assigned(fin, out); }
+            _ => {}
+        }
+    }
+}
+fn collect_assigned_expr(e: &Expr, out: &mut alloc::collections::BTreeSet<String>) {
+    match e {
+        Expr::Bin(_, a, b) => { collect_assigned_expr(a, out); collect_assigned_expr(b, out); }
+        Expr::Neg(a) | Expr::Not(a) => collect_assigned_expr(a, out),
+        Expr::Call(_, a) => for x in a { collect_assigned_expr(x, out); },
+        Expr::Method(r, _, a) => { collect_assigned_expr(r, out); for x in a { collect_assigned_expr(x, out); } }
+        Expr::Index(a, b) => { collect_assigned_expr(a, out); collect_assigned_expr(b, out); }
+        Expr::Field(a, _) => collect_assigned_expr(a, out),
+        Expr::List(xs) => for x in xs { collect_assigned_expr(x, out); },
+        Expr::Lambda(_, b) => collect_assigned(b, out),
+        _ => {}
+    }
+}
+/// Rewrite `var v` reads/writes in `body` to go through a 1-element box list `v[0]`.
+fn rewrite_var_box(body: &mut Vec<Stmt>, v: &str) {
+    for s in body.iter_mut() {
+        match s {
+            Stmt::Assign(n, e) if n == v => {
+                rewrite_var_box_expr(e, v);
+                let idx = Expr::Index(Box::new(Expr::Var(v.to_string())), Box::new(Expr::Int(0)));
+                let val = core::mem::replace(e, idx);
+                *s = Stmt::IndexAssign(Expr::Var(v.to_string()), Expr::Int(0), val);
+            }
+            Stmt::Assign(_, e) | Stmt::Let(_, _, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => rewrite_var_box_expr(e, v),
+            Stmt::IndexAssign(a, i, val) => { rewrite_var_box_expr(a, v); rewrite_var_box_expr(i, v); rewrite_var_box_expr(val, v); }
+            Stmt::FieldAssign(a, _, val) => { rewrite_var_box_expr(a, v); rewrite_var_box_expr(val, v); }
+            Stmt::If(c, t, e) => { rewrite_var_box_expr(c, v); rewrite_var_box(t, v); rewrite_var_box(e, v); }
+            Stmt::While(c, b) => { rewrite_var_box_expr(c, v); rewrite_var_box(b, v); }
+            Stmt::ForEach(_, c, b) => { rewrite_var_box_expr(c, v); rewrite_var_box(b, v); }
+            Stmt::Block(b) => rewrite_var_box(b, v),
+            Stmt::Try(t, _, _, h, fin) => { rewrite_var_box(t, v); rewrite_var_box(h, v); rewrite_var_box(fin, v); }
+            _ => {}
+        }
+    }
+}
+fn rewrite_var_box_expr(e: &mut Expr, v: &str) {
+    match e {
+        Expr::Var(n) if n == v => {
+            let old = core::mem::replace(e, Expr::Int(0));
+            *e = Expr::Index(Box::new(old), Box::new(Expr::Int(0)));
+        }
+        Expr::Bin(_, a, b) => { rewrite_var_box_expr(a, v); rewrite_var_box_expr(b, v); }
+        Expr::Neg(a) | Expr::Not(a) => rewrite_var_box_expr(a, v),
+        Expr::Call(_, a) => for x in a { rewrite_var_box_expr(x, v); },
+        Expr::Method(r, _, a) => { rewrite_var_box_expr(r, v); for x in a { rewrite_var_box_expr(x, v); } }
+        Expr::Index(a, b) => { rewrite_var_box_expr(a, v); rewrite_var_box_expr(b, v); }
+        Expr::Field(a, _) => rewrite_var_box_expr(a, v),
+        Expr::List(xs) => for x in xs { rewrite_var_box_expr(x, v); },
+        Expr::Lambda(_, b) => rewrite_var_box(b, v),
+        _ => {}
     }
 }
 
@@ -1190,9 +1382,10 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
         },
         Expr::Method(_, m, _) => match m.as_str() {
             "toString" | "toUpperCase" | "toLowerCase" | "trim" | "substring" | "replace"
-            | "charAt" | "upper" | "lower" | "strip" | "concat" => RecvKind::Str,
+            | "charAt" | "upper" | "lower" | "strip" | "concat" | "uppercase" | "lowercase" | "replaceAll" => RecvKind::Str,
             "stream" | "filter" | "map" | "mapToInt" | "mapToLong" | "mapToDouble" | "sorted"
-            | "reversed" | "toList" => RecvKind::List,
+            | "reversed" | "toList" | "where" | "every" | "any" | "count" | "fold" | "joinToString"
+            | "first" | "last" | "take" | "drop" | "distinct" => RecvKind::List,
             _ => RecvKind::Unknown,
         },
         _ => RecvKind::Unknown,
@@ -1462,14 +1655,16 @@ fn emit_builtin_method(
     match kind {
         RecvKind::Str => {
             match name {
-                "upper" | "toUpperCase" | "ToUpper" => return Ok(Some(b.builtin(B::Upper, &[recv], Ty::Str))),
-                "lower" | "toLowerCase" | "ToLower" => return Ok(Some(b.builtin(B::Lower, &[recv], Ty::Str))),
+                "upper" | "toUpperCase" | "ToUpper" | "uppercase" => return Ok(Some(b.builtin(B::Upper, &[recv], Ty::Str))),
+                "lower" | "toLowerCase" | "ToLower" | "lowercase" => return Ok(Some(b.builtin(B::Lower, &[recv], Ty::Str))),
+                "toInt" | "toIntOrNull" | "toLong" | "toDouble" | "parseInt" => return Ok(Some(b.builtin(B::StrToInt, &[recv], Ty::I64))),
                 "trim" | "Trim" | "strip" => return Ok(Some(b.builtin(B::Strip, &[recv], Ty::Str))),
                 "length" | "Length" | "len" | "size" | "Size" => return Ok(Some(b.coll_op(CollOp::Len, &[recv]))),
                 "substring" | "Substring" | "slice" | "substr" => {
                     if av.len() == 1 { return Ok(Some(b.coll_op(CollOp::Slice, &[recv, av[0], av[0]]))); }
                     if av.len() == 2 {
-                        let end = b.bin(BO::Add, av[0], av[1]);
+                        // Java/Kotlin/Dart `substring(start, end)` (exclusive end); C# `Substring(start, len)`.
+                        let end = if em.host_clr && !em.dart { b.bin(BO::Add, av[0], av[1]) } else { av[1] };
                         return Ok(Some(b.coll_op(CollOp::Slice, &[recv, av[0], end])));
                     }
                     return Ok(None);
@@ -1503,7 +1698,7 @@ fn emit_builtin_method(
                     };
                     return Ok(Some(b.builtin(op, &[recv, av[0]], Ty::Bool)));
                 }
-                "replace" => {
+                "replace" | "replaceAll" => {
                     if av.len() != 2 { return Ok(None); }
                     return Ok(Some(b.builtin(B::Replace, &[recv, av[0], av[1]], Ty::Str)));
                 }
@@ -1534,6 +1729,10 @@ fn emit_builtin_method(
                     if av.len() != 1 { return Ok(None); }
                     return Ok(Some(b.coll_op(CollOp::ListGet, &[recv, av[0]])));
                 }
+                "count" if av.len() == 1 => {
+                    let out = emit_array_method(em, b, "filter", recv, av[0])?;
+                    return Ok(Some(b.coll_op(CollOp::Len, &[out])));
+                }
                 "size" | "Size" | "count" | "Count" | "len" | "length" | "Length" => {
                     return Ok(Some(b.coll_op(CollOp::Len, &[recv])));
                 }
@@ -1546,10 +1745,41 @@ fn emit_builtin_method(
                     if av.len() != 1 { return Ok(None); }
                     return Ok(Some(b.builtin(B::Contains, &[recv, av[0]], Ty::Bool)));
                 }
-                "map" | "filter" | "forEach" | "Select" | "Where" | "mapToInt" | "mapToLong" | "mapToDouble" => {
+                "map" | "filter" | "forEach" | "Select" | "Where" | "mapToInt" | "mapToLong" | "mapToDouble"
+                    | "where" | "every" | "any" => {
                     if av.len() != 1 { return Ok(None); }
-                    let which = match name { "Select" => "map", "Where" => "filter",
+                    let which = match name { "Select" => "map", "Where" | "where" => "filter",
+                        "every" => "all", "any" => "any",
                         "mapToInt" | "mapToLong" | "mapToDouble" => "map", other => other };
+                    if which == "forEach" {
+                        // Run the lambda for each element; returns unit.
+                        let n = b.coll_op(CollOp::Len, &[recv]);
+                        let z = b.const_i64(0);
+                        let one = b.const_i64(1);
+                        b.define("__fe_i", z);
+                        b.while_loop(
+                            |bb| { let i = bb.load("__fe_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                            |bb| {
+                                let i = bb.load("__fe_i").map_err(|e| alloc::format!("{}", e))?;
+                                let x = bb.coll_op(CollOp::ListGet, &[recv, i]);
+                                let _ = bb.call_ind(av[0], x);
+                                let i2 = bb.bin(BO::Add, i, one);
+                                bb.define("__fe_i", i2);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(Some(b.const_i64(0)));
+                    }
+                    if which == "any" || which == "all" {
+                        let out = emit_array_method(em, b, "filter", recv, av[0])?;
+                        let n = b.coll_op(CollOp::Len, &[out]);
+                        let z = b.const_i64(0);
+                        if which == "any" {
+                            return Ok(Some(b.bin(BO::Gt, n, z)));
+                        }
+                        let total = b.coll_op(CollOp::Len, &[recv]);
+                        return Ok(Some(b.bin(BO::Eq, n, total)));
+                    }
                     return Ok(Some(emit_array_method(em, b, which, recv, av[0])?));
                 }
                 "stream" | "toList" | "asReversed" | "toList" => return Ok(Some(recv)),
@@ -1574,6 +1804,80 @@ fn emit_builtin_method(
                     let n = b.coll_op(CollOp::Len, &[recv]);
                     let z = b.const_i64(0);
                     return Ok(Some(b.bin(BO::Eq, n, z)));
+                }
+                "first" | "First" => {
+                    let z = b.const_i64(0);
+                    return Ok(Some(b.coll_op(CollOp::ListGet, &[recv, z])));
+                }
+                "last" | "Last" => {
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let one = b.const_i64(1);
+                    let idx = b.bin(BO::Sub, n, one);
+                    return Ok(Some(b.coll_op(CollOp::ListGet, &[recv, idx])));
+                }
+                "take" => {
+                    if av.len() != 1 { return Ok(None); }
+                    let z = b.const_i64(0);
+                    return Ok(Some(b.coll_op(CollOp::Slice, &[recv, z, av[0]])));
+                }
+                "reversed" | "asReversed" => return Ok(Some(b.builtin(B::Reversed, &[recv], Ty::Unit))),
+                "any" => {
+                    if av.len() == 1 {
+                        let f = av[0];
+                        let out = emit_array_method(em, b, "filter", recv, f)?;
+                        let n = b.coll_op(CollOp::Len, &[out]);
+                        let z = b.const_i64(0);
+                        return Ok(Some(b.bin(BO::Gt, n, z)));
+                    }
+                    return Ok(None);
+                }
+                "all" => {
+                    if av.len() == 1 {
+                        let f = av[0];
+                        let out = emit_array_method(em, b, "filter", recv, f)?;
+                        let n = b.coll_op(CollOp::Len, &[out]);
+                        let total = b.coll_op(CollOp::Len, &[recv]);
+                        return Ok(Some(b.bin(BO::Eq, n, total)));
+                    }
+                    return Ok(None);
+                }
+                "count" => {
+                    if av.len() == 1 {
+                        let f = av[0];
+                        let out = emit_array_method(em, b, "filter", recv, f)?;
+                        return Ok(Some(b.coll_op(CollOp::Len, &[out])));
+                    }
+                    return Ok(Some(b.coll_op(CollOp::Len, &[recv])));
+                }
+                "fold" => {
+                    if av.len() == 2 {
+                        // xs.fold(init, { acc, x -> ... }) — iterative apply of the 2-arg lambda.
+                        let init = av[0];
+                        let f = av[1];
+                        let n = b.coll_op(CollOp::Len, &[recv]);
+                        let zero = b.const_i64(0);
+                        let one = b.const_i64(1);
+                        b.define("__fold_acc", init);
+                        b.define("__fold_i", zero);
+                        b.while_loop(
+                            |bb| {
+                                let i = bb.load("__fold_i").map_err(|e| alloc::format!("{}", e))?;
+                                Ok(bb.bin(BO::Lt, i, n))
+                            },
+                            |bb| {
+                                let i = bb.load("__fold_i").map_err(|e| alloc::format!("{}", e))?;
+                                let x = bb.coll_op(CollOp::ListGet, &[recv, i]);
+                                let acc = bb.load("__fold_acc").map_err(|e| alloc::format!("{}", e))?;
+                                let r = bb.call_ind2(f, acc, x);
+                                bb.define("__fold_acc", r);
+                                let i2 = bb.bin(BO::Add, i, one);
+                                bb.define("__fold_i", i2);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(Some(b.load("__fold_acc").map_err(|e| alloc::format!("{}", e))?));
+                    }
+                    return Ok(None);
                 }
                 "toString" | "ToString" => return Ok(Some(b.builtin(B::Str, &[recv], Ty::Str))),
                 _ => return Ok(None),
@@ -2449,6 +2753,49 @@ fn emit_arm_dispatch(
     go(em, b, arms, exc, res, etag, 0).map_err(|e| alloc::format!("{}", e))
 }
 
+/// Emit a lazy `when` chain: `if cond_i { arm_i } else { if cond_{i+1} ... else default }`.
+/// The result is bound to `res_name` (threaded through `if_else` block parameters).
+fn when_chain(em: &Emitter, b: &mut FnBuilder, items: &[Expr], default: &Expr, res_name: &str, sv: u32, idx: usize) -> Result<(), String> {
+    let n_arms = (items.len() - 1) / 2;
+    if idx >= n_arms {
+        let dv = emit_expr(em, b, default)?;
+        b.define(res_name, dv);
+        return Ok(());
+    }
+    let pat_e = &items[1 + idx * 2];
+    let arm_e = &items[2 + idx * 2];
+    let cond = if let Expr::Call(cn, ca) = pat_e {
+        if cn == "__cond" && ca.len() == 1 {
+            let cv = emit_expr(em, b, &ca[0])?;
+            let z = b.const_i64(0);
+            b.bin(BinOp::Ne, cv, z)
+        } else {
+            let pat = emit_expr(em, b, pat_e)?;
+            b.bin(BinOp::Eq, sv, pat)
+        }
+    } else {
+        let pat = emit_expr(em, b, pat_e)?;
+        b.bin(BinOp::Eq, sv, pat)
+    };
+    let arm_c = arm_e.clone();
+    let default_c = default.clone();
+    let res_s = res_name.to_string();
+    b.if_else(cond, |bb| {
+        let v = if let Expr::Call(dn, da) = &arm_c {
+            if dn == "__do" && da.len() == 1 {
+                let fv = emit_expr(em, bb, &da[0])?;
+                bb.apply(fv, &[])
+            } else { emit_expr(em, bb, &arm_c)? }
+        } else { emit_expr(em, bb, &arm_c)? };
+        bb.define(&res_s, v);
+        Ok(())
+    }, |bb| {
+        when_chain(em, bb, items, &default_c, &res_s, sv, idx + 1)
+            .map_err(|e| easy_lang_ir::SsaError::Msg(e))
+    }).map_err(|e| alloc::format!("{}", e))?;
+    Ok(())
+}
+
 fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
     Ok(match e {
         Expr::Int(n) => b.const_i64(*n),
@@ -2457,11 +2804,20 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
         Expr::Str(s) => b.const_str(s),
         Expr::Var(n) => {
             // A bare name that is not a local variable but IS a known function is a first-class
-            // function value (e.g. passing `sq` to `apply`): make a closure.
+            // function value (e.g. passing `sq` to `apply`): make a closure. In Kotlin a bare
+            // zero-arg function name in expression position is a call (top-level `const val`).
             match b.load(n) {
                 Ok(r) => r,
                 Err(_) => match em.fns.get(n) {
-                    Some(&fi) => b.make_closure(fi, &[]),
+                    Some(&fi) => {
+                        let is_zero_fn = em.funcs.iter().any(|f| f.name == *n && f.params.is_empty());
+                        if em.kotlin && is_zero_fn {
+                            let rt = ret_ty_of(em, fi);
+                            b.call(fi, &[], rt)
+                        } else {
+                            b.make_closure(fi, &[])
+                        }
+                    }
                     None => return Err(alloc::format!("demo: undefined var `{}`", n)),
                 },
             }
@@ -2666,19 +3022,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if name == "__switchv" && args.len() == 2 {
                 if let Expr::List(items) = &args[0] {
                     let scrut_e = &items[0];
-                    let mut acc = emit_expr(em, b, &args[1])?;
-                    let mut k = items.len();
-                    // evaluate scrutinee once
                     let sv = emit_expr(em, b, scrut_e)?;
-                    while k >= 3 {
-                        let pat = emit_expr(em, b, &items[k - 2])?;
-                        let val = emit_expr(em, b, &items[k - 1])?;
-                        let cond = b.bin(BinOp::Eq, sv, pat);
-                        let v2 = val;
-                        acc = b.if_else_value(cond, |_| Ok(v2), |_| Ok(acc)).map_err(|e| alloc::format!("{}", e))?;
-                        k -= 2;
-                    }
-                    return Ok(acc);
+                    let res_name = String::from("__whenv");
+                    let z = b.const_i64(0);
+                    b.define(&res_name, z);
+                    when_chain(em, b, items, &args[1], &res_name, sv, 0)?;
+                    return Ok(b.load(&res_name).map_err(|e| alloc::format!("{}", e))?);
                 }
                 return Ok(emit_expr(em, b, &args[0])?);
             }
@@ -2691,6 +3040,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let z = b.const_i64(0);
                 let is_null = b.bin(BinOp::Eq, x, z);
                 return Ok(b.not(is_null));
+            }
+            if name == "__do" && args.len() == 1 {
+                let fv = emit_expr(em, b, &args[0])?;
+                return Ok(b.apply(fv, &[]));
             }
             if name == "__null" {
                 return Ok(b.const_i64(0));
@@ -2902,8 +3255,11 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         return Ok(b.call_extern(&sym, &[], Ty::Unit));
                     }
                 }
-                if matches!(tyname, "Map" | "WeakMap" | "Set") && !em.host_jvm && !em.host_clr {
+                if matches!(tyname, "Map" | "WeakMap" | "Set" | "mutableMapOf" | "mapOf" | "hashMapOf" | "linkedMapOf") && !em.host_jvm && !em.host_clr {
                     return Ok(b.coll_op(easy_lang_ir::CollOp::NewDict, &[]));
+                }
+                if matches!(tyname, "mutableListOf" | "listOf" | "arrayListOf") && !em.host_jvm && !em.host_clr {
+                    return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[]));
                 }
                 if matches!(tyname, "HashMap" | "TreeMap" | "LinkedHashMap" | "Map" | "Dict" | "Dictionary") {
                     if em.host_jvm && tyname != "Dict" && tyname != "Dictionary" {
@@ -3052,6 +3408,78 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 if (target == "size" || target == "Size" || target == "count" || target == "Count" || target == "len") && av.len() == 1 {
                     return Ok(b.coll_op(easy_lang_ir::CollOp::Len, &[recv]));
                 }
+            }
+            // Kotlin `mapOf(k1 to v1, ...)` / `mutableMapOf<K,V>()` / `hashMapOf` / `HashMap()`:
+            // build a dict cell; `k to v` pairs come in as `Pair(k, v)` calls.
+            if matches!(target.as_str(), "mapOf" | "mutableMapOf" | "hashMapOf" | "linkedMapOf") {
+                let d = b.coll_op(easy_lang_ir::CollOp::NewDict, &[]);
+                for a in args {
+                    match a {
+                        Expr::Call(f, pa) if f == "Pair" && pa.len() == 2 => {
+                            let k = emit_expr(em, b, &pa[0])?;
+                            let v = emit_expr(em, b, &pa[1])?;
+                            b.coll_op(easy_lang_ir::CollOp::DictSet, &[d, k, v]);
+                        }
+                        Expr::Call(f, pa) if f == "to" && pa.len() == 2 => {
+                            let k = emit_expr(em, b, &pa[0])?;
+                            let v = emit_expr(em, b, &pa[1])?;
+                            b.coll_op(easy_lang_ir::CollOp::DictSet, &[d, k, v]);
+                        }
+                        _ => { let _ = emit_expr(em, b, a)?; }
+                    }
+                }
+                return Ok(d);
+            }
+            // Kotlin enum companion `Color.values()` -> list of all enum instances.
+            if let Some(ename) = target.strip_suffix(".values") {
+                if let Some((_, consts)) = em.enums.iter().find(|(n, _)| n == ename) {
+                    let n = consts.len() as i64;
+                    let mut vals = Vec::new();
+                    for k in 0..n {
+                        let idx = b.const_i64(k);
+                        let inst = emit_expr(em, b, &Expr::Call(alloc::format!("__new_{}", ename), alloc::vec![Expr::Int(k)]))?;
+                        let _ = idx;
+                        vals.push(inst);
+                    }
+                    return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &vals));
+                }
+            }
+            // Kotlin `Pair(a, b)` / `Triple(a, b, c)` -> 2/3-element record.
+            if target == "Pair" && args.len() == 2 {
+                let a = emit_expr(em, b, &args[0])?;
+                let c = emit_expr(em, b, &args[1])?;
+                let o = if ref_objects(em.memory) {
+                    let o = b.new_obj(&["first", "second"]);
+                    b.obj_set(o, "first", a);
+                    b.obj_set(o, "second", c);
+                    o
+                } else {
+                    b.new_rec(&[("first", a), ("second", c)])
+                };
+                return Ok(o);
+            }
+            if target == "StringBuilder" && args.is_empty() && !em.host_jvm && !em.host_clr {
+                return Ok(b.const_str(""));
+            }
+            // Kotlin `repeat(n) { body }`: run the lambda n times.
+            if target == "repeat" && args.len() == 2 {
+                use easy_lang_ir::BinOp as BO;
+                let n = av[0];
+                let f = av[1];
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                b.define("__rep_i", zero);
+                b.while_loop(
+                    |bb| { let i = bb.load("__rep_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__rep_i").map_err(|e| alloc::format!("{}", e))?;
+                        let _ = bb.call_ind(f, i);
+                        let i2 = bb.bin(BO::Add, i, one);
+                        bb.define("__rep_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return Ok(b.const_i64(0));
             }
             // Kotlin/Java collection builders: `listOf(a, b, …)` / `mutableListOf(…)` /
             // `arrayListOf(…)` / `ArrayList` / `LinkedList` / `java.util.ArrayList` build a list
@@ -3332,8 +3760,19 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     else { b.apply(fv, &rest) });
             }
             if target == "print" {
-                // Multiple arguments: print each in order (Pascal writeln(a, b) etc.).
-                for a in &av { b.print(*a); }
+                // Multiple arguments: print each in order (Pascal writeln(a, b) etc.). A user
+                // class with its own `toString()` method is formatted via that method.
+                for (k, a) in av.iter().enumerate() {
+                    let mut v = *a;
+                    if let Some(arg_e) = args.get(k) {
+                        if let Some(cls) = receiver_class_of(em, arg_e) {
+                            if let Some(owner) = resolve_method_owner(em, &cls, "toString") {
+                                if let Some(r) = emit_user_method(em, b, &owner, "toString", v, &[], &[])? { v = r; }
+                            }
+                        }
+                    }
+                    b.print(v);
+                }
                 b.const_i64(0)
             } else if target == "send" && av.len() >= 2 {
                 // BEAM-style actor messaging: `send(tag, value)` -> SendMsg (mailbox enqueue).
@@ -3442,6 +3881,18 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
         }
         Expr::Method(recv, mname, margs) => {
+            // Kotlin enum companion `Color.values()`.
+            if mname == "values" && margs.is_empty() {
+                if let Expr::Var(ename) = &**recv {
+                    if let Some((_, consts)) = em.enums.iter().find(|(n, _)| n == ename) {
+                        let mut vals = Vec::new();
+                        for k in 0..consts.len() {
+                            vals.push(emit_expr(em, b, &Expr::Call(alloc::format!("__new_{}", ename), alloc::vec![Expr::Int(k as i64)]))?);
+                        }
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &vals));
+                    }
+                }
+            }
             // Hosted JS: `m.set(...)`, `m.get(...)`, `xs.sort()`, `s.split(...)` etc. — dispatch
             // Map/Set methods to real JS `Map`/`Set` via `ext/js/obj-method`, and generic methods
             // on dynamic receivers to the JS runtime through the same channel.
@@ -3599,6 +4050,26 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     return Ok(b.call_extern(list, &[raw], Ty::Unit));
                 }
                 return Ok(raw);
+            }
+            // Dart list properties: `xs.first`, `xs.last`, `xs.isEmpty` (no parens).
+            if matches!(fname.as_str(), "first" | "last" | "isEmpty" | "reversed") && matches!(recv_kind_of(em, a), RecvKind::List) {
+                let base = emit_expr(em, b, a)?;
+                if fname == "reversed" {
+                    return Ok(b.builtin(easy_lang_ir::B::Reversed, &[base], Ty::Unit));
+                }
+                if fname == "first" {
+                    let z = b.const_i64(0);
+                    return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[base, z]));
+                }
+                if fname == "last" {
+                    let n = b.coll_op(easy_lang_ir::CollOp::Len, &[base]);
+                    let one = b.const_i64(1);
+                    let idx = b.bin(BinOp::Sub, n, one);
+                    return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[base, idx]));
+                }
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[base]);
+                let z = b.const_i64(0);
+                return Ok(b.bin(BinOp::Eq, n, z));
             }
             // C# `task.Result` / `Task<T>.Value`: async methods return their resolved value
             // directly in the demo subset, so `.Result` is the value itself.
