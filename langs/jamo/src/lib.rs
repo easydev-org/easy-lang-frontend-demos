@@ -29,5 +29,6 @@ impl Plugin for Jamo {
         let ast = brace::parse(src, &SYN).ok()?;
         demos_core::emit_program(&ast).ok().and_then(|p| p.encode().ok())
     }
+    fn targets(&self) -> u32 { easy_lang_sdk::TARGET_JVM }
 }
 easy_lang_plugin!(Jamo);

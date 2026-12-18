@@ -1402,6 +1402,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // `add(v)` -> Append, `get(i)`/`get(idx)` -> ListGet, `size()` -> Len, `push`/`append`.
             // Only when the name is NOT a user-defined function or method (so `add(40,2)` calls the
             // user's `add`).
+            if (target == "Sum" || target == "sum") && args.len() == 1
+                && !em.fns.contains_key(&target) && !em.methods.contains_key(&target) {
+                return Ok(b.builtin(easy_lang_ir::B::Sum, &[av[0]], Ty::I64));
+            }
             if !em.fns.contains_key(&target) && !em.methods.contains_key(&target)
                 && !av.is_empty() && args.len() >= 1 {
                 let recv = av[0];

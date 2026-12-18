@@ -148,7 +148,7 @@ impl P {
         let params = self.parse_params()?;
         self.eat_op("{")?;
         let body = self.parse_block_body()?;
-        Ok(Func { name, tparams: Vec::new(), params, ret, body })
+        Ok(Func { name, tparams: Vec::new(), params, ret, body, is_static: false })
     }
 
     fn parse_template_func(&mut self) -> Result<Func, String> {
@@ -167,7 +167,7 @@ impl P {
         let params = self.parse_params()?;
         self.eat_op("{")?;
         let body = self.parse_block_body()?;
-        Ok(Func { name, tparams, params, ret, body })
+        Ok(Func { name, tparams, params, ret, body, is_static: false })
     }
 
     fn parse_params(&mut self) -> Result<Vec<(String, Ty)>, String> {
@@ -238,7 +238,7 @@ impl P {
                 let params = self.parse_params()?;
                 self.eat_op("{")?;
                 let body = self.parse_block_body()?;
-                methods.push(Func { name: mname, tparams: Vec::new(), params, ret: mt, body });
+                methods.push(Func { name: mname, tparams: Vec::new(), params, ret: mt, body, is_static: false });
             } else {
                 self.eat_op(";")?;
                 fields.push((mname, mt));
