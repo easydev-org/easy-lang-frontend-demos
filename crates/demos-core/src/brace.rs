@@ -2568,7 +2568,8 @@ impl P {
                     }
                     let is_lib = matches!(recv_path.as_str(), "Math" | "System.Math" | "Integer" | "Long" | "Int32" | "Console" | "String"
                         | "Arrays" | "Collections" | "Objects" | "Character" | "Boolean" | "Double" | "Float" | "Short" | "Byte" | "System"
-                        | "int" | "long" | "double" | "float" | "bool" | "string" | "char" | "decimal");
+                        | "int" | "long" | "double" | "float" | "bool" | "string" | "char" | "decimal"
+                        | "JSON" | "Object" | "Array" | "Number" | "Date" | "RegExp");
                     e = if is_lib {
                         // Static library call (`Math.max`, `String.format`, `Arrays.sort`, ...):
                         // the receiver is a class path, not a value, so keep it in the callee name.

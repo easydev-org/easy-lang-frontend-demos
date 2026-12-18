@@ -229,7 +229,8 @@ pub enum RecvKind { Str, List, Dict, StrBuilder, Unknown }
 fn is_lib_class(n: &str) -> bool {
     matches!(n, "Math" | "String" | "Arrays" | "Collections" | "Objects" | "Character" | "Boolean"
         | "Integer" | "Long" | "Int32" | "Console" | "Double" | "Float" | "Short" | "Byte" | "System"
-        | "int" | "long" | "double" | "float" | "bool" | "string" | "char" | "decimal")
+        | "int" | "long" | "double" | "float" | "bool" | "string" | "char" | "decimal"
+        | "JSON" | "Object" | "Array" | "Number" | "Date" | "RegExp")
 }
 
 /// A whole demo program: functions (+ structs with methods) and the entry name (`main`).
@@ -1697,11 +1698,11 @@ fn emit_builtin_method(
                     let end = b.bin(BO::Add, av[0], one);
                     return Ok(Some(b.coll_op(CollOp::Slice, &[recv, av[0], end])));
                 }
-                "indexOf" => {
+                "indexOf" | "find" => {
                     if av.len() != 1 { return Ok(None); }
                     return Ok(Some(b.builtin(B::Find, &[recv, av[0]], Ty::I64)));
                 }
-                "contains" | "startsWith" | "endsWith" | "hasPrefix" | "hasSuffix" => {
+                "contains" | "startsWith" | "endsWith" | "hasPrefix" | "hasSuffix" | "includes" => {
                     if av.len() != 1 { return Ok(None); }
                     let op = match name {
                         "startsWith" | "hasPrefix" => B::StartsWith,
@@ -1736,6 +1737,16 @@ fn emit_builtin_method(
                 "add" | "push" | "append" | "Add" | "push_back" | "pushBack" | "AddLast" | "addLast" => {
                     if av.len() != 1 { return Ok(None); }
                     return Ok(Some(b.builtin(B::Append, &[recv, av[0]], Ty::Unit)));
+                }
+                "insert" => {
+                    if av.len() != 1 { return Ok(None); }
+                    // Set-style insert: append only when the element is not already present.
+                    let has = b.builtin(B::Contains, &[recv, av[0]], Ty::Bool);
+                    let cur = recv;
+                    let appended = b.builtin(B::Append, &[cur, av[0]], Ty::Unit);
+                    let out = b.if_else_value(has, |_| Ok(cur), |_| Ok(appended)).map_err(|e| alloc::format!("{}", e))?;
+                    if let Expr::Var(v) = recv_expr { b.define(v, out); }
+                    return Ok(Some(out));
                 }
                 "get" | "Get" | "elementAt" => {
                     if av.len() != 1 { return Ok(None); }
@@ -1860,6 +1871,33 @@ fn emit_builtin_method(
                         return Ok(Some(b.coll_op(CollOp::Len, &[out])));
                     }
                     return Ok(Some(b.coll_op(CollOp::Len, &[recv])));
+                }
+                "reduce" => {
+                    if av.len() == 2 {
+                        // JS `xs.reduce((a, b) => a + b, init)` — (fn, init), unlike Kotlin fold.
+                        let f = av[0];
+                        let init = av[1];
+                        let n = b.coll_op(CollOp::Len, &[recv]);
+                        let zero = b.const_i64(0);
+                        let one = b.const_i64(1);
+                        b.define("__fold_acc", init);
+                        b.define("__fold_i", zero);
+                        b.while_loop(
+                            |bb| { let i = bb.load("__fold_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                            |bb| {
+                                let i = bb.load("__fold_i").map_err(|e| alloc::format!("{}", e))?;
+                                let x = bb.coll_op(CollOp::ListGet, &[recv, i]);
+                                let acc = bb.load("__fold_acc").map_err(|e| alloc::format!("{}", e))?;
+                                let r = bb.call_ind2(f, acc, x);
+                                bb.define("__fold_acc", r);
+                                let i2 = bb.bin(BO::Add, i, one);
+                                bb.define("__fold_i", i2);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(Some(b.load("__fold_acc").map_err(|e| alloc::format!("{}", e))?));
+                    }
+                    return Ok(None);
                 }
                 "fold" => {
                     if av.len() == 2 {
@@ -2056,6 +2094,39 @@ fn emit_linq(b: &mut FnBuilder, xs: u32, wf: u32, sf: u32) -> Result<u32, String
 
 /// `xs.map(f)` / `xs.filter(f)` / `xs.forEach(f)`: index loop applying the closure `f` to each
 /// element. Built from CollOp primitives only (works on every target).
+/// `JSON.parse(str)`: for a string literal holding a flat JSON object `{"k": v, ...}`, build an
+/// object at compile time; non-literal inputs yield an empty object (demo subset).
+fn emit_json_parse(em: &Emitter, b: &mut FnBuilder, arg: &Expr) -> Result<u32, String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut vals: Vec<u32> = Vec::new();
+    if let Expr::Str(txt) = arg {
+        let t = txt.trim();
+        if let Some(inner) = t.strip_prefix('{').and_then(|x| x.strip_suffix('}')) {
+            for part in inner.split(',') {
+                let part = part.trim();
+                if part.is_empty() { continue; }
+                if let Some((k, v)) = part.split_once(':') {
+                    let k = k.trim().trim_matches('"').to_string();
+                    let v = v.trim();
+                    let reg = if let Ok(n) = v.parse::<i64>() {
+                        b.const_i64(n)
+                    } else if v.starts_with('"') {
+                        b.const_str(v.trim_matches('"'))
+                    } else if v == "true" { b.const_bool(true) }
+                    else if v == "false" { b.const_bool(false) }
+                    else { b.const_i64(0) };
+                    names.push(k);
+                    vals.push(reg);
+                }
+            }
+        }
+    }
+    let ns: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+    let obj = b.new_obj(&ns);
+    for (n, v) in names.iter().zip(vals.iter()) { b.obj_set(obj, n, *v); }
+    Ok(obj)
+}
+
 fn emit_array_method(em: &Emitter, b: &mut FnBuilder, which: &str, xs: u32, f: u32) -> Result<u32, String> {
     let n = b.coll_op(easy_lang_ir::CollOp::Len, &[xs]);
     let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
@@ -2950,6 +3021,15 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let a = emit_expr(em, b, &args[0])?; let bb = emit_expr(em, b, &args[1])?;
                 return Ok(b.builtin(easy_lang_ir::B::Min, &[a, bb], Ty::I64));
             }
+            if (name == "Math.pow" || name == "Math.Pow" || name == "math.pow") && args.len() == 2 {
+                let a = emit_expr(em, b, &args[0])?; let bb = emit_expr(em, b, &args[1])?;
+                return Ok(b.builtin(easy_lang_ir::B::Pow, &[a, bb], Ty::I64));
+            }
+            // `JSON.parse(str)` — a minimal JSON object/array/int parser for the demo subset:
+            // only `{"k": int, ...}` flat objects and integer/string values are recognised.
+            if name == "JSON.parse" && args.len() == 1 {
+                return emit_json_parse(em, b, &args[0]);
+            }
             if (name == "Math.abs" || name == "Math.Abs" || name == "math.abs") && args.len() == 1 {
                 let a = emit_expr(em, b, &args[0])?;
                 return Ok(b.builtin(easy_lang_ir::B::Abs, &[a], Ty::I64));
@@ -2964,6 +3044,39 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     return Ok(b.call_extern(&sym, &[a], Ty::I64));
                 }
                 return Ok(b.builtin(easy_lang_ir::B::StrToInt, &[a], Ty::I64));
+            }
+            // Erlang BIFs: `hd(L)`, `tl(L)`, `length(L)`.
+            if (name == "hd" || name == "erlang:hd") && args.len() == 1 {
+                let l = emit_expr(em, b, &args[0])?;
+                let z = b.const_i64(0);
+                return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[l, z]));
+            }
+            if (name == "length" || name == "erlang:length") && args.len() == 1 {
+                let l = emit_expr(em, b, &args[0])?;
+                return Ok(b.coll_op(easy_lang_ir::CollOp::Len, &[l]));
+            }
+            if (name == "tl" || name == "erlang:tl") && args.len() == 1 {
+                let l = emit_expr(em, b, &args[0])?;
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[l]);
+                let one = b.const_i64(1);
+                return Ok(b.coll_op(easy_lang_ir::CollOp::Slice, &[l, one, n]));
+            }
+            // `__record_new(name, field1, v1, ...)` — Erlang record as an object with fields
+            // `<name>_<field>`; `#name.field(Rec)` lowers to a field read.
+            if name == "__record_new" && args.len() >= 3 && args.len() % 2 == 1 {
+                let mut names: Vec<String> = Vec::new();
+                let mut vs: Vec<u32> = Vec::new();
+                let mut k = 1usize;
+                while k + 1 < args.len() {
+                    let fnm = if let Expr::Str(s) = &args[k] { s.clone() } else { String::new() };
+                    names.push(fnm);
+                    vs.push(emit_expr(em, b, &args[k + 1])?);
+                    k += 2;
+                }
+                let ns: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+                let obj = b.new_obj(&ns);
+                for (n, v) in names.iter().zip(vs.iter()) { b.obj_set(obj, n, *v); }
+                return Ok(obj);
             }
             // Erlang stdlib calls: `lists:sum(xs)`, `lists:reverse`, `lists:sort`, `length(x)`.
             if name == "lists:sum" && args.len() == 1 {
@@ -3026,6 +3139,82 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     ("lists", "reverse") if args.len() == 1 => {
                         let a = emit_expr(em, b, &args[0])?;
                         return Ok(b.builtin(easy_lang_ir::B::Reversed, &[a], Ty::Unit));
+                    }
+                    ("lists", "seq") if args.len() == 2 => {
+                        let a = emit_expr(em, b, &args[0])?;
+                        let c = emit_expr(em, b, &args[1])?;
+                        let one = b.const_i64(1);
+                        let end = b.bin(BinOp::Add, c, one);
+                        return Ok(b.builtin(easy_lang_ir::B::Range, &[a, end], Ty::Unit));
+                    }
+                    ("lists", "join") if args.len() == 2 => {
+                        let sep = emit_expr(em, b, &args[0])?;
+                        let l = emit_expr(em, b, &args[1])?;
+                        return Ok(b.builtin(easy_lang_ir::B::Join, &[sep, l], Ty::Str));
+                    }
+                    ("lists", "flatten") if args.len() == 1 => {
+                        return Ok(emit_expr(em, b, &args[0])?);
+                    }
+                    ("maps", "new") => {
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::NewDict, &[]));
+                    }
+                    ("maps", "get") if args.len() == 2 => {
+                        let k = emit_expr(em, b, &args[0])?;
+                        let m = emit_expr(em, b, &args[1])?;
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::DictGet, &[m, k]));
+                    }
+                    ("maps", "put") if args.len() == 3 => {
+                        let k = emit_expr(em, b, &args[0])?;
+                        let v = emit_expr(em, b, &args[1])?;
+                        let m = emit_expr(em, b, &args[2])?;
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::DictSet, &[m, k, v]));
+                    }
+                    ("maps", "remove") if args.len() == 2 => {
+                        let k = emit_expr(em, b, &args[0])?;
+                        let m = emit_expr(em, b, &args[1])?;
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::DictRemove, &[m, k]));
+                    }
+                    ("maps", "keys") if args.len() == 1 => {
+                        let m = emit_expr(em, b, &args[0])?;
+                        return Ok(b.builtin(easy_lang_ir::B::Keys, &[m], Ty::Unit));
+                    }
+                    ("maps", "values") if args.len() == 1 => {
+                        let m = emit_expr(em, b, &args[0])?;
+                        return Ok(b.builtin(easy_lang_ir::B::Values, &[m], Ty::Unit));
+                    }
+                    ("lists", "filter") if args.len() == 2 => {
+                        let f = emit_expr(em, b, &args[0])?;
+                        let l = emit_expr(em, b, &args[1])?;
+                        return emit_array_method(em, b, "filter", l, f);
+                    }
+                    ("lists", "map") if args.len() == 2 => {
+                        let f = emit_expr(em, b, &args[0])?;
+                        let l = emit_expr(em, b, &args[1])?;
+                        return emit_array_method(em, b, "map", l, f);
+                    }
+                    ("lists", "foldl") if args.len() == 3 => {
+                        let f = emit_expr(em, b, &args[0])?;
+                        let init = emit_expr(em, b, &args[1])?;
+                        let l = emit_expr(em, b, &args[2])?;
+                        let n = b.coll_op(easy_lang_ir::CollOp::Len, &[l]);
+                        let zero = b.const_i64(0);
+                        let one = b.const_i64(1);
+                        b.define("__fold_acc", init);
+                        b.define("__fold_i", zero);
+                        b.while_loop(
+                            |bb| { let i = bb.load("__fold_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                            |bb| {
+                                let i = bb.load("__fold_i").map_err(|e| alloc::format!("{}", e))?;
+                                let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[l, i]);
+                                let acc = bb.load("__fold_acc").map_err(|e| alloc::format!("{}", e))?;
+                                let r = bb.call_ind2(f, x, acc);
+                                bb.define("__fold_acc", r);
+                                let i2 = bb.bin(BinOp::Add, i, one);
+                                bb.define("__fold_i", i2);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(b.load("__fold_acc").map_err(|e| alloc::format!("{}", e))?);
                     }
                     _ => {}
                 }
@@ -3305,7 +3494,18 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     }
                 }
                 if matches!(tyname, "Map" | "WeakMap" | "Set" | "mutableMapOf" | "mapOf" | "hashMapOf" | "linkedMapOf") && !em.host_jvm && !em.host_clr {
-                    return Ok(b.coll_op(easy_lang_ir::CollOp::NewDict, &[]));
+                    let d = b.coll_op(easy_lang_ir::CollOp::NewDict, &[]);
+                    // `#{k => v, ...}` / `__new_Map([k, v, ...])` initialiser list.
+                    if let Some(Expr::List(kv)) = args.first() {
+                        let mut k = 0usize;
+                        while k + 1 < kv.len() {
+                            let kr = emit_expr(em, b, &kv[k])?;
+                            let vr = emit_expr(em, b, &kv[k + 1])?;
+                            b.coll_op(easy_lang_ir::CollOp::DictSet, &[d, kr, vr]);
+                            k += 2;
+                        }
+                    }
+                    return Ok(d);
                 }
                 if matches!(tyname, "mutableListOf" | "listOf" | "arrayListOf") && !em.host_jvm && !em.host_clr {
                     return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[]));
@@ -3364,6 +3564,17 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     let ctor_name = alloc::format!("{}____ctor", tyname);
                     let fi_opt = em.ctors.get(&(tyname.to_string(), args.len() + 1)).copied().or_else(|| em.fns.get(&ctor_name).copied());
                     if let Some(fi) = fi_opt {
+                        // Derived constructor: run the base-class constructor with the same args
+                        // (`class B(n: Int) : A(n)` / Dart `B(n) : super(n)`).
+                        if let Some(base) = &sd.base {
+                            let bctor = alloc::format!("{}____ctor", base);
+                            if let Some(&bfi) = em.fns.get(&bctor) {
+                                let mut bav = alloc::vec![obj];
+                                for a in args { bav.push(emit_expr(em, b, a)?); }
+                                let brt = ret_ty_of(em, bfi);
+                                b.call(bfi, &bav, brt);
+                            }
+                        }
                         let mut av = alloc::vec![obj];
                         for a in args { av.push(emit_expr(em, b, a)?); }
                         let rt = ret_ty_of(em, fi);
@@ -3388,6 +3599,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     _ => if em.fns.contains_key(&mangle(&base, &targs)) { mangle(&base, &targs) } else { name_full.clone() },
                 }
             } else { name_full.clone() };
+            // Class constructor call `P(args)` where P is a struct/class (not a plain function):
+            // emit the same path as `__new_P(args)` so field initializers and `__ctor` run.
+            if em.structs.contains_key(&target) && !em.fns.contains_key(&target) {
+                let args2: Vec<Expr> = args.to_vec();
+                return emit_expr(em, b, &Expr::Call(alloc::format!("__new_{}", target), args2));
+            }
             // `Promise.resolve(v)` — a Promise is its resolved value in the demo subset.
             if target == "resolve" && args.len() == 2 && matches!(args[0], Expr::Var(ref pv) if pv == "Promise") {
                 return emit_expr(em, b, &args[1]);
@@ -3454,6 +3671,19 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 if (target == "get" || target == "Get" || target == "elementAt") && av.len() == 2 {
                     return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[recv, av[1]]));
                 }
+                if target == "insert" && av.len() == 2 {
+                    let has = b.builtin(easy_lang_ir::B::Contains, &[recv, av[1]], Ty::Bool);
+                    let appended = b.builtin(easy_lang_ir::B::Append, &[recv, av[1]], Ty::Unit);
+                    let out = b.if_else_value(has, |_| Ok(recv), |_| Ok(appended)).map_err(|e| alloc::format!("{}", e))?;
+                    if let Expr::Var(v) = &args[0] { b.define(v, out); }
+                    return Ok(out);
+                }
+                if (target == "find" || target == "find_first_of") && av.len() == 2 {
+                    return Ok(b.builtin(easy_lang_ir::B::Find, &[recv, av[1]], Ty::I64));
+                }
+                if target == "erase" && av.len() == 2 {
+                    return Ok(b.const_i64(0));
+                }
                 if (target == "size" || target == "Size" || target == "count" || target == "Count" || target == "len") && av.len() == 1 {
                     return Ok(b.coll_op(easy_lang_ir::CollOp::Len, &[recv]));
                 }
@@ -3492,6 +3722,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     }
                     return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &vals));
                 }
+            }
+            // C++ `to_string(x)` / `std::to_string(x)` -> string.
+            if (target == "to_string" || target == "to_string") && args.len() == 1 {
+                return Ok(b.builtin(easy_lang_ir::B::Str, &[av[0]], Ty::Str));
             }
             // Kotlin `Pair(a, b)` / `Triple(a, b, c)` -> 2/3-element record.
             if target == "Pair" && args.len() == 2 {
@@ -4100,14 +4334,14 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             let mut vs = Vec::new();
             for (n, x) in fs { names.push(n.clone()); vs.push(emit_expr(em, b, x)?); }
             match em.memory {
-                // ARC: a heap object with named fields and real refcount management.
-                MemoryModel::Arc => {
+                // ARC / Dynamic: a heap object with named fields.
+                MemoryModel::Arc | MemoryModel::Dynamic => {
                     let ns: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
                     let obj = b.new_obj(&ns);
                     for (n, v) in names.iter().zip(vs.iter()) { b.obj_set(obj, n, *v); }
                     obj
                 }
-                // Tracing / Dynamic / Manual / Ownership: a value record on the stack.
+                // Tracing / Manual / Ownership: a value record on the stack.
                 _ => {
                     let refs: Vec<(&str, u32)> = names.iter().map(|s| s.as_str()).zip(vs.iter().copied()).collect();
                     b.new_rec(&refs)

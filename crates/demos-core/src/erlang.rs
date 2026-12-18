@@ -66,7 +66,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
         }
         if c == '.' { out.push(Tok::Dot); i += 1; continue; }
         let two: String = b[i..core::cmp::min(i + 2, b.len())].iter().collect();
-        if matches!(two.as_str(), "->" | "==" | "!=" | "<=" | ">=" | "=/=" | "<<" | ">>" | "++") {
+        if matches!(two.as_str(), "->" | "==" | "!=" | "<=" | ">=" | "=/=" | "<<" | ">>" | "++" | "=>") {
             out.push(Tok::Op(two)); i += 2; continue;
         }
         if "+-*/<>=(),[];|:{}#!".contains(c) {
@@ -143,6 +143,7 @@ impl P {
             }
             let p = match &pat {
                 Expr::Var(v) if v == "_" => LambdaPat::Wild,
+                Expr::Str(a) if a == "_" => LambdaPat::Wild,
                 _ => LambdaPat::Lit(pat.clone()),
             };
             cases.push((p, body));
@@ -317,6 +318,55 @@ impl P {
                         if self.at_op(",") { self.i += 1; continue; }
                         break;
                     }
+                }
+                self.i = save;
+            }
+            // list pattern `[H|T] = expr` / `[H] = expr` binding: H = hd, T = tl.
+            if self.at_op("[") {
+                let save = self.i;
+                self.i += 1;
+                let mut heads: Vec<String> = Vec::new();
+                let mut tail: Option<String> = None;
+                let mut ok = true;
+                loop {
+                    match self.peek().cloned() {
+                        Some(Tok::Id(v)) => { heads.push(v); self.i += 1; }
+                        Some(Tok::Atom(a)) if a == "_" => { heads.push(String::from("_")); self.i += 1; }
+                        _ => { ok = false; break; }
+                    }
+                    if self.at_op("|") {
+                        self.i += 1;
+                        match self.bump() {
+                            Some(Tok::Id(v)) => tail = Some(v),
+                            Some(Tok::Atom(a)) if a == "_" => tail = Some(String::from("_")),
+                            _ => { ok = false; }
+                        }
+                        break;
+                    }
+                    if self.at_op(",") { self.i += 1; continue; }
+                    break;
+                }
+                if ok && self.at_op("]") && matches!(self.peek_n(1), Some(Tok::Op(o)) if o == "=") {
+                    self.i += 2;
+                    let src = self.expr()?;
+                    let mut cur = src;
+                    for (k, h) in heads.iter().enumerate() {
+                        if h != "_" {
+                            let z = Expr::Int(0);
+                            let get = Expr::Call(String::from("__tuple_get"), alloc::vec![z, cur.clone()]);
+                            out.push(Stmt::Let(h.clone(), None, get));
+                        }
+                        if k + 1 < heads.len() || tail.is_some() {
+                            let one = Expr::Int(1);
+                            let len = Expr::Call(String::from("length"), alloc::vec![cur.clone()]);
+                            cur = Expr::Call(String::from("__slice"), alloc::vec![cur.clone(), one, len]);
+                        }
+                    }
+                    if let Some(t) = tail {
+                        if t != "_" { out.push(Stmt::Let(t, None, cur)); }
+                    }
+                    if self.at_op(",") { self.i += 1; continue; }
+                    break;
                 }
                 self.i = save;
             }
@@ -548,6 +598,7 @@ impl P {
                 Ok(Expr::Int(0))
             }
             Some(Tok::Atom(a)) if a == "begin" => self.parse_begin(),
+            Some(Tok::Atom(a)) if a == "case" => { self.i -= 1; self.parse_case_expr() }
             Some(Tok::Atom(a)) if a == "fun" => {
                 // `fun(X) -> Body end` — anonymous function.
                 if self.at_op("(") {
@@ -639,6 +690,21 @@ impl P {
                 Ok(e)
             }
             Some(Tok::Op(o)) if o == "#" => {
+                // Map literal `#{K => V, ...}`.
+                if self.at_op("{") {
+                    self.i += 1;
+                    let mut kv: Vec<Expr> = Vec::new();
+                    while !self.at_op("}") && self.peek().is_some() {
+                        let k = self.expr()?;
+                        if !self.at_op("=>") { return Err("erl: expected => in map".into()); }
+                        self.i += 1;
+                        let v = self.expr()?;
+                        kv.push(k); kv.push(v);
+                        if self.at_op(",") { self.i += 1; } else { break; }
+                    }
+                    self.expect_op("}")?;
+                    return Ok(Expr::Call(String::from("__new_Map"), alloc::vec![Expr::List(kv)]));
+                }
                 let rname = match self.bump() { Some(Tok::Atom(n)) => n, _ => return Err("erl: record name".into()) };
                 if self.at_op("{") {
                     // `#rec{f = v, ...}` — ordered list of field values (declaration order + defaults).
@@ -653,6 +719,15 @@ impl P {
                     }
                     self.expect_op("}")?;
                     let decl = self.records.get(&rname).cloned().unwrap_or_default();
+                    if decl.is_empty() {
+                        // Undeclared record: build an object keyed `<rec>_<field>`.
+                        let mut call: Vec<Expr> = alloc::vec![Expr::Str(rname.clone())];
+                        for (f, v) in &given {
+                            call.push(Expr::Str(alloc::format!("{}_{}", rname, f)));
+                            call.push(v.clone());
+                        }
+                        return Ok(Expr::Call(String::from("__record_new"), call));
+                    }
                     let mut vals: Vec<Expr> = Vec::new();
                     for (f, def) in &decl {
                         let v = given.iter().find(|(n, _)| n == f).map(|(_, e)| e.clone()).unwrap_or(Expr::Int(*def));
@@ -660,9 +735,20 @@ impl P {
                     }
                     return Ok(Expr::Call(alloc::format!("__mkrec_{}", rname), vals));
                 } else if matches!(self.peek(), Some(Tok::Dot)) {
-                    // `#rec.field` — field index in the record (tuple position in the list).
+                    // `#rec.field(Rec)` — field read; `#rec.field` alone is the field index.
                     self.i += 1;
                     let f = match self.bump() { Some(Tok::Atom(n)) => n, _ => return Err("erl: field".into()) };
+                    if self.at_op("(") {
+                        self.i += 1;
+                        let rec = self.expr()?;
+                        self.expect_op(")")?;
+                        let decl = self.records.get(&rname).cloned().unwrap_or_default();
+                        if decl.is_empty() {
+                            return Ok(Expr::Field(Box::new(rec), alloc::format!("{}_{}", rname, f)));
+                        }
+                        let idx = decl.iter().position(|(n, _)| n == &f).unwrap_or(0) as i64;
+                        return Ok(Expr::Call(String::from("__getrec"), alloc::vec![rec, Expr::Int(idx)]));
+                    }
                     let decl = self.records.get(&rname).cloned().unwrap_or_default();
                     let idx = decl.iter().position(|(n, _)| n == &f).unwrap_or(0) as i64;
                     return Ok(Expr::Int(idx));

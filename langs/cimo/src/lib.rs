@@ -144,7 +144,7 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
         }).collect::<Vec<_>>().join("\n")
     };
     let toks = tokenize(&cleaned)?;
-    let mut p = P { t: toks, i: 0, cur_fields: Vec::new(), enums: Vec::new() };
+    let mut p = P { t: toks, i: 0, cur_fields: Vec::new(), cur_locals: Vec::new(), enums: Vec::new() };
     let mut ast = Ast::new().with_memory(MemoryModel::Arc); // C++ objects => ARC
     while !matches!(p.peek(), Tk::Eof) {
         // `using namespace std;` / `using std::cout;`
@@ -293,7 +293,7 @@ fn is_builtin_kw(w: &str) -> bool {
     matches!(w, "int"|"let"|"const"|"auto"|"var"|"float"|"double"|"bool"|"void"|"if"|"else"|"while"|"return"|"print"|"new"|"this"|"true"|"false"|"struct"|"class"|"template")
 }
 
-struct P { t: Vec<Tk>, i: usize, cur_fields: Vec<String>, enums: Vec<(String, i64)> }
+struct P { t: Vec<Tk>, i: usize, cur_fields: Vec<String>, cur_locals: Vec<String>, enums: Vec<(String, i64)> }
 
 impl P {
     fn peek(&self) -> &Tk { self.t.get(self.i).unwrap_or(&Tk::Eof) }
@@ -454,12 +454,38 @@ impl P {
                 continue;
             }
             let save = self.i;
+            // C++ constructor `P(int x) : x(x) {}` (name == class name, no return type).
+            if matches!(self.peek(), Tk::Id(w) if w == name.as_str()) && matches!(self.peek_n(1), Tk::Op("(")) {
+                let _ = self.ident()?;
+                let params = self.parse_params()?;
+                // initializer list `: x(x), y(y)` or `: x(x) {}`
+                let mut inits: Vec<(String, Expr)> = Vec::new();
+                if self.at_op(":") {
+                    self.i += 1;
+                    let prev_loc = core::mem::replace(&mut self.cur_locals, params.iter().map(|(n, _)| n.clone()).collect());
+                    loop {
+                        let fld = self.ident()?;
+                        self.eat_op("(")?;
+                        let val = self.expr()?;
+                        self.eat_op(")")?;
+                        inits.push((fld, val));
+                        if self.at_op(",") { self.i += 1; } else { break; }
+                    }
+                    self.cur_locals = prev_loc;
+                }
+                let body = if self.at_op("{") { self.i += 1; self.parse_block_body()? } else { self.eat_op(";")?; Vec::new() };
+                let mut body2: Vec<Stmt> = inits.into_iter().map(|(f, v)| Stmt::FieldAssign(Expr::Var(String::from("this")), f, v)).collect();
+                body2.extend(body);
+                methods.push(Func { name: String::from("__ctor"), tparams: Vec::new(), params, ret: Ty::Unit, body: body2, is_static: false, is_export: false, defaults: Vec::new() });
+                continue;
+            }
             let mt = self.ty()?;
             let mname = self.ident()?;
             if self.at_op("(") {
                 let params = self.parse_params()?;
-                self.eat_op("{")?;
-                let body = self.parse_block_body()?;
+                let prev_loc = core::mem::replace(&mut self.cur_locals, params.iter().map(|(n, _)| n.clone()).collect());
+                let body = if self.at_op("{") { self.i += 1; self.parse_block_body()? } else { self.eat_op(";")?; Vec::new() };
+                self.cur_locals = prev_loc;
                 methods.push(Func { name: mname, tparams: Vec::new(), params, ret: mt, body, is_static: false, is_export: false, defaults: Vec::new() });
             } else {
                 self.eat_op(";")?;
@@ -608,6 +634,25 @@ impl P {
                 return Ok(Stmt::Let(name, None, e));
             }
         }
+        // `std::map<K,V> m;` / `std::set<T> s;` -> dict / list (set semantics via append+contains).
+        if self.at_kw("std") && matches!(self.peek_n(1), Tk::Op("::"))
+            && matches!(self.peek_n(2), Tk::Id(w) if w == "map" || w == "set" || w == "unordered_map" || w == "unordered_set") {
+            let kind = match self.peek_n(2) { Tk::Id(k) => k.clone(), _ => String::new() };
+            self.i += 3;
+            if self.at_op("<") {
+                let mut depth = 0i32;
+                while !matches!(self.peek(), Tk::Eof) {
+                    if self.at_op("<") { depth += 1; } else if self.at_op(">") { depth -= 1; if depth == 0 { self.i += 1; break; } }
+                    self.i += 1;
+                }
+            }
+            let name = self.ident()?;
+            let e = if self.at_op("=") { self.i += 1; self.expr()? } else {
+                if kind.contains("map") { Expr::Call(String::from("__new_Map"), Vec::new()) } else { Expr::List(Vec::new()) }
+            };
+            self.eat_op(";")?;
+            return Ok(Stmt::Let(name, None, e));
+        }
         // `std::string s = "hi";`
         if self.at_kw("std") && matches!(self.peek_n(1), Tk::Op("::")) && matches!(self.peek_n(2), Tk::Id(w) if w == "string" || w == "cout") {
             if matches!(self.peek_n(2), Tk::Id(w) if w == "string") {
@@ -642,7 +687,59 @@ impl P {
                     self.i += 3; // Type name ;
                     return Ok(Stmt::Let(varname, None, Expr::Call(alloc::format!("__new_{}", ty), Vec::new())));
                 }
+                // C++ direct-init `P p(21);` -> `__new_P(21)`.
+                if matches!(self.peek_n(2), Tk::Op("(")) {
+                    let ty = tyname.clone();
+                    self.i += 3; // Type name (
+                    let mut args = Vec::new();
+                    if !self.at_op(")") {
+                        loop { args.push(self.expr()?); if self.at_op(",") { self.i += 1; } else { break; } }
+                    }
+                    self.eat_op(")")?;
+                    self.eat_op(";")?;
+                    return Ok(Stmt::Let(varname, None, Expr::Call(alloc::format!("__new_{}", ty), args)));
+                }
             }
+        }
+        // C++ `switch (x) { case v: stmts; break; default: stmts }` -> if/else chain.
+        if self.at_kw("switch") {
+            self.i += 1;
+            self.eat_op("(")?;
+            let scrut = self.expr()?;
+            self.eat_op(")")?;
+            self.eat_op("{")?;
+            let mut arms: Vec<(Option<Expr>, Vec<Stmt>)> = Vec::new();
+            while !self.at_op("}") && !matches!(self.peek(), Tk::Eof) {
+                let pat = if self.at_kw("case") {
+                    self.i += 1;
+                    let e = self.expr()?;
+                    self.eat_op(":")?;
+                    Some(e)
+                } else if self.at_kw("default") {
+                    self.i += 1;
+                    self.eat_op(":")?;
+                    None
+                } else { break };
+                let mut body: Vec<Stmt> = Vec::new();
+                while !self.at_op("}") && !self.at_kw("case") && !self.at_kw("default") && !matches!(self.peek(), Tk::Eof) {
+                    let st = self.parse_stmt()?;
+                    if matches!(st, Stmt::Break) { break; }
+                    body.push(st);
+                }
+                arms.push((pat, body));
+            }
+            self.eat_op("}")?;
+            let mut else_branch: Vec<Stmt> = Vec::new();
+            for (pat, body) in arms.into_iter().rev() {
+                match pat {
+                    None => else_branch = body,
+                    Some(p) => {
+                        let cond = Expr::Bin(BinOp::Eq, alloc::boxed::Box::new(scrut.clone()), alloc::boxed::Box::new(p));
+                        else_branch = alloc::vec![Stmt::If(cond, body, else_branch)];
+                    }
+                }
+            }
+            return Ok(Stmt::Block(else_branch));
         }
         if self.at_kw("break") { self.i += 1; self.eat_op(";")?; return Ok(Stmt::Break); }
         if self.at_kw("continue") { self.i += 1; self.eat_op(";")?; return Ok(Stmt::Continue); }
@@ -927,8 +1024,14 @@ impl P {
             Tk::Id(name) => {
                 // `ns::name` — qualified call: resolve by the unqualified name (namespaces are inlined).
                 if self.at_op("::") && matches!(self.peek_n(1), Tk::Id(_)) {
-                    self.i += 1;
-                    let n2 = self.ident()?;
+                    let mut n2 = name.clone();
+                    while self.at_op("::") && matches!(self.peek_n(1), Tk::Id(_)) {
+                        self.i += 1;
+                        n2 = self.ident()?;
+                    }
+                    if n2 == "npos" { return Ok(Expr::Int(-1)); }
+                    // `std::to_string(x)` / `to_string(x)` -> str(x)
+                    if n2 == "to_string" { return self.finish_call(String::from("to_string")); }
                     return self.finish_call(n2);
                 }
                 // Enum constant: a bare identifier declared by an earlier `enum` becomes its value.
@@ -958,11 +1061,56 @@ impl P {
                 // Implicit member access: a bare field name inside a method means `this.field`
                 // (C++ semantics), unless it is immediately called (`f(...)`) or templated.
                 if self.cur_fields.iter().any(|f| f == &name)
+                    && !self.cur_locals.iter().any(|l| l == &name)
                     && !matches!(self.peek(), Tk::Op("(") | Tk::Op("<"))
                 {
                     return Ok(Expr::Field(alloc::boxed::Box::new(Expr::Var(alloc::string::String::from("this"))), name));
                 }
                 self.finish_call(name)
+            }
+            Tk::Op("[") => {
+                // C++ lambda `[](int x) { return x * 2; }` (capture list skipped): only when the
+                // matching `]` is followed by `(` or `{`; otherwise a brace-less array literal.
+                let is_lambda = {
+                    let mut j = self.i;
+                    let mut d = 1i32;
+                    while j < self.t.len() {
+                        match &self.t[j] {
+                            Tk::Op("[") => d += 1,
+                            Tk::Op("]") => { d -= 1; if d == 0 { j += 1; break; } }
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    matches!(self.t.get(j), Some(Tk::Op("(")) | Some(Tk::Op("{")))
+                };
+                if is_lambda && self.at_op("]") {
+                    self.i += 1;
+                    let mut params: Vec<String> = Vec::new();
+                    if self.at_op("(") {
+                        self.i += 1;
+                        while !self.at_op(")") && !matches!(self.peek(), Tk::Eof) {
+                            // optional `Type name`
+                            if matches!(self.peek(), Tk::Id(_)) && matches!(self.peek_n(1), Tk::Id(_)) { self.i += 1; }
+                            params.push(self.ident()?);
+                            if self.at_op(",") { self.i += 1; } else { break; }
+                        }
+                        self.eat_op(")")?;
+                    }
+                    self.eat_op("{")?;
+                    let prev = core::mem::replace(&mut self.cur_fields, Vec::new());
+                    let body = self.parse_block_body()?;
+                    self.cur_fields = prev;
+                    return Ok(Expr::Lambda(params, body));
+                }
+                // Brace-less array literal `[10, 20, 30]`.
+                let mut xs = Vec::new();
+                while !self.at_op("]") && !matches!(self.peek(), Tk::Eof) {
+                    xs.push(self.expr()?);
+                    if self.at_op(",") { self.i += 1; } else { break; }
+                }
+                self.eat_op("]")?;
+                return Ok(Expr::List(xs));
             }
             Tk::Op("(") => { let e = self.expr()?; self.eat_op(")")?; Ok(e) }
             Tk::Op("{") => {
@@ -1041,3 +1189,4 @@ mod tests {
         }
     }
 }
+
