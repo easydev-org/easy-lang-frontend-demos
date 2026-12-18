@@ -1387,6 +1387,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
         }
         Expr::Call(n, _) => match n.as_str() {
             "__zeros" | "__mdzeros" | "listOf" | "mutableListOf" | "arrayListOf" => RecvKind::List,
+            "mapOf" | "mutableMapOf" | "hashMapOf" | "linkedMapOf" | "__new_Map" => RecvKind::Dict,
             _ => RecvKind::Unknown,
         },
         Expr::Method(_, m, _) => match m.as_str() {
@@ -1729,6 +1730,8 @@ fn emit_builtin_method(
                     if av.len() != 1 { return Ok(None); }
                     return Ok(Some(b.bin(BO::Add, recv, av[0])));
                 }
+                // String repeat/padStart/padEnd are not in the portable IR builtin set; leave to
+                // language-specific paths (not supported in the demo subset).
                 _ => return Ok(None),
             }
         }
@@ -4375,6 +4378,17 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     return Ok(b.call_extern(list, &[raw], Ty::Unit));
                 }
                 return Ok(raw);
+            }
+            // Dict properties for every target: `m.keys`, `m.values`, `m.size` / `m.count`, `m.isEmpty`.
+            if matches!(recv_kind_of(em, a), RecvKind::Dict)
+                && matches!(fname.as_str(), "keys" | "Keys" | "values" | "Values" | "size" | "Size" | "count" | "Count" | "isEmpty") {
+                let base = emit_expr(em, b, a)?;
+                match fname.as_str() {
+                    "keys" | "Keys" => return Ok(b.builtin(easy_lang_ir::B::Keys, &[base], Ty::Unit)),
+                    "values" | "Values" => return Ok(b.builtin(easy_lang_ir::B::Values, &[base], Ty::Unit)),
+                    "isEmpty" => { let n = b.coll_op(easy_lang_ir::CollOp::Len, &[base]); let z = b.const_i64(0); return Ok(b.bin(BinOp::Eq, n, z)); }
+                    _ => return Ok(b.coll_op(easy_lang_ir::CollOp::Len, &[base])),
+                }
             }
             // Dart list properties: `xs.first`, `xs.last`, `xs.isEmpty` (no parens).
             // KeyValuePair from `foreach (var kv in dict)`: kv.Key / kv.Value (and .key/.value).
