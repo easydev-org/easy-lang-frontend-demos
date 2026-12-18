@@ -279,8 +279,11 @@ struct Emitter {
     varargs: BTreeMap<u16, usize>,
     /// Classes that have a `static { ... }` block.
     static_classes: Vec<String>,
-    /// Active loop labels (innermost last) while emitting a loop body.
-    label_depth: core::cell::RefCell<Vec<String>>,
+    /// Active loop labels (innermost last) with the emitter loop-nesting depth where each was
+    /// pushed — for labeled break/continue targeting a specific enclosing loop.
+    label_depth: core::cell::RefCell<Vec<(String, usize)>>,
+    /// Current loop nesting depth while emitting loops.
+    loop_depth: core::cell::Cell<usize>,
     /// Names of abstract/interface methods (empty body) — calls on a closure variable go indirect.
     abstract_methods: alloc::collections::BTreeSet<String>,
     memory: MemoryModel,
@@ -314,6 +317,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         varargs: BTreeMap::new(),
         static_classes: ast.static_init_classes.clone(),
         label_depth: core::cell::RefCell::new(Vec::new()),
+        loop_depth: core::cell::Cell::new(0),
         abstract_methods: ast.structs.iter().flat_map(|s| s.methods.iter()).filter(|m| m.body.is_empty() && m.name != "__ctor").map(|m| m.name.clone()).collect(),
         memory: ast.memory,
         generics: ast.generics,
@@ -1345,23 +1349,28 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
         }
         Stmt::While(c, body) => {
             let cc = c.clone(); let bc = clone_stmts(body);
-            b.while_loop(
+            em.loop_depth.set(em.loop_depth.get() + 1);
+            let r = b.while_loop(
                 |bb| emit_expr(em, bb, &cc).map_err(SsaError::Msg),
                 |bb| emit_block(em, bb, &bc).map_err(SsaError::Msg),
-            ).map_err(|e| alloc::format!("{}", e))?;
+            ).map_err(|e| alloc::format!("{}", e));
+            em.loop_depth.set(em.loop_depth.get() - 1);
+            r?;
         }
         Stmt::Labeled(lbl, inner) => {
-            em.label_depth.borrow_mut().push(lbl.clone());
+            em.label_depth.borrow_mut().push((lbl.clone(), em.loop_depth.get() + 1));
             emit_stmt(em, b, inner)?;
             em.label_depth.borrow_mut().pop();
         }
         Stmt::Break => { b.break_loop().map_err(|e| alloc::format!("{}", e))?; }
         Stmt::BreakLabel(lbl) => {
-            let depth = em.label_depth.borrow().iter().rposition(|x| x == lbl).map(|p| em.label_depth.borrow().len() - p).unwrap_or(1);
+            let depth = em.label_depth.borrow().iter().rev().find(|(l, _)| l == lbl)
+                .map(|(_, d)| em.loop_depth.get() - d + 1).unwrap_or(1);
             b.break_n(depth).map_err(|e| alloc::format!("{}", e))?;
         }
         Stmt::ContinueLabel(lbl) => {
-            let depth = em.label_depth.borrow().iter().rposition(|x| x == lbl).map(|p| em.label_depth.borrow().len() - p).unwrap_or(1);
+            let depth = em.label_depth.borrow().iter().rev().find(|(l, _)| l == lbl)
+                .map(|(_, d)| em.loop_depth.get() - d + 1).unwrap_or(1);
             b.continue_n(depth).map_err(|e| alloc::format!("{}", e))?;
         }
         Stmt::Block(stmts) => { emit_block(em, b, stmts)?; }
