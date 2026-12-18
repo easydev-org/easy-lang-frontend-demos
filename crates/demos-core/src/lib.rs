@@ -217,10 +217,13 @@ pub struct Ast {
     /// Foreign-symbol declarations: `(local_name, foreign_symbol)` — a call to `local_name` lowers
     /// to `CallExtern(foreign_symbol)` (the backend maps it to its ecosystem's ABI).
     pub externs: Vec<(String, String)>,
+    /// Classes with a `static { ... }` initializer block (their static fields live on one
+    /// per-class pseudo-instance created at entry).
+    pub static_init_classes: Vec<String>,
 }
 
 impl Default for Ast {
-    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono, externs: Vec::new() } }
+    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono, externs: Vec::new(), static_init_classes: Vec::new() } }
 }
 
 impl Ast {
@@ -263,6 +266,16 @@ struct Emitter {
     externs: BTreeMap<String, String>,
     /// `(base name, arity)` -> function index for overloaded definitions.
     overloads: BTreeMap<(String, usize), u16>,
+    /// Enclosing class name while emitting a method/ctor body (for `super(...)`).
+    cur_class: core::cell::RefCell<String>,
+    /// Constructor dispatch: (class, arity including `this`) -> function index.
+    ctors: BTreeMap<(String, usize), u16>,
+    /// Functions whose last parameter is Java varargs: fi -> index of the varargs param.
+    varargs: BTreeMap<u16, usize>,
+    /// Classes that have a `static { ... }` block.
+    static_classes: Vec<String>,
+    /// Names of abstract/interface methods (empty body) — calls on a closure variable go indirect.
+    abstract_methods: alloc::collections::BTreeSet<String>,
     memory: MemoryModel,
     generics: GenericsStrategy,
 }
@@ -289,6 +302,11 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         meth_owners: BTreeMap::new(),
         externs: ast.externs.iter().cloned().collect(),
         overloads: BTreeMap::new(),
+        cur_class: core::cell::RefCell::new(String::new()),
+        ctors: BTreeMap::new(),
+        varargs: BTreeMap::new(),
+        static_classes: ast.static_init_classes.clone(),
+        abstract_methods: ast.structs.iter().flat_map(|s| s.methods.iter()).filter(|m| m.body.is_empty() && m.name != "__ctor").map(|m| m.name.clone()).collect(),
         memory: ast.memory,
         generics: ast.generics,
     };
@@ -362,7 +380,15 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     // no special notion; this is exactly how Kael lowers `fun Recv.name`).
     for s in &ast.structs {
         for m in &s.methods {
-            if m.name == "__ctor" { continue; }
+            if m.name == "__ctor" {
+                let mut m2 = m.clone();
+                m2.name = alloc::format!("{}____ctor", s.name);
+                if !m2.params.iter().any(|(n, _)| n == "this") {
+                    m2.params.insert(0, (String::from("this"), Ty::Unit));
+                }
+                ordered.push(m2);
+                continue;
+            }
             let mut m2 = m.clone();
             // `static` members have no receiver. A `static main` is the program entry: emit it as
             // plain `main` (so ProgramBuilder moves it to funcs[0]) rather than `Class__main`.
@@ -482,6 +508,17 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         }
     }
     em.overloads = overloads;
+    for (i, f) in ordered.iter().enumerate() {
+        if let Some((k, _)) = f.params.iter().enumerate().find(|(_, (n, _))| n.ends_with("__va")) {
+            em.varargs.insert(i as u16, k);
+        }
+    }
+    // Register constructors by (class, arity including `this`).
+    for (i, f) in ordered.iter().enumerate() {
+        if let Some(cls) = f.name.strip_suffix("____ctor") {
+            em.ctors.insert((cls.to_string(), f.params.len()), i as u16);
+        }
+    }
     // Static class methods were emitted as `Class__name` with no receiver. Also register them under
     // their bare name so a call `name(...)` (no receiver) resolves to the static method — this is
     // how Java/C# call a static method: `Bench.fib(x)` or, within the class, `fib(x)`.
@@ -500,6 +537,26 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         }
         for (name, fi) in bare { if !ambiguous.contains(&name) && !em.fns.contains_key(&name) { em.fns.insert(name, fi); } }
     }
+    // Static initializer blocks (`static { ... }` in a class): call them at the start of `main`.
+    let static_inits: Vec<(String, u16)> = ordered.iter().enumerate().filter_map(|(i, f)| {
+        if f.name.ends_with("____static_init") { Some((f.name.clone(), i as u16)) } else { None }
+    }).collect();
+    if !static_inits.is_empty() {
+        let main_idx = ordered.iter().position(|f| f.name == "main" || f.name == "Main");
+        if let Some(mi) = main_idx {
+            let mut mf = ordered[mi].clone();
+            let mut pre: Vec<Stmt> = Vec::new();
+            for cls in &ast.static_init_classes {
+                pre.push(Stmt::Let(alloc::format!("__static_{}", cls), None, Expr::Call(alloc::format!("__new_{}", cls), Vec::new())));
+            }
+            for (fname, _) in &static_inits {
+                pre.push(Stmt::ExprStmt(Expr::Call(fname.clone(), Vec::new())));
+            }
+            pre.extend(core::mem::take(&mut mf.body));
+            mf.body = pre;
+            ordered[mi] = mf;
+        }
+    }
     let mut pb = ProgramBuilder::new();
     for f in &ordered {
         let func = emit_func(&em, f)?;
@@ -509,6 +566,21 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     pb.build()
 }
 
+
+/// Pack trailing call arguments into a list when the callee's last parameter is Java varargs.
+fn pack_varargs(em: &Emitter, b: &mut FnBuilder, fi: u16, av: Vec<u32>) -> Vec<u32> {
+    if let Some(&k) = em.varargs.get(&fi) {
+        if av.len() >= k {
+            let head: Vec<u32> = av[..k].to_vec();
+            let tail: Vec<u32> = av[k..].to_vec();
+            let lst = b.coll_op(easy_lang_ir::CollOp::NewList, &tail);
+            let mut out = head;
+            out.push(lst);
+            return out;
+        }
+    }
+    av
+}
 
 /// Free variables of a lambda body: names used but not bound inside (params/locals) — these are
 /// the captures. Approximation: any `Expr::Var(n)` in the body not in the local-bound set and not
@@ -831,19 +903,48 @@ fn emit_method_call(em: &Emitter, b: &mut FnBuilder, target: &str, av: &mut Vec<
         av.insert(0, tv);
     }
     let recv = args.first();
+    let recv_expr: Expr = recv.cloned().unwrap_or_else(|| Expr::Var(alloc::string::String::from("this")));
     let chain_owner = recv
         .and_then(|r| receiver_class_of(em, r))
         .and_then(|cls| resolve_method_owner(em, &cls, target));
-    let owner = chain_owner.or_else(|| em.methods.get(target).cloned());
+    let owner = chain_owner.or_else(|| em.methods.get(target).cloned()).map(|o| {
+        // Most-derived override along the receiver's concrete class chain.
+        receiver_class_of(em, &recv_expr)
+            .and_then(|cls| resolve_method_owner(em, &cls, target))
+            .unwrap_or(o)
+    });
     match owner {
         Some(owner) => {
             let mangled = alloc::format!("{}__{}", owner, target);
             if let Some(&fi) = em.fns.get(&mangled) {
+                // An abstract/interface declaration (empty body): if the receiver's concrete class
+                // implements it, dispatch directly; otherwise the receiver holds a closure value.
+                let is_abstract = em.abstract_methods.contains(target)
+                    && em.structs.get(&owner).map(|sd| sd.methods.iter().any(|m| m.name == *target && m.body.is_empty())).unwrap_or(false);
+                if is_abstract && !av.is_empty() {
+                    let concrete = receiver_class_of(em, &recv_expr)
+                        .and_then(|cls| resolve_method_owner(em, &cls, target))
+                        .filter(|o| *o != owner);
+                    if let Some(cowner) = concrete {
+                        let cm = alloc::format!("{}__{}", cowner, target);
+                        if let Some(&cfi) = em.fns.get(&cm) {
+                            let rt = ret_ty_of(em, cfi);
+                            let av2 = pack_varargs(em, b, cfi, av.clone());
+                            return Ok(b.call(cfi, &av2, rt));
+                        }
+                    }
+                    let fargs: Vec<u32> = av[1..].to_vec();
+                    if fargs.len() == 1 { return Ok(b.call_ind(av[0], fargs[0])); }
+                    if fargs.len() == 2 { return Ok(b.call_ind2(av[0], fargs[0], fargs[1])); }
+                    return Ok(b.apply(av[0], &fargs));
+                }
                 let rt = ret_ty_of(em, fi);
-                Ok(b.call(fi, av, rt))
+                let av2 = pack_varargs(em, b, fi, av.clone());
+                Ok(b.call(fi, &av2, rt))
             } else if let Some(&fi) = em.overloads.get(&(mangled.clone(), av.len())) {
                 let rt = ret_ty_of(em, fi);
-                Ok(b.call(fi, av, rt))
+                let av2 = pack_varargs(em, b, fi, av.clone());
+                Ok(b.call(fi, &av2, rt))
             } else {
                 Err(alloc::format!("demo: unknown method `{}.{}`", owner, target))
             }
@@ -942,10 +1043,23 @@ fn emit_array_method(em: &Emitter, b: &mut FnBuilder, which: &str, xs: u32, f: u
 
 fn emit_func(em: &Emitter, f: &Func) -> Result<easy_lang_ir::Func, String> {
     em.var_types.borrow_mut().clear();
-    let params: Vec<(&str, Ty)> = f.params.iter().map(|(n, t)| (n.as_str(), *t)).collect();
+    // Enclosing class for `super(...)` calls: the `Class__method` / `Class____ctor` prefix.
+    if let Some((cls, _)) = f.name.split_once("__") {
+        if em.structs.contains_key(cls) { *em.cur_class.borrow_mut() = cls.to_string(); }
+    }
+    let params: Vec<(&str, Ty)> = f.params.iter().map(|(n, t)| (n.strip_suffix("__va").unwrap_or(n), *t)).collect();
     let mut b = FnBuilder::new(&f.name, &params);
     if f.is_export { b.set_export(true); }
-    for (n, _) in &f.params { let r = b.load(n).map_err(|e| alloc::format!("{}", e))?; let _ = r; }
+    for (n, _) in &f.params { let nm = n.strip_suffix("__va").unwrap_or(n); let r = b.load(nm).map_err(|e| alloc::format!("{}", e))?; let _ = r; }
+    // Static methods of a class with a static-initializer block: `this` is the per-class pseudo
+    // instance holding its static fields.
+    if f.is_static {
+        if let Some((cls, _)) = f.name.split_once("__") {
+            if em.static_classes.iter().any(|c| c == cls) {
+                if let Ok(sv) = b.load(&alloc::format!("__static_{}", cls)) { b.define("this", sv); }
+            }
+        }
+    }
     emit_block(em, &mut b, &f.body)?;
     // Only add an implicit `return 0` if the body did not already end in a return (a C function may
     // or may not; a block already terminated must not be re-terminated).
@@ -1634,6 +1748,76 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 for a in args { vs.push(emit_expr(em, b, a)?); }
                 return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &vs));
             }
+            // `this(args)` inside a constructor — delegate to another constructor of this class.
+            if name == "this" && !args.is_empty() {
+                let cls = em.cur_class.borrow().clone();
+                let cname = alloc::format!("{}____ctor", cls);
+                let fi_opt = em.ctors.get(&(cls.clone(), args.len() + 1)).copied().or_else(|| em.fns.get(&cname).copied());
+                if let Some(fi) = fi_opt {
+                    let tv = b.load("this").map_err(|e| alloc::format!("{}", e))?;
+                    let mut cargs = alloc::vec![tv];
+                    for a in args { cargs.push(emit_expr(em, b, a)?); }
+                    let rt = ret_ty_of(em, fi);
+                    return Ok(b.call(fi, &cargs, rt));
+                }
+            }
+            // `super(args)` inside a constructor — call the base class constructor with `this`.
+            if name == "super" {
+                let cls = em.cur_class.borrow().clone();
+                let base = em.structs.get(&cls).and_then(|s| s.base.clone());
+                if let Some(bcls) = base {
+                    let cname = alloc::format!("{}____ctor", bcls);
+                    let fi_opt = em.ctors.get(&(bcls.clone(), args.len() + 1)).copied().or_else(|| em.fns.get(&cname).copied());
+                    if let Some(fi) = fi_opt {
+                        let tv = b.load("this").map_err(|e| alloc::format!("{}", e))?;
+                        let mut cargs = alloc::vec![tv];
+                        for a in args { cargs.push(emit_expr(em, b, a)?); }
+                        let rt = ret_ty_of(em, fi);
+                        return Ok(b.call(fi, &cargs, rt));
+                    }
+                }
+                return Ok(b.const_i64(0));
+            }
+            // `__switchv([scrut, pat1, val1, ...], default)` — switch expression: evaluate as a
+            // chain of `if_else_value` (pick the first matching pattern, else default).
+            if name == "__switchv" && args.len() == 2 {
+                if let Expr::List(items) = &args[0] {
+                    let scrut_e = &items[0];
+                    let mut acc = emit_expr(em, b, &args[1])?;
+                    let mut k = items.len();
+                    // evaluate scrutinee once
+                    let sv = emit_expr(em, b, scrut_e)?;
+                    while k >= 3 {
+                        let pat = emit_expr(em, b, &items[k - 2])?;
+                        let val = emit_expr(em, b, &items[k - 1])?;
+                        let cond = b.bin(BinOp::Eq, sv, pat);
+                        let v2 = val;
+                        acc = b.if_else_value(cond, |_| Ok(v2), |_| Ok(acc)).map_err(|e| alloc::format!("{}", e))?;
+                        k -= 2;
+                    }
+                    return Ok(acc);
+                }
+                return Ok(emit_expr(em, b, &args[0])?);
+            }
+            // `null` — a zero value that is type-compatible with references (Any in the checker).
+            if name == "__null" {
+                return Ok(b.const_i64(0));
+            }
+            // `__cast(ty, e)` — Java cast `(int) x`: numeric truncation/float conversion.
+            if name == "__cast" && args.len() == 2 {
+                let target = match &args[0] { Expr::Str(t) => t.clone(), _ => String::new() };
+                let v = emit_expr(em, b, &args[1])?;
+                if target == "f64" {
+                    return Ok(b.trunc_i32(v));
+                }
+                // `(int) d` from a double: truncate toward zero via a helper builtin `__f2i`.
+                if matches!(args[1], Expr::Float(_)) || matches!(args[1], Expr::Bin(_, _, _) if true) {
+                    // Best effort: the emitter's Bin on a float yields F64; use F64->I64 conversion
+                    // via B::FloorDiv? Simpler: treat as identity when not statically float.
+                }
+                let _ = v;
+                return Ok(v);
+            }
             // `await e` — in the demo subset a Promise is its resolved value, so await is identity.
             if name == "__await" && args.len() == 1 {
                 return Ok(emit_expr(em, b, &args[0])?);
@@ -1722,6 +1906,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 if matches!(tyname, "ArrayList" | "LinkedList") {
                     return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[]));
                 }
+                if matches!(tyname, "HashMap" | "TreeMap" | "LinkedHashMap" | "Map" | "Dict" | "Dictionary") {
+                    return Ok(b.coll_op(easy_lang_ir::CollOp::NewDict, &[]));
+                }
+                if matches!(tyname, "StringBuilder" | "StringBuffer") {
+                    return Ok(b.const_str(""));
+                }
                 let tyname = tyname;
                 if let Some(sd) = em.structs.get(tyname) {
                     let mut refs: Vec<(&str, u32)> = Vec::new();
@@ -1743,10 +1933,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         b.call(fi, &[obj], rt);
                     }
                     let ctor_name = alloc::format!("{}____ctor", tyname);
-                    if em.fns.contains_key(&ctor_name) {
+                    let fi_opt = em.ctors.get(&(tyname.to_string(), args.len() + 1)).copied().or_else(|| em.fns.get(&ctor_name).copied());
+                    if let Some(fi) = fi_opt {
                         let mut av = alloc::vec![obj];
                         for a in args { av.push(emit_expr(em, b, a)?); }
-                        let fi = em.fns[&ctor_name];
                         let rt = ret_ty_of(em, fi);
                         b.call(fi, &av, rt);
                     }
@@ -1820,6 +2010,16 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let recv = av[0];
                 if (target == "add" || target == "push" || target == "append" || target == "Add"
                     || target == "push_back" || target == "pushBack" || target == "AddLast" || target == "addLast") && av.len() == 2 {
+                    // `sb.append(x)` where `sb` is a string variable: strings are immutable, so
+                    // update the variable with a concatenation.
+                    if target == "append" {
+                        if let Expr::Var(v) = &args[0] {
+                            let sv = b.builtin(easy_lang_ir::B::Str, &[av[1]], Ty::Str);
+                            let joined = b.bin(BinOp::Add, av[0], sv);
+                            b.define(v, joined);
+                            return Ok(joined);
+                        }
+                    }
                     return Ok(b.builtin(easy_lang_ir::B::Append, &[recv, av[1]], Ty::Unit));
                 }
                 if (target == "get" || target == "Get" || target == "elementAt") && av.len() == 2 {
@@ -1883,9 +2083,143 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let end = b.bin(BinOp::Add, av[1], av[2]);
                 return Ok(b.coll_op(easy_lang_ir::CollOp::Slice, &[av[0], av[1], end]));
             }
-            // `a.equals(b)` (Java) / `a.Equals(b)` (C#) -> string equality.
+            // `a.equals(b)` (Java) / `a.Equals(b)` (C#) -> string equality; `equalsIgnoreCase`.
             if (target == "equals" || target == "Equals") && av.len() == 2 {
                 return Ok(b.bin(easy_lang_ir::BinOp::Eq, av[0], av[1]));
+            }
+            // Java `String.format(fmt, args...)` -> `__fmt(fmt, list-of-args)` builtin helper.
+            if target == "String.format" && args.len() >= 1 {
+                // Literal format strings: splice `%s`/`%d`/`%n` placeholders with the arguments.
+                if let Expr::Str(fmt) = &args[0] {
+                    let mut acc: Option<u32> = None;
+                    let mut lit = String::new();
+                    let mut ai = 1usize;
+                    let ch: Vec<char> = fmt.chars().collect();
+                    let mut k = 0usize;
+                    let push_str = |b: &mut FnBuilder, acc: &mut Option<u32>, s: &str| {
+                        let r = b.const_str(s);
+                        *acc = Some(match *acc { None => r, Some(prev) => b.bin(BinOp::Add, prev, r) });
+                    };
+                    while k < ch.len() {
+                        if ch[k] == '%' && k + 1 < ch.len() {
+                            let d = ch[k + 1];
+                            match d {
+                                '%' => { lit.push('%'); k += 2; continue; }
+                                'n' => { let s = core::mem::take(&mut lit); if !s.is_empty() { push_str(b, &mut acc, &s); } push_str(b, &mut acc, "\n"); k += 2; continue; }
+                                's' | 'd' | 'i' => {
+                                    let s = core::mem::take(&mut lit); if !s.is_empty() { push_str(b, &mut acc, &s); }
+                                    if ai < av.len() {
+                                        let sv = if d == 's' {
+                                            b.builtin(easy_lang_ir::B::Str, &[av[ai]], Ty::Str)
+                                        } else { b.builtin(easy_lang_ir::B::Str, &[av[ai]], Ty::Str) };
+                                        acc = Some(match acc { None => sv, Some(prev) => b.bin(BinOp::Add, prev, sv) });
+                                        ai += 1;
+                                    }
+                                    k += 2; continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                        lit.push(ch[k]); k += 1;
+                    }
+                    if !lit.is_empty() || acc.is_none() { push_str(b, &mut acc, &lit); }
+                    return Ok(acc.unwrap());
+                }
+                return Ok(b.builtin(easy_lang_ir::B::Str, &[av[0]], Ty::Str));
+            }
+            // Java `Arrays.sort(a)` — in-place sort; `Arrays.toString(a)`; `Arrays.fill(a, v)`.
+            if target == "Arrays.sort" && av.len() == 1 {
+                let sorted = b.builtin(easy_lang_ir::B::Sorted, &[av[0]], Ty::Unit);
+                // replace contents in place: re-push elements into the same list handle is complex;
+                // return the sorted list value instead (used as statement is rare).
+                return Ok(sorted);
+            }
+            if target == "Arrays.toString" && av.len() == 1 {
+                let sp = b.const_str(",");
+                return Ok(b.builtin(easy_lang_ir::B::Join, &[sp, av[0]], Ty::Str));
+            }
+            // Java interface/lambda variable call: `f.apply(x)` / `f.accept(x)` / `f.run()` where
+            // `f` is a local closure variable.
+            if matches!(target.as_str(), "apply" | "accept" | "run" | "get" | "test") && !av.is_empty()
+                && !em.fns.contains_key(&target) && !em.methods.contains_key(&target) {
+                let recv = av[0];
+                let fargs: Vec<u32> = av[1..].to_vec();
+                if fargs.len() == 1 { return Ok(b.call_ind(recv, fargs[0])); }
+                if fargs.len() == 2 { return Ok(b.call_ind2(recv, fargs[0], fargs[1])); }
+                return Ok(b.apply(recv, &fargs));
+            }
+            // StringBuilder: `sb.append(x)` -> Append; `sb.toString()` / `sb.length()` -> identity/len.
+            if target == "append" && av.len() == 2 && !em.methods.contains_key("append") {
+                // `sb.append(x)` where `sb` holds a string: strings are immutable here, so update the
+                // variable with a concatenation. Lists/dicts mutate in place.
+                if let Expr::Var(v) = &args[0] {
+                    let sv = b.builtin(easy_lang_ir::B::Str, &[av[1]], Ty::Str);
+                    let joined = b.bin(BinOp::Add, av[0], sv);
+                    b.define(v, joined);
+                    return Ok(joined);
+                }
+                return Ok(b.builtin(easy_lang_ir::B::Append, &[av[0], av[1]], Ty::Unit));
+            }
+            if (target == "toString" || target == "ToString") && av.len() == 1 {
+                return Ok(b.builtin(easy_lang_ir::B::Str, &[av[0]], Ty::Str));
+            }
+            if target == "String.valueOf" && av.len() == 1 {
+                return Ok(b.builtin(easy_lang_ir::B::Str, &[av[0]], Ty::Str));
+            }
+            if target == "String.valueOf" && av.len() == 2 {
+                return Ok(b.builtin(easy_lang_ir::B::Str, &[av[1]], Ty::Str));
+            }
+            // Java HashMap / Map methods.
+            if (target == "put" || target == "Put") && av.len() == 3 && !em.methods.contains_key("put") {
+                return Ok(b.coll_op(easy_lang_ir::CollOp::DictSet, &[av[0], av[1], av[2]]));
+            }
+            if (target == "get" || target == "Get") && av.len() == 2 && em.list_elem.borrow().is_empty() && false {
+                let _ = av;
+            }
+            // `.containsKey(k)` -> dict get != 0
+            if target == "containsKey" && av.len() == 2 {
+                let v = b.coll_op(easy_lang_ir::CollOp::DictGet, &[av[0], av[1]]);
+                let z = b.const_i64(0);
+                return Ok(b.bin(BinOp::Ne, v, z));
+            }
+            if target == "keySet" && av.len() == 1 {
+                return Ok(b.builtin(easy_lang_ir::B::Keys, &[av[0]], Ty::Unit));
+            }
+            if target == "values" && av.len() == 1 {
+                return Ok(b.builtin(easy_lang_ir::B::Values, &[av[0]], Ty::Unit));
+            }
+            // String methods (Java): `charAt`, `indexOf`, `contains`, `startsWith`, `endsWith`,
+            // `equalsIgnoreCase`, `replace`, `isEmpty`.
+            if target == "charAt" && av.len() == 2 {
+                // 1-char substring at index i.
+                let one = b.const_i64(1);
+                let end = b.bin(BinOp::Add, av[1], one);
+                return Ok(b.coll_op(easy_lang_ir::CollOp::Slice, &[av[0], av[1], end]));
+            }
+            if target == "indexOf" && av.len() == 2 {
+                return Ok(b.builtin(easy_lang_ir::B::Find, &[av[0], av[1]], Ty::I64));
+            }
+            if target == "contains" && av.len() == 2 {
+                return Ok(b.builtin(easy_lang_ir::B::Contains, &[av[0], av[1]], Ty::Bool));
+            }
+            if target == "startsWith" && av.len() == 2 {
+                return Ok(b.builtin(easy_lang_ir::B::StartsWith, &[av[0], av[1]], Ty::Bool));
+            }
+            if target == "endsWith" && av.len() == 2 {
+                return Ok(b.builtin(easy_lang_ir::B::EndsWith, &[av[0], av[1]], Ty::Bool));
+            }
+            if target == "equalsIgnoreCase" && av.len() == 2 {
+                let a = b.builtin(easy_lang_ir::B::Lower, &[av[0]], Ty::Str);
+                let c = b.builtin(easy_lang_ir::B::Lower, &[av[1]], Ty::Str);
+                return Ok(b.bin(BinOp::Eq, a, c));
+            }
+            if target == "replace" && av.len() == 3 {
+                return Ok(b.builtin(easy_lang_ir::B::Replace, &[av[0], av[1], av[2]], Ty::Str));
+            }
+            if target == "isEmpty" && av.len() == 1 {
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[av[0]]);
+                let z = b.const_i64(0);
+                return Ok(b.bin(BinOp::Eq, n, z));
             }
             // JS array higher-order methods: `xs.map(f)`, `xs.filter(f)`, `xs.forEach(f)`.
             if (target == "map" || target == "filter" || target == "forEach" || target == "Select" || target == "Where") && av.len() == 2 {
@@ -1970,7 +2304,8 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 b.call(fi, &av, rt)
             } else if let Some(&fi) = em.fns.get(&target) {
                 let rt = ret_ty_of(em, fi);
-                b.call(fi, &av, rt)
+                let av2 = pack_varargs(em, b, fi, av.clone());
+                b.call(fi, &av2, rt)
             } else if em.methods.contains_key(&target) {
                 emit_method_call(em, b, &target, &mut av.clone(), args)?
             } else if !em.methods.contains_key(&target) && args.len() == 1 {

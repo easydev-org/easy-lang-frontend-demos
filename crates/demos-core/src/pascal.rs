@@ -638,5 +638,6 @@ pub fn parse(src: &str, print: &'static str) -> Result<Ast, String> {
         types: crate::TypeStrategy::WeakStatic,
         generics: crate::GenericsStrategy::Mono,
         externs: Vec::new(),
+        static_init_classes: Vec::new(),
     })
 }

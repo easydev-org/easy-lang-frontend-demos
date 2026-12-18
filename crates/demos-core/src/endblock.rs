@@ -642,6 +642,7 @@ pub fn parse(src: &str, d: &'static Dialect) -> Result<Ast, String> {
         types: crate::TypeStrategy::Dynamic,
         generics: crate::GenericsStrategy::DynamicMap,
         externs: Vec::new(),
+        static_init_classes: Vec::new(),
     })
 }
 

@@ -389,5 +389,6 @@ pub fn parse(src: &str, print_name: &'static str, clojure: bool) -> Result<Ast, 
         types: crate::TypeStrategy::Dynamic,
         generics: crate::GenericsStrategy::DynamicMap,
         externs: Vec::new(),
+        static_init_classes: Vec::new(),
     })
 }

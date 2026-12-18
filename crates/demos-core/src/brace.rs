@@ -25,7 +25,8 @@ fn type_of_keyword(w: &str) -> Option<Ty> {
         "i64"|"long"|"uint"|"byte"|"short"|"isize"|"usize"|"num"|"number" => Ty::I64,
         "float"|"double"|"f32"|"f64"|"real"|"Float"|"Double" => Ty::F64,
         "bool"|"boolean"|"Bool" => Ty::Bool,
-        "str"|"string"|"String"|"char" => Ty::Str,
+        "str"|"string"|"String" => Ty::Str,
+        "char" => Ty::I32,
         _ => return None,
     })
 }
@@ -150,7 +151,14 @@ fn tokenize(src: &str) -> Result<Vec<Tk>, String> {
                 i += 1;
             }
             i += 1;
-            out.push(Tk::Str(s));
+            if quote == b'\'' {
+                // Single-quoted literal: char code point in static languages, plain string in
+                // dynamic languages (JS/Python). Encode both for the parser to choose.
+                let cp = s.chars().next().unwrap_or('\0') as i64;
+                out.push(Tk::Str(alloc::format!("#c{}\u{1}{}", cp, s)));
+            } else {
+                out.push(Tk::Str(s));
+            }
             continue;
         }
         // Three-character JavaScript operators: `===` / `!==` are strict equality (same codegen
@@ -190,7 +198,7 @@ fn tokenize(src: &str) -> Result<Vec<Tk>, String> {
 /// Parse `src` with the given surface `Syntax` into a `demos_core::Ast`.
 pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
     let toks = tokenize(src)?;
-    let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false, no_brace_lit: false, cur_fields: Vec::new() };
+    let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false, no_brace_lit: false, cur_fields: Vec::new(), cur_locals: Vec::new(), enums: Vec::new(), cur_class: String::new(), static_fields: Vec::new() };
     let mut ast = Ast::new().with_memory(syn.memory).with_types(syn.types).with_generics(syn.generics);
     while !matches!(p.peek(), Tk::Eof) {
         // C# `using ...;` directive — skip the statement (names resolve by qualified name at emit).
@@ -268,6 +276,18 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
             ast.structs.push(p.parse_kotlin_data_class()?);
             continue;
         }
+        // Java enum: `enum Color { RED, GREEN; int code() { ... } }` — parsed as a struct with an
+        // `ord` field; constants become instances (`__new_Color(idx)`), `ordinal()` yields ord.
+        if p.at_kw("enum") && matches!(p.peek_n(1), Tk::Id(_)) {
+            ast.structs.push(p.parse_java_enum()?);
+            continue;
+        }
+        // Java record: `record P(int x, int y) { int sum() { return x + y; } }` — fields +
+        // canonical constructor + accessor methods.
+        if p.at_kw("record") && matches!(p.peek_n(1), Tk::Id(_)) && matches!(p.peek_n(2), Tk::Op("(")) {
+            ast.structs.push(p.parse_java_record()?);
+            continue;
+        }
         if p.at_kw("interface") { ast.structs.push(p.parse_class()?); }
         else if syn.class_keyword != "" && p.at_kw(syn.class_keyword) { ast.structs.push(p.parse_class()?); }
         else {
@@ -276,6 +296,14 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
             ast.funcs.push(f);
         }
     }
+    // Static field / initializer lowering: each class with `static { ... }` becomes a one-instance
+    // pseudo-object created once at entry; static field reads/writes inside static methods and
+    // `__static_init` are rewritten to that instance's fields (via a global `__staticinit_<Class>`
+    // variable in the emitter).
+    ast.static_init_classes = p.static_fields.iter().filter(|(c, _)| {
+        ast.structs.iter().any(|s| &s.name == c && s.methods.iter().any(|m| m.name == "__static_init"))
+    }).map(|(c, _)| c.clone()).collect();
+    ast.static_init_classes.sort(); ast.static_init_classes.dedup();
     Ok(ast)
 }
 
@@ -287,7 +315,17 @@ fn is_type_keyword(w: &str) -> bool {
         "int" | "long" | "short" | "byte" | "char" | "i8" | "i16" | "i32" | "i64" | "u8" | "u16"
         | "u32" | "u64" | "uint" | "usize" | "isize" | "float" | "double" | "f32" | "f64"
         | "bool" | "boolean" | "Boolean" | "real" | "number" | "num" | "Integer" | "Int"
-        | "String" | "string" | "str" | "void" | "unit" | "any" | "number")
+        | "String" | "string" | "str" | "void" | "unit" | "any" | "number" | "Object" | "var" | "T")
+}
+
+fn collect_let_names(s: &Stmt, out: &mut Vec<String>) {
+    match s {
+        Stmt::Let(n, _, _) | Stmt::ForEach(n, _, _) => { if !out.iter().any(|x| x == n) { out.push(n.clone()); } }
+        Stmt::Block(b) => for x in b { collect_let_names(x, out); },
+        Stmt::If(_, t, e) => { for x in t { collect_let_names(x, out); } for x in e { collect_let_names(x, out); } }
+        Stmt::While(_, b) => for x in b { collect_let_names(x, out); },
+        _ => {}
+    }
 }
 
 fn expr_path(e: &Expr) -> alloc::string::String {
@@ -298,7 +336,7 @@ fn expr_path(e: &Expr) -> alloc::string::String {
     }
 }
 
-struct P { t: Vec<Tk>, i: usize, syn: Syntax, in_method: bool, no_brace_lit: bool, cur_fields: Vec<String> }
+struct P { t: Vec<Tk>, i: usize, syn: Syntax, in_method: bool, no_brace_lit: bool, cur_fields: Vec<String>, cur_locals: Vec<String>, enums: Vec<(String, Vec<String>)>, cur_class: String, static_fields: Vec<(String, String)> }
 
 impl P {
     fn peek(&self) -> &Tk { self.t.get(self.i).unwrap_or(&Tk::Eof) }
@@ -322,7 +360,8 @@ impl P {
                 "int"|"i64"|"long"|"i32"|"uint"|"number"|"num"|"Integer"|"Int"|"i"|"isize"|"usize"|"byte"|"short" | "let" => Ty::I64,
                 "float"|"double"|"f64"|"f32"|"real"|"Float"|"Double" => Ty::F64,
                 "bool"|"boolean"|"Bool" => Ty::Bool,
-                "str"|"string"|"String"|"char" => Ty::Str,
+                "str"|"string"|"String" => Ty::Str,
+        "char" => Ty::I32,
                 "void"|"unit"|"()" => Ty::Unit,
                 _ => Ty::I64, // user type / type param / unknown -> i64 handle
             }),
@@ -364,11 +403,26 @@ impl P {
             if let Some(rp) = recv_param { p.insert(0, rp); }
             params = p; ret = r;
         } else {
+            // Generic method type parameters: `<T> T id(T x)` / `<T, U> ...` — erased, but the
+            // list must be skipped before the return type.
+            if self.at_op("<") {
+                let mut depth = 0i32;
+                while !matches!(self.peek(), Tk::Eof) {
+                    if self.at_op("<") { depth += 1; }
+                    else if self.at_op(">") { depth -= 1; if depth == 0 { self.i += 1; break; } }
+                    self.i += 1;
+                }
+            }
             // C-style: optional return type, then name, then params.
             let rt = if matches!(self.peek(), Tk::Id(_)) && matches!(self.peek_n(1), Tk::Id(_)) { Some(self.ty()?) } else { None };
             name = self.ident()?;
             let (p, r) = self.parse_sig()?;
             params = p; ret = rt.unwrap_or(r);
+        }
+        // Java `throws A, B` clause: skip the exception type list.
+        if self.at_kw("throws") {
+            self.i += 1;
+            while matches!(self.peek(), Tk::Id(_)) || self.at_op(",") || self.at_op(".") { self.i += 1; }
         }
         // Scala allows `def f(x): T = { body }` — an `=` before the block.
         if self.at_op("=") { self.i += 1; }
@@ -397,6 +451,14 @@ impl P {
                 // `name: Type` or `Type name` or bare `name`
                 let save = self.i;
                 let first = self.ident()?;
+                // Java varargs `int... xs` / `String... args`: the parameter becomes a list, marked
+                // with a `__va` suffix so call sites pack the trailing arguments into a list.
+                if is_type_keyword(&first) && (self.at_op("...") || (self.at_op("..") && matches!(self.peek_n(1), Tk::Op(".")))) {
+                    if self.at_op("...") { self.i += 1; } else { self.i += 2; }
+                    let n = self.ident()?;
+                    ps.push((alloc::format!("{}__va", n), Ty::Unit));
+                    if self.at_op(",") { self.i += 1; continue; } else { break; }
+                }
                 // `int[]` array type: a type keyword followed by `[` means this is `Type[] name`.
                 if is_type_keyword(&first) && self.at_op("[") {
                     let mut t = Ty::I64;
@@ -444,6 +506,9 @@ impl P {
             }
             t
         } else { Ty::Unit };
+        for (n, _) in &ps {
+            if !self.cur_locals.iter().any(|l| l == n) { self.cur_locals.push(n.clone()); }
+        }
         Ok((ps, ret))
     }
 
@@ -523,6 +588,8 @@ impl P {
     fn parse_class(&mut self) -> Result<StructDecl, String> {
         self.i += 1;
         let name = self.ident()?;
+        let prev_class = core::mem::replace(&mut self.cur_class, name.clone());
+        let _ = &prev_class;
         // Generic class declaration `class Box<T, U> { ... }` — skip the type parameter list.
         let mut tparams: Vec<String> = Vec::new();
         if self.at_op("<") {
@@ -594,6 +661,16 @@ impl P {
             }
             if self.at_op(";") { self.i += 1; continue; }
             if self.at_op("}") { break; }
+            // Java static initializer block: `static { v = 42; }` — emitted as a static method
+            // `__static_init` that the entry function calls before user code.
+            if is_static && self.at_op("{") {
+                self.i += 1;
+                let prev_cf = core::mem::replace(&mut self.cur_fields, fields.iter().map(|(n, _t): &(String, Ty)| n.clone()).collect());
+                let body = self.parse_block_body()?;
+                self.cur_fields = prev_cf;
+                methods.push(Func { name: String::from("__static_init"), tparams: Vec::new(), params: Vec::new(), ret: Ty::Unit, body, is_static: true, is_export: false });
+                continue;
+            }
             // C# property: `Type Name { get { ... } set { ... } }` — expose as a field plus
             // synthetic `get_Name`/`set_Name` methods and rewrite uses to them.
             {
@@ -692,6 +769,15 @@ impl P {
             }
             // member: Type name ( `(` => method, else field )
             let save = self.i;
+            // Generic method type params: `<T> T f(T x)` inside a class — skipped (erased).
+            if self.at_op("<") {
+                let mut depth = 0i32;
+                while !matches!(self.peek(), Tk::Eof) {
+                    if self.at_op("<") { depth += 1; }
+                    else if self.at_op(">") { depth -= 1; if depth == 0 { self.i += 1; break; } }
+                    self.i += 1;
+                }
+            }
             let mt = self.ty()?;
             // Generic return/field type in a member: `Task<int> f()`, `List<String> xs;`
             if self.at_op("<") {
@@ -708,6 +794,11 @@ impl P {
             let mname = self.ident()?;
             if self.at_op("(") {
                 let (params, ret) = self.parse_sig()?;
+                // Java `throws A, B` on a member method.
+                if self.at_kw("throws") {
+                    self.i += 1;
+                    while matches!(self.peek(), Tk::Id(_)) || self.at_op(",") || self.at_op(".") { self.i += 1; }
+                }
                 // Scala member methods: `def f(x): T = { body }` — consume a `=` before `{`.
                 if self.at_op("=") { self.i += 1; }
                 // Abstract declaration (interface): `Type a();` / `fun a(): T` with no body.
@@ -718,7 +809,10 @@ impl P {
                 }
                 self.eat_op("{")?;
                 self.in_method = true;
+                self.cur_locals.clear();
+                let prev_cf = core::mem::replace(&mut self.cur_fields, fields.iter().map(|(n, _t): &(String, Ty)| n.clone()).collect());
                 let mut body = self.parse_block_body()?;
+                self.cur_fields = prev_cf;
                 self.in_method = false;
                 // Groovy/Scala: a member method's trailing expression is its return value.
                 if self.syn.implicit_return && matches!(body.last(), Some(Stmt::ExprStmt(_))) {
@@ -726,7 +820,8 @@ impl P {
                 }
                 methods.push(Func { name: mname, tparams: Vec::new(), params, ret: if ret == Ty::Unit { mt } else { ret }, body, is_static, is_export: false });
             } else {
-                fields.push((mname, mt));
+                fields.push((mname.clone(), mt));
+                if is_static { self.static_fields.push((name.clone(), mname.clone())); }
                 if self.at_op(";") { self.i += 1; }
                 let _ = save;
             }
@@ -742,16 +837,104 @@ impl P {
             methods.push(Func { name: String::from("__fieldinit"), tparams: Vec::new(), params: Vec::new(), ret: Ty::Unit, body, is_static: false, is_export: false });
         }
         // Generic field types (`T v;`): a field declared with a type parameter is a value slot.
+        self.cur_class = prev_class;
         Ok(StructDecl { name, tparams, base, ifaces, fields, methods })
     }
 
-    fn parse_block_as_stmts(&mut self) -> Result<Vec<Stmt>, String> {
+    /// Java `record P(int x, int y) { ... }`.
+    fn parse_java_record(&mut self) -> Result<StructDecl, String> {
+        self.i += 1; // record
+        let name = self.ident()?;
+        self.eat_op("(")?;
+        let mut fields: Vec<(String, Ty)> = Vec::new();
+        let mut assigns: Vec<Stmt> = Vec::new();
+        while !self.at_op(")") && !matches!(self.peek(), Tk::Eof) {
+            let t = self.ty()?;
+            let fname = self.ident()?;
+            fields.push((fname.clone(), t));
+            assigns.push(Stmt::FieldAssign(Expr::Var(String::from("this")), fname.clone(), Expr::Var(fname.clone())));
+            if self.at_op(",") { self.i += 1; } else { break; }
+        }
+        self.eat_op(")")?;
+        let mut methods: Vec<Func> = Vec::new();
+        let ctor_params: Vec<(String, Ty)> = fields.clone();
+        methods.push(Func { name: String::from("__ctor"), tparams: Vec::new(), params: ctor_params, ret: Ty::Unit, body: assigns, is_static: false, is_export: false });
+        // Accessor methods: `int x() { return this.x; }`.
+        for (fname, t) in &fields {
+            let body = alloc::vec![Stmt::Return(Expr::Field(Box::new(Expr::Var(String::from("this"))), fname.clone()))];
+            methods.push(Func { name: fname.clone(), tparams: Vec::new(), params: Vec::new(), ret: *t, body, is_static: false, is_export: false });
+        }
+        let prev = core::mem::replace(&mut self.cur_fields, fields.iter().map(|(n, _)| n.clone()).collect());
+        if self.at_op("{") {
+            self.i += 1;
+            while !self.at_op("}") && !matches!(self.peek(), Tk::Eof) {
+                while self.at_kw("public") || self.at_kw("private") || self.at_kw("protected") || self.at_kw("static") || self.at_kw("final") { self.i += 1; }
+                let rt = self.ty()?;
+                let mname = self.ident()?;
+                let (params, _r) = self.parse_sig()?;
+                let body = self.parse_block_as_stmts()?;
+                methods.push(Func { name: mname, tparams: Vec::new(), params, ret: rt, body, is_static: false, is_export: false });
+            }
+            self.eat_op("}")?;
+        }
+        self.cur_locals.clear();
+        self.cur_fields = prev;
+        Ok(StructDecl { name, tparams: Vec::new(), base: None, ifaces: Vec::new(), fields, methods })
+    }
+
+    /// Java `enum Color { RED, GREEN; int code() { ... } }`.
+    fn parse_java_enum(&mut self) -> Result<StructDecl, String> {
+        self.i += 1; // enum
+        let name = self.ident()?;
         self.eat_op("{")?;
+        let mut consts: Vec<String> = Vec::new();
+        while !self.at_op(";") && !self.at_op("}") && !matches!(self.peek(), Tk::Eof) {
+            if let Tk::Id(c) = self.peek().clone() {
+                consts.push(c);
+                self.i += 1;
+                if self.at_op("(") { let mut d = 0i32; while !matches!(self.peek(), Tk::Eof) { if self.at_op("(") { d += 1; } else if self.at_op(")") { d -= 1; if d == 0 { self.i += 1; break; } } self.i += 1; } }
+            }
+            if self.at_op(",") { self.i += 1; } else { break; }
+        }
+        let fields = alloc::vec![(String::from("ord"), Ty::I64)];
+        let mut methods: Vec<Func> = Vec::new();
+        let mut ctor_body = alloc::vec![Stmt::FieldAssign(Expr::Var(String::from("this")), String::from("ord"), Expr::Var(String::from("ord")))];
+        let _ = &mut ctor_body;
+        methods.push(Func { name: String::from("__ctor"), tparams: Vec::new(), params: alloc::vec![(String::from("ord"), Ty::I64)], ret: Ty::Unit, body: ctor_body, is_static: false, is_export: false });
+        methods.push(Func { name: String::from("ordinal"), tparams: Vec::new(), params: Vec::new(), ret: Ty::I64, body: alloc::vec![Stmt::Return(Expr::Field(Box::new(Expr::Var(String::from("this"))), String::from("ord")))], is_static: false, is_export: false });
+        if self.at_op(";") { self.i += 1; }
+        let prev = core::mem::replace(&mut self.cur_fields, fields.iter().map(|(n, _)| n.clone()).collect());
+        while !self.at_op("}") && !matches!(self.peek(), Tk::Eof) {
+            while self.at_kw("public") || self.at_kw("private") || self.at_kw("protected") || self.at_kw("static") || self.at_kw("final") || self.at_kw("abstract") { self.i += 1; }
+            if self.at_op(";") { self.i += 1; continue; }
+            let rt = self.ty()?;
+            let mname = self.ident()?;
+            let (params, _r) = self.parse_sig()?;
+            let body = if self.at_op("{") { let b = self.parse_block_as_stmts()?; b } else { if self.at_op(";") { self.i += 1; } Vec::new() };
+            methods.push(Func { name: mname, tparams: Vec::new(), params, ret: rt, body, is_static: false, is_export: false });
+        }
+        self.eat_op("}")?;
+        self.cur_locals.clear();
+        self.cur_fields = prev;
+        self.enums.push((name.clone(), consts));
+        Ok(StructDecl { name, tparams: Vec::new(), base: None, ifaces: Vec::new(), fields, methods })
+    }
+
+    fn parse_block_as_stmts(&mut self) -> Result<Vec<Stmt>, String> {
+        // Java/C allow a single unbraced statement as a control-flow body: `for (...) s += x;`.
+        if !self.at_op("{") {
+            return Ok(alloc::vec![self.parse_stmt()?]);
+        }
+        self.i += 1;
         self.parse_block_body()
     }
     fn parse_block_body(&mut self) -> Result<Vec<Stmt>, String> {
         let mut out = Vec::new();
-        while !self.at_op("}") && !matches!(self.peek(), Tk::Eof) { out.push(self.parse_stmt()?); }
+        while !self.at_op("}") && !matches!(self.peek(), Tk::Eof) {
+            let st = self.parse_stmt()?;
+            collect_let_names(&st, &mut self.cur_locals);
+            out.push(st);
+        }
         self.eat_op("}")?;
         Ok(out)
     }
@@ -883,6 +1066,17 @@ impl P {
             if self.at_op("{") {
                 let then = self.parse_block_as_stmts()?;
                 let els = if self.at_kw("else") { self.i += 1; if self.at_kw("if") { alloc::vec![self.parse_stmt()?] } else { self.parse_block_as_stmts()? } } else { Vec::new() };
+                return Ok(Stmt::If(c, then, els));
+            }
+            // `if (c) <single statement>` — Java/C allow an unbraced statement body when it starts
+            // with a statement keyword (`break`, `continue`, `return`, `throw`, `if`, ...).
+            if matches!(self.peek(), Tk::Id(w) if matches!(w.as_str(), "break" | "continue" | "return" | "throw" | "if" | "for" | "while"))
+                || self.at_op(";") {
+                let then = alloc::vec![self.parse_stmt()?];
+                let els = if self.at_kw("else") {
+                    self.i += 1;
+                    if self.at_kw("if") { alloc::vec![self.parse_stmt()?] } else { self.parse_block_as_stmts()? }
+                } else { Vec::new() };
                 return Ok(Stmt::If(c, then, els));
             }
             // Value-form `if (c) a else b` as a statement -> return the selected value.
@@ -1153,12 +1347,19 @@ impl P {
             self.eat_op("(")?;
             return self.parse_foreach_header();
         }
+        // C-style `for (;;)` — an empty header means `for (; true; )`.
+        if self.at_op(";") && matches!(self.peek_n(1), Tk::Op(";")) {
+            self.i += 2;
+            if self.at_op(")") { self.i += 1; }
+            let body = self.parse_block_as_stmts()?;
+            return Ok(Stmt::While(Expr::Bool(true), body));
+        }
         self.eat_op("(")?;
         // init is a declaration/assignment or empty; it must NOT consume the ';' separator.
         let init = if self.at_op(";") {
             Stmt::ExprStmt(Expr::Int(0))
         } else if let Some(w) = matches!(self.peek(), Tk::Id(_)).then(|| if let Tk::Id(w)=self.peek().clone(){Some(w)}else{None}).flatten() {
-            if self.syn.is_decl_kw(&w) || matches!(w.as_str(), "int"|"let"|"var"|"const"|"bool"|"long"|"double"|"float") {
+            if self.syn.is_decl_kw(&w) || matches!(w.as_str(), "int"|"let"|"var"|"const"|"bool"|"long"|"double"|"float"|"char"|"String"|"boolean") {
                 self.parse_decl_stmt_nosemi()?
             } else if matches!(self.peek_n(1), Tk::Op("=") | Tk::Op(":=")) {
                 self.parse_assign_nosemi()?
@@ -1569,6 +1770,22 @@ impl P {
         Ok(l)
     }
     fn unary(&mut self) -> Result<Expr, String> {
+        // Java/C cast: `(int) x`, `(double) x`, `(char) x`, `(Object) x` — a parenthesised type
+        // keyword immediately followed by an operand is a cast (the emitter sees `__cast`).
+        if self.at_op("(") {
+            if let Tk::Id(w) = self.peek_n(1).clone() {
+                if is_type_keyword(&w) && matches!(self.peek_n(2), Tk::Op(")")) {
+                    self.i += 3;
+                    let inner = self.unary()?;
+                    let ty = match w.as_str() {
+                        "int" | "char" | "short" | "byte" => "i64",
+                        "double" | "float" => "f64",
+                        _ => "any",
+                    };
+                    return Ok(Expr::Call(alloc::string::String::from("__cast"), alloc::vec![Expr::Str(ty.to_string()), inner]));
+                }
+            }
+        }
         if self.at_kw("await") { self.i += 1; if let Some(e) = self.try_lambda()? { return Ok(e); } return Ok(Expr::Call(alloc::string::String::from("__await"), alloc::vec![self.unary()?])); }
         if self.at_op("-") { self.i += 1; return Ok(Expr::Neg(Box::new(self.unary()?))); }
         if self.at_op("!") || self.at_kw("not") { self.i += 1; return Ok(Expr::Not(Box::new(self.unary()?))); }
@@ -1643,6 +1860,15 @@ impl P {
                     } else {
                         Expr::Call(f, args)
                     };
+                } else if let Expr::Var(ename) = &e {
+                    // Enum constant: `Color.GREEN` -> `__new_Color(<ordinal>)`.
+                    if let Some((_, consts)) = self.enums.iter().find(|(n, _)| n == ename) {
+                        if let Some(idx) = consts.iter().position(|c| c == &f) {
+                            e = Expr::Call(alloc::format!("__new_{}", ename), alloc::vec![Expr::Int(idx as i64)]);
+                            continue;
+                        }
+                    }
+                    e = Expr::Field(Box::new(e), f);
                 } else {
                     e = Expr::Field(Box::new(e), f);
                 }
@@ -1681,11 +1907,19 @@ impl P {
             Tk::Num(n) => Ok(Expr::Int(n)),
             Tk::Str(s) => {
                 if let Some(f) = s.strip_prefix("#f") { Ok(Expr::Float(f.parse::<f64>().map_err(|_| "float")?)) }
+                else if let Some(rest) = s.strip_prefix("#c") {
+                    let (cp, txt) = rest.split_once('\u{1}').unwrap_or((rest, ""));
+                    let code: i64 = cp.parse().unwrap_or(0);
+                    let is_static = matches!(self.syn.types, crate::TypeStrategy::StaticStrong | crate::TypeStrategy::StaticGeneric);
+                    // Static languages: a 1-char 'x' is a char code point unless it holds a
+                    // multi-char string (which is a string literal).
+                    if is_static && txt.chars().count() <= 1 { Ok(Expr::Int(code)) } else { Ok(Expr::Str(txt.to_string())) }
+                }
                 else { Ok(Expr::Str(s)) }
             }
             Tk::Id(w) if w == "true" || w == "True" => Ok(Expr::Bool(true)),
             Tk::Id(w) if w == "false" || w == "False" => Ok(Expr::Bool(false)),
-            Tk::Id(w) if w == "null" || w == "nil" || w == "None" => Ok(Expr::Int(0)),
+            Tk::Id(w) if w == "null" || w == "nil" || w == "None" => Ok(Expr::Call(alloc::string::String::from("__null"), Vec::new())),
             // LINQ query expression: `from x in xs where cond select expr` (also without
             // `where`). Desugars to `__linq(coll, where_lambda, select_lambda)`; the emitter
             // lowers it to an index loop applying both closures.
@@ -1701,6 +1935,36 @@ impl P {
                 let wlam = mk(where_e.unwrap_or(Expr::Bool(true)));
                 let slam = mk(sel);
                 Ok(Expr::Call(alloc::string::String::from("__linq"), alloc::vec![coll, wlam, slam]))
+            }
+            Tk::Id(w) if w == "switch" => {
+                let paren = self.at_op("(");
+                if paren { self.i += 1; }
+                self.no_brace_lit = true;
+                let scrut = self.expr()?;
+                self.no_brace_lit = false;
+                if paren { self.eat_op(")")?; }
+                self.eat_op("{")?;
+                let mut pairs: Vec<Expr> = alloc::vec![scrut];
+                let mut default: Option<Expr> = None;
+                while !self.at_op("}") && !matches!(self.peek(), Tk::Eof) {
+                    if self.at_op(";") || self.at_op(",") { self.i += 1; continue; }
+                    if self.at_kw("default") {
+                        self.i += 1;
+                        if self.at_op("->") || self.at_op(":") { self.i += 1; }
+                        default = Some(self.expr()?);
+                    } else {
+                        if self.at_kw("case") { self.i += 1; }
+                        let p = self.primary()?;
+                        if self.at_op("->") || self.at_op(":") { self.i += 1; }
+                        let v = self.expr()?;
+                        pairs.push(p);
+                        pairs.push(v);
+                    }
+                    if self.at_op(";") || self.at_op(",") { self.i += 1; }
+                }
+                self.eat_op("}")?;
+                let def = default.unwrap_or(Expr::Int(0));
+                Ok(Expr::Call(alloc::string::String::from("__switchv"), alloc::vec![Expr::List(pairs), def]))
             }
             Tk::Id(w) if w == "new" => {
                 let mut tyn = self.ident()?;
@@ -1748,6 +2012,22 @@ impl P {
                 // Java/C# array allocation: `new int[N]` / `new long[n]` -> N zero-initialised
                 // elements. Represented as a list of N zeros (a real array value on every target).
                 if self.at_op("[") {
+                    // `new int[]{1, 2, 3}` — array with initializer list.
+                    if matches!(self.peek_n(1), Tk::Op("]")) {
+                        self.i += 2;
+                        if self.at_op("=") { self.i += 1; }
+                        if self.at_op("{") {
+                            self.i += 1;
+                            let mut xs = Vec::new();
+                            while !self.at_op("}") {
+                                xs.push(self.expr()?);
+                                if self.at_op(",") { self.i += 1; } else { break; }
+                            }
+                            self.eat_op("}")?;
+                            return Ok(Expr::List(xs));
+                        }
+                        return Ok(Expr::List(Vec::new()));
+                    }
                     self.i += 1;
                     let n = self.expr()?;
                     self.eat_op("]")?;
@@ -1786,6 +2066,7 @@ impl P {
                 // Implicit member access: a bare field name inside a method body means `this.field`
                 // (C++/Kotlin/Scala semantics), unless it's immediately called or dotted.
                 if self.cur_fields.iter().any(|f| f == &w)
+                    && !self.cur_locals.iter().any(|l| l == &w)
                     && !matches!(self.peek(), Tk::Op("(") | Tk::Op(".") | Tk::Op("<"))
                 {
                     return Ok(Expr::Field(Box::new(Expr::Var(alloc::string::String::from("this"))), w));

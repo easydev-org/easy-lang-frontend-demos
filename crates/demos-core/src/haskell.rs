@@ -595,6 +595,7 @@ pub fn parse_dialect(src: &str, d: &'static MlDialect) -> Result<Ast, String> {
         types: d.types,
         generics: d.generics,
         externs: Vec::new(),
+        static_init_classes: Vec::new(),
     })
 }
 
