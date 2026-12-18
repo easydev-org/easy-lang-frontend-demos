@@ -249,10 +249,12 @@ pub struct Ast {
     pub extern_types: Vec<(String, String)>,
     /// Semantic signatures of external/foreign symbols (`extern_sigs` in HIR).
     pub extern_sigs: Vec<(String, easy_lang_ir::FnSig)>,
+    /// True for a hosted-JVM language: standard-library types lower to `ext/jvm/...` symbols.
+    pub host_jvm: bool,
 }
 
 impl Default for Ast {
-    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono, externs: Vec::new(), static_init_classes: Vec::new(), extern_types: Vec::new(), extern_sigs: Vec::new() } }
+    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono, externs: Vec::new(), static_init_classes: Vec::new(), extern_types: Vec::new(), extern_sigs: Vec::new(), host_jvm: false } }
 }
 
 impl Ast {
@@ -315,6 +317,8 @@ struct Emitter {
     abstract_methods: alloc::collections::BTreeSet<String>,
     memory: MemoryModel,
     generics: GenericsStrategy,
+    /// Hosted-JVM language: stdlib types lower to `ext/jvm/...` calls instead of simulation.
+    host_jvm: bool,
 }
 
 /// Compile an AST to the canonical `easy_lang_ir::Program`.
@@ -349,6 +353,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         abstract_methods: ast.structs.iter().flat_map(|s| s.methods.iter()).filter(|m| m.body.is_empty() && m.name != "__ctor").map(|m| m.name.clone()).collect(),
         memory: ast.memory,
         generics: ast.generics,
+        host_jvm: ast.host_jvm,
     };
     // Register structs with BASE FIELDS FLATTENED IN (single inheritance), so a subclass object
     // stores its superclass's fields too. Base-before-derived order keeps offsets/field names sane.
@@ -1057,6 +1062,28 @@ fn emit_list_hof(em: &Emitter, b: &mut FnBuilder, which: &str, f: u32, xs: u32) 
     b.load("__hof_out").map_err(|e| alloc::format!("{}", e))
 }
 
+/// JVM ext symbols use language-level call shapes:
+///   `ext/jvm/new/<Owner><desc>`                construct
+///   `ext/jvm/type-method/<Owner>/<M><desc>`    class-qualified (static) call
+///   `ext/jvm/obj-method/<Owner>/<M><desc>`     instance method call
+///   `ext/jvm/iface-method/<Owner>/<M><desc>`   interface method call
+///   `ext/jvm/field/<Owner>/<F><desc>`          field access
+fn jvm_sym_new(owner: &str, desc: &str) -> String { alloc::format!("ext/jvm/new/{}{}", owner, desc) }
+fn jvm_sym_type(owner: &str, method: &str, desc: &str) -> String { alloc::format!("ext/jvm/type-method/{}/{}{}", owner, method, desc) }
+fn jvm_sym_obj(owner: &str, method: &str, desc: &str) -> String { alloc::format!("ext/jvm/obj-method/{}/{}{}", owner, method, desc) }
+fn jvm_sym_iface(owner: &str, method: &str, desc: &str) -> String { alloc::format!("ext/jvm/iface-method/{}/{}{}", owner, method, desc) }
+
+/// Is the expression statically a string (so a JVM `String` parameter/overload fits)?
+fn expr_is_str(em: &Emitter, e: &Expr) -> bool {
+    match e {
+        Expr::Str(_) => true,
+        Expr::Var(n) => matches!(em.var_kinds.borrow().get(n), Some(RecvKind::Str)) || matches!(em.var_types.borrow().get(n).map(|s| s.as_str()), Some("String")),
+        Expr::Bin(_, a, b) => expr_is_str(em, a) || expr_is_str(em, b),
+        Expr::Method(_, m, _) => matches!(m.as_str(), "toString" | "toUpperCase" | "toLowerCase" | "trim" | "substring" | "replace" | "charAt" | "format"),
+        _ => false,
+    }
+}
+
 /// Static receiver kind of an expression (declared/constructed type), used to dispatch method
 /// calls by the receiver type instead of by the bare method name.
 fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
@@ -1066,6 +1093,15 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
         Expr::Dict(_) => RecvKind::Dict,
         Expr::Var(n) => {
             if let Some(k) = em.var_kinds.borrow().get(n) { return *k; }
+            if let Some(cls) = em.var_types.borrow().get(n) {
+                let c = cls.rsplit('.').next().unwrap_or(cls.as_str()).trim_end_matches("<>");
+                match c {
+                    "StringBuilder" | "StringBuffer" => return RecvKind::StrBuilder,
+                    "HashMap" | "TreeMap" | "LinkedHashMap" | "Map" | "Dict" | "Dictionary" => return RecvKind::Dict,
+                    "ArrayList" | "LinkedList" | "List" | "Vector" => return RecvKind::List,
+                    _ => {}
+                }
+            }
             if em.int_vars.borrow().contains(n) { return RecvKind::Unknown; }
             // `this` inside a method: the enclosing class.
             if n == "this" {
@@ -1113,15 +1149,156 @@ fn record_var_kind(em: &Emitter, var: &str, dt: &Option<Ty>, rhs: &Expr) {
     if k != RecvKind::Unknown { em.var_kinds.borrow_mut().insert(alloc::string::String::from(var), k); }
 }
 
+/// Wrap a value handle as a JVM `Object` argument for a hosted call: strings go through
+/// `ext/jvm/box-str`, everything else (ints/bools/longs) through `ext/jvm/box-int`. Already-boxed
+/// object handles (non-string) are passed through unchanged.
+fn jvm_box_arg(em: &Emitter, b: &mut FnBuilder, e: &Expr, v: u32) -> u32 {
+    if expr_is_str(em, e) {
+        b.call_extern("ext/jvm/box-str(J)J", &[v], Ty::I64)
+    } else if matches!(e, Expr::Int(_) | Expr::Bool(_) | Expr::Float(_) | Expr::Bin(_, _, _)) {
+        b.call_extern("ext/jvm/box-int(J)J", &[v], Ty::I64)
+    } else {
+        // Variable or method result: box as int unless it is statically a string (handled above).
+        // A variable whose kind is Str was caught by expr_is_str; a Map/List/object handle already
+        // carries the tagged object form (boxing twice would be wrong), so detect via kind.
+        match recv_kind_of(em, e) {
+            RecvKind::Str => b.call_extern("ext/jvm/box-str(J)J", &[v], Ty::I64),
+            RecvKind::Dict | RecvKind::List | RecvKind::StrBuilder => v,
+            RecvKind::Unknown => b.call_extern("ext/jvm/box-int(J)J", &[v], Ty::I64),
+        }
+    }
+}
+
+/// Hosted-JVM method dispatch for stdlib objects (StringBuilder / HashMap): emits real
+/// `ext/jvm/obj-method/...` calls. Returns `None` when the method is not one of the mapped ones
+/// (caller falls back to the portable builtin simulation).
+fn emit_host_jvm_method(
+    em: &Emitter, b: &mut FnBuilder, kind: RecvKind, name: &str,
+    recv: u32, recv_expr: &Expr, av: &[u32], margs: &[Expr],
+) -> Result<Option<u32>, String> {
+    use easy_lang_ir::Ty;
+    let _ = em;
+    match kind {
+        RecvKind::StrBuilder => {
+            let owner = "java/lang/StringBuilder";
+            match name {
+                "append" => {
+                    if av.len() != 1 { return Ok(None); }
+                    // Pick the overload from the argument's static shape: String, int, long, etc.
+                    // (StringBuilder.append returns `this` — the same handle.)
+                    let arg_ty = if margs.first().map(|e| expr_is_str(em, e)).unwrap_or(false) { "Ljava/lang/String;" }
+                        else { "I" };
+                    let desc = alloc::format!("({})Ljava/lang/StringBuilder;", arg_ty);
+                    let sym = jvm_sym_obj(owner, "append", &desc);
+                    let r = b.call_extern(&sym, &[recv, av[0]], Ty::I64);
+                    return Ok(Some(r));
+                }
+                "toString" | "ToString" => {
+                    let sym = jvm_sym_obj(owner, "toString", "()Ljava/lang/String;");
+                    return Ok(Some(b.call_extern(&sym, &[recv], Ty::Str)));
+                }
+                "length" | "Length" => {
+                    let sym = jvm_sym_obj(owner, "length", "()I");
+                    return Ok(Some(b.call_extern(&sym, &[recv], Ty::I64)));
+                }
+                "isEmpty" => {
+                    let sym = jvm_sym_obj(owner, "isEmpty", "()Z");
+                    return Ok(Some(b.call_extern(&sym, &[recv], Ty::Bool)));
+                }
+                "reverse" => {
+                    let sym = jvm_sym_obj(owner, "reverse", "()Ljava/lang/StringBuilder;");
+                    return Ok(Some(b.call_extern(&sym, &[recv], Ty::I64)));
+                }
+                "charAt" => {
+                    if av.len() != 1 { return Ok(None); }
+                    let sym = jvm_sym_obj(owner, "charAt", "(I)C");
+                    return Ok(Some(b.call_extern(&sym, &[recv, av[0]], Ty::I64)));
+                }
+                _ => Ok(None),
+            }
+        }
+        RecvKind::Dict => {
+            let owner = "java/util/HashMap";
+            match name {
+                "put" | "Put" => {
+                    if av.len() != 2 { return Ok(None); }
+                    let k = jvm_box_arg(em, b, &margs[0], av[0]);
+                    let v = jvm_box_arg(em, b, &margs[1], av[1]);
+                    let sym = jvm_sym_obj(owner, "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
+                    return Ok(Some(b.call_extern(&sym, &[recv, k, v], Ty::I64)));
+                }
+                "get" | "Get" => {
+                    if av.len() != 1 { return Ok(None); }
+                    let k = jvm_box_arg(em, b, &margs[0], av[0]);
+                    let sym = jvm_sym_obj(owner, "get", "(Ljava/lang/Object;)Ljava/lang/Object;");
+                    let raw = b.call_extern(&sym, &[recv, k], Ty::I64);
+                    // HashMap.get returns Object: unbox Number/String back to a plain value word.
+                    return Ok(Some(b.call_extern("ext/jvm/unbox(J)J", &[raw], Ty::I64)));
+                }
+                "getOrDefault" => {
+                    if av.len() != 2 { return Ok(None); }
+                    let k = jvm_box_arg(em, b, &margs[0], av[0]);
+                    let d = jvm_box_arg(em, b, &margs[1], av[1]);
+                    let sym = jvm_sym_obj(owner, "getOrDefault", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
+                    let raw = b.call_extern(&sym, &[recv, k, d], Ty::I64);
+                    return Ok(Some(b.call_extern("ext/jvm/unbox(J)J", &[raw], Ty::I64)));
+                }
+                "containsKey" | "hasKey" => {
+                    if av.len() != 1 { return Ok(None); }
+                    let k = jvm_box_arg(em, b, &margs[0], av[0]);
+                    let sym = jvm_sym_obj(owner, "containsKey", "(Ljava/lang/Object;)Z");
+                    return Ok(Some(b.call_extern(&sym, &[recv, k], Ty::Bool)));
+                }
+                "keySet" | "keys" => {
+                    // The JDK map's keySet() returns a Set object; marshal it into an internal list
+                    // handle so `for (k : m.keySet())` iterates as usual.
+                    let sym = jvm_sym_obj(owner, "keySet", "()Ljava/util/Set;");
+                    let raw = b.call_extern(&sym, &[recv], Ty::Unit);
+                    return Ok(Some(b.call_extern("ext/jvm/list-from-obj(J)J", &[raw], Ty::Unit)));
+                }
+                "values" => {
+                    let sym = jvm_sym_obj(owner, "values", "()Ljava/util/Collection;");
+                    let raw = b.call_extern(&sym, &[recv], Ty::Unit);
+                    return Ok(Some(b.call_extern("ext/jvm/list-from-obj(J)J", &[raw], Ty::Unit)));
+                }
+                "size" | "Size" => {
+                    let sym = jvm_sym_obj(owner, "size", "()I");
+                    return Ok(Some(b.call_extern(&sym, &[recv], Ty::I64)));
+                }
+                "isEmpty" => {
+                    let sym = jvm_sym_obj(owner, "isEmpty", "()Z");
+                    return Ok(Some(b.call_extern(&sym, &[recv], Ty::Bool)));
+                }
+                "remove" => {
+                    if av.len() != 1 { return Ok(None); }
+                    let k = jvm_box_arg(em, b, &margs[0], av[0]);
+                    let sym = jvm_sym_obj(owner, "remove", "(Ljava/lang/Object;)Ljava/lang/Object;");
+                    return Ok(Some(b.call_extern(&sym, &[recv, k], Ty::I64)));
+                }
+                "clear" => {
+                    let sym = jvm_sym_obj(owner, "clear", "()V");
+                    return Ok(Some(b.call_extern(&sym, &[recv], Ty::Unit)));
+                }
+                _ => Ok(None),
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Builtin methods on a receiver of a known kind (`Str` / `List` / `Dict` / `StrBuilder`).
 /// `recv` is the already-emitted receiver register; `av` holds the argument registers.
 /// Returns `Ok(Some(v))` when handled, `Ok(None)` when the method is not a builtin of this kind.
 fn emit_builtin_method(
     em: &Emitter, b: &mut FnBuilder, kind: RecvKind, name: &str,
-    recv: u32, recv_expr: &Expr, av: &[u32],
+    recv: u32, recv_expr: &Expr, av: &[u32], margs: &[Expr],
 ) -> Result<Option<u32>, String> {
     use easy_lang_ir::{BinOp as BO, CollOp, B};
-    let _ = em;
+    // Hosted-JVM languages (jamo): standard-library objects (StringBuilder, HashMap/Map) are real
+    // JVM objects; dispatch their methods to `ext/jvm/...` hosted calls instead of simulating.
+    if em.host_jvm && matches!(kind, RecvKind::StrBuilder | RecvKind::Dict) {
+        if let Some(v) = emit_host_jvm_method(em, b, kind, name, recv, recv_expr, av, margs)? { return Ok(Some(v)); }
+    }
     match kind {
         RecvKind::Str => {
             match name {
@@ -2158,6 +2335,13 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
             if (name == "Integer.parseInt" || name == "Long.parseLong" || name == "int.Parse" || name == "Int32.Parse") && args.len() == 1 {
                 let a = emit_expr(em, b, &args[0])?;
+                if em.host_jvm {
+                    let (owner, desc) = if name == "Integer.parseInt" { ("java/lang/Integer", "(Ljava/lang/String;)I") } else { ("java/lang/Long", "(Ljava/lang/String;)J") };
+                    let sym = jvm_sym_type(owner, "parseInt", desc);
+                    let _ = sym;
+                    let sym = jvm_sym_type(owner, if name == "Integer.parseInt" { "parseInt" } else { "parseLong" }, desc);
+                    return Ok(b.call_extern(&sym, &[a], Ty::I64));
+                }
                 return Ok(b.builtin(easy_lang_ir::B::StrToInt, &[a], Ty::I64));
             }
             // Erlang stdlib calls: `lists:sum(xs)`, `lists:reverse`, `lists:sort`, `length(x)`.
@@ -2411,9 +2595,34 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[]));
                 }
                 if matches!(tyname, "HashMap" | "TreeMap" | "LinkedHashMap" | "Map" | "Dict" | "Dictionary") {
+                    if em.host_jvm && tyname != "Dict" && tyname != "Dictionary" {
+                        let real = match tyname {
+                            "Map" => "java/util/HashMap",
+                            "TreeMap" => "java/util/TreeMap",
+                            "LinkedHashMap" => "java/util/LinkedHashMap",
+                            _ => "java/util/HashMap",
+                        };
+                        let sym = jvm_sym_new(real, "()V");
+                        return Ok(b.call_extern(&sym, &[], Ty::Unit));
+                    }
                     return Ok(b.coll_op(easy_lang_ir::CollOp::NewDict, &[]));
                 }
                 if matches!(tyname, "StringBuilder" | "StringBuffer") {
+                    if em.host_jvm {
+                        let mut cargs = Vec::new();
+                        for a in args { cargs.push(emit_expr(em, b, a)?); }
+                        let desc = match args.first() {
+                            Some(Expr::Str(_)) => "(Ljava/lang/String;)V",
+                            Some(_) => "(I)V",
+                            None => "()V",
+                        };
+                        if args.is_empty() {
+                            let sym = jvm_sym_new("java/lang/StringBuilder", "()V");
+                            return Ok(b.call_extern(&sym, &[], Ty::Unit));
+                        }
+                        let sym = jvm_sym_new("java/lang/StringBuilder", desc);
+                        return Ok(b.call_extern(&sym, &cargs, Ty::Unit));
+                    }
                     return Ok(b.const_str(""));
                 }
                 let tyname = tyname;
@@ -2591,6 +2800,13 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if (target == "equals" || target == "Equals") && av.len() == 2 {
                 return Ok(b.bin(easy_lang_ir::BinOp::Eq, av[0], av[1]));
             }
+            // Java `String.format(fmt, args...)` -> hosted JVM call (real `java.lang.String.format`).
+            if em.host_jvm && target == "String.format" && !args.is_empty() {
+                let sym = "ext/jvm/type-method/java/lang/String/format(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;";
+                let mut boxed = alloc::vec![av[0]];
+                for (k, a) in args.iter().enumerate().skip(1) { boxed.push(jvm_box_arg(em, b, a, av[k])); }
+                return Ok(b.call_extern(sym, &boxed, Ty::Str));
+            }
             // Java `String.format(fmt, args...)` -> `__fmt(fmt, list-of-args)` builtin helper.
             if target == "String.format" && args.len() >= 1 {
                 // Literal format strings: splice `%s`/`%d`/`%n` placeholders with the arguments.
@@ -2632,6 +2848,15 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 return Ok(b.builtin(easy_lang_ir::B::Str, &[av[0]], Ty::Str));
             }
             // Java `Arrays.sort(a)` — in-place sort; `Arrays.toString(a)`; `Arrays.fill(a, v)`.
+            if em.host_jvm && target == "Arrays.sort" && args.len() == 1 {
+                let sym = "ext/jvm/type-method/java/util/Arrays/sort([J)V";
+                b.call_extern(sym, &[av[0]], Ty::Unit);
+                return Ok(av[0]);
+            }
+            if em.host_jvm && target == "Arrays.toString" && args.len() == 1 {
+                let sym = "ext/jvm/type-method/java/util/Arrays/toString([J)Ljava/lang/String;";
+                return Ok(b.call_extern(sym, &[av[0]], Ty::Str));
+            }
             if target == "Arrays.sort" && av.len() == 1 {
                 let sorted = b.builtin(easy_lang_ir::B::Sorted, &[av[0]], Ty::Unit);
                 // In-place semantics: rebind the array variable to the sorted list.
@@ -2666,6 +2891,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
             if (target == "toString" || target == "ToString") && av.len() == 1 {
                 return Ok(b.builtin(easy_lang_ir::B::Str, &[av[0]], Ty::Str));
+            }
+            if em.host_jvm && target == "String.valueOf" && args.len() == 1 {
+                let desc = if expr_is_str(em, &args[0]) { "(Ljava/lang/Object;)Ljava/lang/String;" }
+                    else { "(I)Ljava/lang/String;" };
+                let sym = alloc::format!("ext/jvm/type-method/java/lang/String/valueOf{}", desc);
+                return Ok(b.call_extern(&sym, &av, Ty::Str));
             }
             if target == "String.valueOf" && av.len() == 1 {
                 return Ok(b.builtin(easy_lang_ir::B::Str, &[av[0]], Ty::Str));
@@ -2882,7 +3113,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             let mut av = Vec::new();
             for a in margs { av.push(emit_expr(em, b, a)?); }
             // Builtin methods of the receiver's static kind (Str/List/Dict/StringBuilder).
-            if let Some(v) = emit_builtin_method(em, b, kind, mname, rv, recv, &av)? { return Ok(v); }
+            if let Some(v) = emit_builtin_method(em, b, kind, mname, rv, recv, &av, margs)? { return Ok(v); }
             // Any user method declared under this name (e.g. an interface default).
             if let Some(owner) = em.methods.get(mname).cloned() {
                 if let Some(r) = emit_user_method(em, b, &owner, mname, rv, &av, margs)? { return Ok(r); }
@@ -2969,7 +3200,7 @@ mod brace_tests {
         decl_keywords: &["var","int","let","const"],
         func_keyword: "", class_keyword: "class", semicolon_optional: false,
         print_builtin: "print", memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono,
-        implicit_return: false,
+        implicit_return: false, host_jvm: false,
     };
     #[test]
     fn class_with_this() {

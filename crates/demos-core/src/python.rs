@@ -709,5 +709,6 @@ pub fn parse_dialect(src: &str, d: &'static IndentDialect) -> Result<Ast, String
         static_init_classes: Vec::new(),
         extern_types: Vec::new(),
         extern_sigs: Vec::new(),
+        host_jvm: false,
     })
 }

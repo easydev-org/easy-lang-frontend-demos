@@ -17,6 +17,7 @@ const SYN: Syntax = Syntax {
     generics: demos_core::GenericsStrategy::Erasure,
     memory: MemoryModel::Tracing,
     implicit_return: true,
+    host_jvm: false,
 };
 
 struct Scamo;

@@ -17,6 +17,7 @@ const SYN: Syntax = Syntax {
     generics: demos_core::GenericsStrategy::Mono,
     memory: MemoryModel::Tracing,
     implicit_return: false,
+    host_jvm: false,
 };
 
 struct Chamo;

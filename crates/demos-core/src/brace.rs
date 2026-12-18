@@ -55,6 +55,10 @@ pub struct Syntax {
     /// If true, the last expression of a function body is its implicit return value
     /// (Groovy / Scala / Ruby style). Off for C-family languages that require `return`.
     pub implicit_return: bool,
+    /// Hosted-JVM language (jamo): standard-library types (`StringBuilder`, `HashMap`,
+    /// `Arrays`, `String.format`, ...) lower to `ext/jvm/...` hosted calls instead of
+    /// engine-internal simulations.
+    pub host_jvm: bool,
 }
 
 impl Syntax {
@@ -200,6 +204,7 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
     let toks = tokenize(src)?;
     let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false, no_brace_lit: false, cur_fields: Vec::new(), cur_locals: Vec::new(), enums: Vec::new(), cur_class: String::new(), static_fields: Vec::new() };
     let mut ast = Ast::new().with_memory(syn.memory).with_types(syn.types).with_generics(syn.generics);
+    ast.host_jvm = syn.host_jvm;
     while !matches!(p.peek(), Tk::Eof) {
         // C# `using ...;` directive — skip the statement (names resolve by qualified name at emit).
         if p.at_kw("using") {
