@@ -273,7 +273,7 @@ fn tokenize_with(src: &str, interp: bool) -> Result<Vec<Tk>, String> {
 /// Parse `src` with the given surface `Syntax` into a `demos_core::Ast`.
 pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
     let toks = tokenize_with(src, syn.kotlin || syn.dart)?;
-    let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false, no_brace_lit: false, cur_fields: Vec::new(), cur_locals: Vec::new(), enums: Vec::new(), cur_class: String::new(), static_fields: Vec::new() };
+    let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false, no_brace_lit: false, cur_fields: Vec::new(), cur_locals: Vec::new(), enums: Vec::new(), cur_class: String::new(), static_fields: Vec::new(), const_names: Vec::new(), cur_defaults: Vec::new() };
     let mut ast = Ast::new().with_memory(syn.memory).with_types(syn.types).with_generics(syn.generics);
     ast.host_jvm = syn.host_jvm;
     ast.host_clr = syn.host_clr;
@@ -374,6 +374,30 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
             ast.structs.push(p.parse_java_record()?);
             continue;
         }
+        // Dart top-level `const int N = 42;` / `final int N = 42;` — desugar to a 0-arg function.
+        if p.syn.dart && p.at_kw("const") && matches!(p.peek_n(1), Tk::Id(_)) && !matches!(p.peek_n(1), Tk::Id(w) if w == "val" || w == "var") {
+            p.i += 1;
+            let _ = p.ty()?;
+            let n = p.ident()?;
+            p.eat_op("=")?;
+            let e = p.expr()?;
+            p.end_stmt()?;
+            p.const_names.push(n.clone());
+            ast.funcs.push(Func { name: n, tparams: Vec::new(), params: Vec::new(), ret: Ty::I64, body: alloc::vec![Stmt::Return(e)], is_static: true, is_export: false, defaults: Vec::new() });
+            continue;
+        }
+        // Dart top-level `const int N = 42;` — desugar to a 0-arg function.
+        if p.syn.dart && p.at_kw("const") && matches!(p.peek_n(1), Tk::Id(_)) && !matches!(p.peek_n(1), Tk::Id(w) if w == "val" || w == "var") {
+            p.i += 1;
+            let _ = p.ty()?;
+            let n = p.ident()?;
+            p.eat_op("=")?;
+            let e = p.expr()?;
+            p.end_stmt()?;
+            p.const_names.push(n.clone());
+            ast.funcs.push(Func { name: n, tparams: Vec::new(), params: Vec::new(), ret: Ty::I64, body: alloc::vec![Stmt::Return(e)], is_static: true, is_export: false, defaults: Vec::new() });
+            continue;
+        }
         // Kotlin top-level constant `const val N = 42` — desugar to a zero-arg function returning the value.
         if p.at_kw("const") && matches!(p.peek_n(1), Tk::Id(w) if w == "val" || w == "var") {
             p.i += 2;
@@ -382,7 +406,7 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
             p.eat_op("=")?;
             let e = p.expr()?;
             p.end_stmt()?;
-            ast.funcs.push(Func { name: n, tparams: Vec::new(), params: Vec::new(), ret: Ty::I64, body: alloc::vec![Stmt::Return(e)], is_static: true, is_export: false });
+            ast.funcs.push(Func { name: n, tparams: Vec::new(), params: Vec::new(), ret: Ty::I64, body: alloc::vec![Stmt::Return(e)], is_static: true, is_export: false, defaults: Vec::new() });
             continue;
         }
         if p.at_kw("interface") { ast.structs.push(p.parse_class()?); }
@@ -398,6 +422,7 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
     // `__static_init` are rewritten to that instance's fields (via a global `__staticinit_<Class>`
     // variable in the emitter).
     ast.enums = p.enums.clone();
+    ast.consts = p.const_names.clone();
     ast.static_init_classes = p.static_fields.iter().filter(|(c, f)| {
         ast.structs.iter().any(|s| &s.name == c && (s.methods.iter().any(|m| m.name == "__static_init") || s.fields.iter().any(|(fname, _)| fname == f)))
     }).map(|(c, _)| c.clone()).collect();
@@ -434,7 +459,7 @@ fn expr_path(e: &Expr) -> alloc::string::String {
     }
 }
 
-struct P { t: Vec<Tk>, i: usize, syn: Syntax, in_method: bool, no_brace_lit: bool, cur_fields: Vec<String>, cur_locals: Vec<String>, enums: Vec<(String, Vec<String>)>, cur_class: String, static_fields: Vec<(String, String)> }
+struct P { t: Vec<Tk>, i: usize, syn: Syntax, in_method: bool, no_brace_lit: bool, cur_fields: Vec<String>, cur_locals: Vec<String>, enums: Vec<(String, Vec<String>)>, cur_class: String, static_fields: Vec<(String, String)>, const_names: Vec<String>, cur_defaults: Vec<Option<Expr>> }
 
 impl P {
     fn peek(&self) -> &Tk { self.t.get(self.i).unwrap_or(&Tk::Eof) }
@@ -501,6 +526,7 @@ impl P {
         // Forms:  `func name(params) {..}`  (func_keyword set)   or   `Type name(params) {..}`
         let (name, ret, params);
         let mut tparams: Vec<String> = Vec::new();
+        let mut defs: Vec<Option<Expr>> = Vec::new();
         if self.syn.func_keyword != "" && self.at_kw(self.syn.func_keyword) {
             self.i += 1;
             // Kotlin generic function `fun <T> id(x: T): T` — skip the type parameter list.
@@ -537,7 +563,8 @@ impl P {
             }
             name = self.ident()?;
             let (mut p, r) = self.parse_sig()?;
-            if let Some(rp) = recv_param { p.insert(0, rp); }
+            defs = self.cur_defaults.clone();
+            if let Some(rp) = recv_param { p.insert(0, rp); defs.insert(0, None); }
             params = p; ret = r;
             // Kotlin expression-bodied function `fun sq(x: Int): Int = x * x`.
             if self.syn.kotlin && self.at_op("=") {
@@ -545,7 +572,7 @@ impl P {
                 let expr = self.expr()?;
                 self.end_stmt()?;
                 let body = alloc::vec![Stmt::Return(expr)];
-                return Ok(Func { name, tparams, params, ret, body, is_static: false, is_export });
+                return Ok(Func { name, tparams, params, ret, body, is_static: false, is_export, defaults: defs.clone() });
             }
         } else {
             // Generic method type parameters: `<T> T id(T x)` / `<T, U> ...` — erased, but the
@@ -562,6 +589,7 @@ impl P {
             let rt = if matches!(self.peek(), Tk::Id(_)) && matches!(self.peek_n(1), Tk::Id(_)) { Some(self.ty()?) } else { None };
             name = self.ident()?;
             let (p, r) = self.parse_sig()?;
+            defs = self.cur_defaults.clone();
             params = p; ret = rt.unwrap_or(r);
         }
         // Java `throws A, B` clause: skip the exception type list.
@@ -575,7 +603,7 @@ impl P {
             let expr = self.expr()?;
             self.end_stmt()?;
             let body = alloc::vec![Stmt::Return(expr)];
-            return Ok(Func { name, tparams, params, ret, body, is_static: false, is_export });
+            return Ok(Func { name, tparams, params, ret, body, is_static: false, is_export, defaults: defs.clone() });
         }
         // Scala allows `def f(x): T = { body }` — an `=` before the block.
         if self.at_op("=") { self.i += 1; }
@@ -597,15 +625,16 @@ impl P {
             let expr = self.expr()?;
             self.end_stmt()?;
             let body = alloc::vec![Stmt::Return(expr)];
-            return Ok(Func { name, tparams, params, ret, body, is_static: false, is_export });
+            return Ok(Func { name, tparams, params, ret, body, is_static: false, is_export, defaults: defs.clone() });
         }
-        Ok(Func { name, tparams, params, ret, body, is_static: false, is_export })
+        Ok(Func { name, tparams, params, ret, body, is_static: false, is_export, defaults: defs.clone() })
     }
 
     /// params `(a: T, b)` and optional `-> T` / `: T` return.
     fn parse_sig(&mut self) -> Result<(Vec<(String, Ty)>, Ty), String> {
         self.eat_op("(")?;
         let mut ps = Vec::new();
+        self.cur_defaults.clear();
         // Dart named parameters `{int a = 1, int b = 2}`: parsed as ordinary positional params.
         let named_brace = self.syn.dart && self.at_op("{");
         if named_brace { self.i += 1; }
@@ -657,8 +686,10 @@ impl P {
                 } else {
                     ps.push((pn, pt));
                 }
-                // optional default value `= expr` (Dart named params / Kotlin defaults) — skip
-                if self.at_op("=") { self.i += 1; let _ = self.expr()?; }
+                // optional default value `= expr` (Kotlin/Dart default parameters)
+                let mut def: Option<Expr> = None;
+                if self.at_op("=") { self.i += 1; def = Some(self.expr()?); }
+                self.cur_defaults.push(def);
                 if self.at_op(",") { self.i += 1; } else { break; }
             }
         }
@@ -740,6 +771,12 @@ impl P {
             }
             self.eat_op(")")?;
         }
+        // Kotlin superclass after the primary constructor: `class B(n: Int) : A(n) { ... }`.
+        if base.is_none() && self.at_op(":") && matches!(self.peek_n(1), Tk::Id(_)) {
+            self.i += 1;
+            base = Some(self.ident()?);
+            if self.at_op("(") { self.i += 1; if !self.at_op(")") { let _ = self.expr()?; } self.eat_op(")")?; }
+        }
         // optional body `{ fun m() {..} / fun m() = expr / init { ... } }`
         if self.at_op("{") {
             self.i += 1;
@@ -769,7 +806,7 @@ impl P {
                     } else {
                         body = Vec::new();
                     }
-                    methods.push(Func { name: mname, tparams: Vec::new(), params, ret, body, is_static: false, is_export: false });
+                    methods.push(Func { name: mname, tparams: Vec::new(), params, ret, body, is_static: false, is_export: false, defaults: Vec::new() });
                 } else if self.at_kw("init") {
                     self.i += 1;
                     self.eat_op("{")?;
@@ -783,11 +820,11 @@ impl P {
             if !ctor_params.is_empty() {
                 let mut body: Vec<Stmt> = ctor_params.iter().map(|(n, _)| Stmt::FieldAssign(Expr::Var(String::from("this")), n.clone(), Expr::Var(n.clone()))).collect();
                 body.extend(init_body);
-                methods.push(Func { name: String::from("__ctor"), tparams: Vec::new(), params: ctor_params, ret: Ty::Unit, body, is_static: false, is_export: false });
+                methods.push(Func { name: String::from("__ctor"), tparams: Vec::new(), params: ctor_params, ret: Ty::Unit, body, is_static: false, is_export: false, defaults: Vec::new() });
             }
         } else if !ctor_params.is_empty() {
             let body: Vec<Stmt> = ctor_params.iter().map(|(n, _)| Stmt::FieldAssign(Expr::Var(String::from("this")), n.clone(), Expr::Var(n.clone()))).collect();
-            methods.push(Func { name: String::from("__ctor"), tparams: Vec::new(), params: ctor_params, ret: Ty::Unit, body, is_static: false, is_export: false });
+            methods.push(Func { name: String::from("__ctor"), tparams: Vec::new(), params: ctor_params, ret: Ty::Unit, body, is_static: false, is_export: false, defaults: Vec::new() });
         }
         // Kotlin also allows the superclass after the body-less header, handled above.
         Ok(StructDecl { name, tparams: Vec::new(), base, ifaces: Vec::new(), fields, methods })
@@ -877,7 +914,7 @@ impl P {
                 let prev_cf = core::mem::replace(&mut self.cur_fields, fields.iter().map(|(n, _t): &(String, Ty)| n.clone()).collect());
                 let body = self.parse_block_body()?;
                 self.cur_fields = prev_cf;
-                methods.push(Func { name: String::from("__static_init"), tparams: Vec::new(), params: Vec::new(), ret: Ty::Unit, body, is_static: true, is_export: false });
+                methods.push(Func { name: String::from("__static_init"), tparams: Vec::new(), params: Vec::new(), ret: Ty::Unit, body, is_static: true, is_export: false, defaults: Vec::new() });
                 continue;
             }
             // C# property: `Type Name { get { ... } set { ... } }` — expose as a field plus
@@ -920,10 +957,10 @@ impl P {
                             self.eat_op("}")?;
                             fields.push((pname.clone(), Ty::I64));
                             if let Some(g) = get_body {
-                                methods.push(Func { name: alloc::format!("get_{}", pname), tparams: Vec::new(), params: Vec::new(), ret: Ty::I64, body: g, is_static, is_export: false });
+                                methods.push(Func { name: alloc::format!("get_{}", pname), tparams: Vec::new(), params: Vec::new(), ret: Ty::I64, body: g, is_static, is_export: false, defaults: Vec::new() });
                             }
                             if let Some(sb) = set_body {
-                                methods.push(Func { name: alloc::format!("set_{}", pname), tparams: Vec::new(), params: alloc::vec![(String::from("value"), Ty::I64)], ret: Ty::Unit, body: sb, is_static, is_export: false });
+                                methods.push(Func { name: alloc::format!("set_{}", pname), tparams: Vec::new(), params: alloc::vec![(String::from("value"), Ty::I64)], ret: Ty::Unit, body: sb, is_static, is_export: false, defaults: Vec::new() });
                             }
                             continue;
                         }
@@ -963,6 +1000,12 @@ impl P {
                     }
                 }
                 self.eat_op(")")?;
+                // Dart initializer list `: super(args)` — skip (super constructor call).
+                if self.at_op(":") {
+                    self.i += 1;
+                    if self.at_kw("super") { self.i += 1; }
+                    if self.at_op("(") { let mut d = 0i32; while !matches!(self.peek(), Tk::Eof) { if self.at_op("(") { d += 1; } else if self.at_op(")") { d -= 1; if d == 0 { self.i += 1; break; } } self.i += 1; } }
+                }
                 let mut body: Vec<Stmt> = this_inits.iter().map(|f| Stmt::FieldAssign(Expr::Var(String::from("this")), f.clone(), Expr::Var(f.clone()))).collect();
                 if self.at_op(";") {
                     self.i += 1;
@@ -976,7 +1019,7 @@ impl P {
                     body.extend(b);
                 }
                 // Stored as a method named `__ctor` (distinct from fields/methods).
-                methods.push(Func { name: String::from("__ctor"), tparams: Vec::new(), params, ret: Ty::Unit, body, is_static: false, is_export: false });
+                methods.push(Func { name: String::from("__ctor"), tparams: Vec::new(), params, ret: Ty::Unit, body, is_static: false, is_export: false, defaults: Vec::new() });
                 continue;
             }
             // JS/TS class field: `name = expr;` or `name;` (no leading type keyword), including
@@ -994,7 +1037,7 @@ impl P {
                     let prev = core::mem::replace(&mut self.cur_fields, fields.iter().map(|(n, _t): &(String, Ty)| n.clone()).collect());
                     let body = self.parse_block_body()?;
                     self.cur_fields = prev;
-                    methods.push(Func { name: nm, tparams: Vec::new(), params, ret: Ty::I64, body, is_static: false, is_export: false });
+                    methods.push(Func { name: nm, tparams: Vec::new(), params, ret: Ty::I64, body, is_static: false, is_export: false, defaults: Vec::new() });
                     continue;
                 }
                 let mut init = Expr::Int(0);
@@ -1036,8 +1079,12 @@ impl P {
                 let mut body = Vec::new();
                 if self.at_op("=") {
                     self.i += 1;
+                    let prev_cf = core::mem::replace(&mut self.cur_fields, fields.iter().map(|(n, _t): &(String, Ty)| n.clone()).collect());
+                    let prev_loc = core::mem::replace(&mut self.cur_locals, params.iter().map(|(n, _)| n.clone()).collect());
                     let expr = self.expr()?;
                     self.end_stmt()?;
+                    self.cur_fields = prev_cf;
+                    self.cur_locals = prev_loc;
                     body = alloc::vec![Stmt::Return(expr)];
                 } else if self.at_op("{") {
                     self.i += 1;
@@ -1050,7 +1097,7 @@ impl P {
                     // Abstract/interface declaration: `fun f(): Int` with no body.
                     if self.at_op(";") { self.i += 1; }
                 }
-                methods.push(Func { name: mname, tparams: Vec::new(), params, ret, body, is_static, is_export: false });
+                methods.push(Func { name: mname, tparams: Vec::new(), params, ret, body, is_static, is_export: false, defaults: Vec::new() });
                 continue;
             }
             // Kotlin `companion object { ... }` — its members become static methods of the class.
@@ -1097,7 +1144,7 @@ impl P {
                     self.cur_fields = prev_cf;
                     self.cur_locals = prev_loc;
                     let body = alloc::vec![Stmt::Return(expr)];
-                    methods.push(Func { name: mname, tparams: Vec::new(), params, ret: if ret == Ty::Unit { mt } else { ret }, body, is_static, is_export: false });
+                    methods.push(Func { name: mname, tparams: Vec::new(), params, ret: if ret == Ty::Unit { mt } else { ret }, body, is_static, is_export: false, defaults: Vec::new() });
                     continue;
                 }
                 // Scala member methods: `def f(x): T = { body }` — consume a `=` before `{`.
@@ -1105,7 +1152,7 @@ impl P {
                 // Abstract declaration (interface): `Type a();` / `fun a(): T` with no body.
                 if !self.at_op("{") {
                     if self.at_op(";") { self.i += 1; }
-                    methods.push(Func { name: mname, tparams: Vec::new(), params, ret: if ret == Ty::Unit { mt } else { ret }, body: Vec::new(), is_static, is_export: false });
+                    methods.push(Func { name: mname, tparams: Vec::new(), params, ret: if ret == Ty::Unit { mt } else { ret }, body: Vec::new(), is_static, is_export: false, defaults: Vec::new() });
                     continue;
                 }
                 self.eat_op("{")?;
@@ -1119,7 +1166,7 @@ impl P {
                 if self.syn.implicit_return && matches!(body.last(), Some(Stmt::ExprStmt(_))) {
                     if let Some(Stmt::ExprStmt(last)) = body.pop() { body.push(Stmt::Return(last)); }
                 }
-                methods.push(Func { name: mname, tparams: Vec::new(), params, ret: if ret == Ty::Unit { mt } else { ret }, body, is_static, is_export: false });
+                methods.push(Func { name: mname, tparams: Vec::new(), params, ret: if ret == Ty::Unit { mt } else { ret }, body, is_static, is_export: false, defaults: Vec::new() });
             } else {
                 fields.push((mname.clone(), mt));
                 if is_static { self.static_fields.push((name.clone(), mname.clone())); }
@@ -1140,13 +1187,13 @@ impl P {
             let body: Vec<Stmt> = field_inits.into_iter().map(|(n, e)| {
                 Stmt::FieldAssign(Expr::Var(String::from("this")), n, e)
             }).collect();
-            methods.push(Func { name: String::from("__fieldinit"), tparams: Vec::new(), params: Vec::new(), ret: Ty::Unit, body, is_static: false, is_export: false });
+            methods.push(Func { name: String::from("__fieldinit"), tparams: Vec::new(), params: Vec::new(), ret: Ty::Unit, body, is_static: false, is_export: false, defaults: Vec::new() });
         }
         if !static_inits.is_empty() {
             let mut body: Vec<Stmt> = methods.iter().find(|m| m.name == "__static_init").map(|m| m.body.clone()).unwrap_or_default();
             for (n, e) in static_inits { body.push(Stmt::FieldAssign(Expr::Var(String::from("this")), n, e)); }
             if let Some(m) = methods.iter_mut().find(|m| m.name == "__static_init") { m.body = body; }
-            else { methods.push(Func { name: String::from("__static_init"), tparams: Vec::new(), params: Vec::new(), ret: Ty::Unit, body, is_static: true, is_export: false }); }
+            else { methods.push(Func { name: String::from("__static_init"), tparams: Vec::new(), params: Vec::new(), ret: Ty::Unit, body, is_static: true, is_export: false, defaults: Vec::new() }); }
         }
         // Generic field types (`T v;`): a field declared with a type parameter is a value slot.
         self.cur_class = prev_class;
@@ -1173,7 +1220,7 @@ impl P {
                     self.i += 1;
                     self.parse_block_body()?
                 } else { Vec::new() };
-                out.push(Func { name: mname, tparams: Vec::new(), params, ret, body, is_static: true, is_export: false });
+                out.push(Func { name: mname, tparams: Vec::new(), params, ret, body, is_static: true, is_export: false, defaults: Vec::new() });
                 continue;
             }
             if self.at_op("}") { break; }
@@ -1208,11 +1255,11 @@ impl P {
         self.eat_op(")")?;
         let mut methods: Vec<Func> = Vec::new();
         let ctor_params: Vec<(String, Ty)> = fields.clone();
-        methods.push(Func { name: String::from("__ctor"), tparams: Vec::new(), params: ctor_params, ret: Ty::Unit, body: assigns, is_static: false, is_export: false });
+        methods.push(Func { name: String::from("__ctor"), tparams: Vec::new(), params: ctor_params, ret: Ty::Unit, body: assigns, is_static: false, is_export: false, defaults: Vec::new() });
         // Accessor methods: `int x() { return this.x; }`.
         for (fname, t) in &fields {
             let body = alloc::vec![Stmt::Return(Expr::Field(Box::new(Expr::Var(String::from("this"))), fname.clone()))];
-            methods.push(Func { name: fname.clone(), tparams: Vec::new(), params: Vec::new(), ret: *t, body, is_static: false, is_export: false });
+            methods.push(Func { name: fname.clone(), tparams: Vec::new(), params: Vec::new(), ret: *t, body, is_static: false, is_export: false, defaults: Vec::new() });
         }
         let prev = core::mem::replace(&mut self.cur_fields, fields.iter().map(|(n, _)| n.clone()).collect());
         if self.at_op("{") {
@@ -1223,7 +1270,7 @@ impl P {
                 let mname = self.ident()?;
                 let (params, _r) = self.parse_sig()?;
                 let body = self.parse_block_as_stmts()?;
-                methods.push(Func { name: mname, tparams: Vec::new(), params, ret: rt, body, is_static: false, is_export: false });
+                methods.push(Func { name: mname, tparams: Vec::new(), params, ret: rt, body, is_static: false, is_export: false, defaults: Vec::new() });
             }
             self.eat_op("}")?;
         }
@@ -1251,8 +1298,8 @@ impl P {
         let mut methods: Vec<Func> = Vec::new();
         let mut ctor_body = alloc::vec![Stmt::FieldAssign(Expr::Var(String::from("this")), String::from("ord"), Expr::Var(String::from("ord")))];
         let _ = &mut ctor_body;
-        methods.push(Func { name: String::from("__ctor"), tparams: Vec::new(), params: alloc::vec![(String::from("ord"), Ty::I64)], ret: Ty::Unit, body: ctor_body, is_static: false, is_export: false });
-        methods.push(Func { name: String::from("ordinal"), tparams: Vec::new(), params: Vec::new(), ret: Ty::I64, body: alloc::vec![Stmt::Return(Expr::Field(Box::new(Expr::Var(String::from("this"))), String::from("ord")))], is_static: false, is_export: false });
+        methods.push(Func { name: String::from("__ctor"), tparams: Vec::new(), params: alloc::vec![(String::from("ord"), Ty::I64)], ret: Ty::Unit, body: ctor_body, is_static: false, is_export: false, defaults: Vec::new() });
+        methods.push(Func { name: String::from("ordinal"), tparams: Vec::new(), params: Vec::new(), ret: Ty::I64, body: alloc::vec![Stmt::Return(Expr::Field(Box::new(Expr::Var(String::from("this"))), String::from("ord")))], is_static: false, is_export: false, defaults: Vec::new() });
         if self.at_op(";") { self.i += 1; }
         let prev = core::mem::replace(&mut self.cur_fields, fields.iter().map(|(n, _)| n.clone()).collect());
         while !self.at_op("}") && !matches!(self.peek(), Tk::Eof) {
@@ -1263,14 +1310,14 @@ impl P {
                 let mname = self.ident()?;
                 let (params, r) = self.parse_sig()?;
                 let body = if self.at_op("{") { self.i += 1; self.parse_block_body()? } else { Vec::new() };
-                methods.push(Func { name: mname, tparams: Vec::new(), params, ret: r, body, is_static: false, is_export: false });
+                methods.push(Func { name: mname, tparams: Vec::new(), params, ret: r, body, is_static: false, is_export: false, defaults: Vec::new() });
                 continue;
             }
             let rt = self.ty()?;
             let mname = self.ident()?;
             let (params, _r) = self.parse_sig()?;
             let body = if self.at_op("{") { self.i += 1; let b = self.parse_block_body()?; b } else { if self.at_op(";") { self.i += 1; } Vec::new() };
-            methods.push(Func { name: mname, tparams: Vec::new(), params, ret: rt, body, is_static: false, is_export: false });
+            methods.push(Func { name: mname, tparams: Vec::new(), params, ret: rt, body, is_static: false, is_export: false, defaults: Vec::new() });
         }
         self.eat_op("}")?;
         self.cur_locals.clear();
@@ -2248,6 +2295,18 @@ impl P {
             // j is just past ')'; check for an arrow
             if all_ids && depth == 0 && matches!(self.t.get(j), Some(Tk::Op(o)) if arrow(o)) {
                 self.i = j + 1; // past arrow
+                let body = self.parse_lambda_body()?;
+                return Ok(Some(Expr::Lambda(params, body)));
+            }
+            // Dart block lambda `(x) { ... }` / `() { ... }` as an argument expression.
+            if self.syn.dart && all_ids && depth == 0 && matches!(self.t.get(j), Some(Tk::Op(o)) if *o == "{") {
+                self.i = j;
+                let body = self.parse_lambda_body()?;
+                return Ok(Some(Expr::Lambda(params, body)));
+            }
+            // Dart block lambda `(x) { ... }` / `() { ... }` as an argument expression.
+            if self.syn.dart && all_ids && depth == 0 && matches!(self.t.get(j), Some(Tk::Op(o)) if *o == "{") {
+                self.i = j;
                 let body = self.parse_lambda_body()?;
                 return Ok(Some(Expr::Lambda(params, body)));
             }

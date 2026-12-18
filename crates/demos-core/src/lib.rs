@@ -141,6 +141,8 @@ pub struct Func {
     pub is_static: bool,
     /// Declared with `export`: exposed to foreign callers under its source name via the target ABI.
     pub is_export: bool,
+    /// Default values for trailing parameters (`fun f(a: Int = 1)`): one entry per param.
+    pub defaults: Vec<Option<Expr>>,
 }
 
 #[derive(Clone, Debug)]
@@ -261,10 +263,12 @@ pub struct Ast {
     pub dart: bool,
     /// Enum declarations: `(name, constants)` so `Color.values()` can build the instance list.
     pub enums: Vec<(String, Vec<String>)>,
+    /// Top-level constant names (`const val N = 42`) — a bare reference calls the 0-arg getter.
+    pub consts: Vec<String>,
 }
 
 impl Default for Ast {
-    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono, externs: Vec::new(), static_init_classes: Vec::new(), extern_types: Vec::new(), extern_sigs: Vec::new(), host_jvm: false, host_clr: false, host_js: false, kotlin: false, dart: false, enums: Vec::new() } }
+    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono, externs: Vec::new(), static_init_classes: Vec::new(), extern_types: Vec::new(), extern_sigs: Vec::new(), host_jvm: false, host_clr: false, host_js: false, kotlin: false, dart: false, enums: Vec::new(), consts: Vec::new() } }
 }
 
 impl Ast {
@@ -325,6 +329,8 @@ struct Emitter {
     loop_depth: core::cell::Cell<usize>,
     /// Enum declarations: (name, constants).
     enums: Vec<(String, Vec<String>)>,
+    /// Top-level constant names.
+    consts: Vec<String>,
     /// Names of abstract/interface methods (empty body) — calls on a closure variable go indirect.
     abstract_methods: alloc::collections::BTreeSet<String>,
     memory: MemoryModel,
@@ -379,6 +385,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         kotlin: ast.kotlin,
         dart: ast.dart,
         enums: ast.enums.clone(),
+        consts: ast.consts.clone(),
     };
     // Register structs with BASE FIELDS FLATTENED IN (single inheritance), so a subclass object
     // stores its superclass's fields too. Base-before-derived order keeps offsets/field names sane.
@@ -853,7 +860,7 @@ fn lift_lambdas_in_expr(e: &mut Expr, lifted: &mut Vec<Func>, counter: &mut usiz
         }
         let mut lp: Vec<(String, Ty)> = caps.iter().map(|c| (c.clone(), Ty::I64)).collect();
         lp.push((String::from("__arg"), Ty::I64));
-        let lf = Func { name: name.clone(), tparams: Vec::new(), params: lp, ret: Ty::I64, body: else_branch, is_static: false, is_export: false };
+        let lf = Func { name: name.clone(), tparams: Vec::new(), params: lp, ret: Ty::I64, body: else_branch, is_static: false, is_export: false, defaults: Vec::new() };
         *changed = true;
         lifted.push(lf);
         *e = Expr::ClosureRef(name, caps);
@@ -885,7 +892,7 @@ fn lift_lambdas_in_expr(e: &mut Expr, lifted: &mut Vec<Func>, counter: &mut usiz
         // Lift: params = caps (as i64) then lambda params (as i64); body = lambda body.
         let mut lp: Vec<(String, Ty)> = caps.iter().map(|c| (c.clone(), Ty::I64)).collect();
         for p in params { lp.push((p.clone(), Ty::I64)); }
-        let lf = Func { name: name.clone(), tparams: Vec::new(), params: lp, ret: Ty::I64, body: bbody, is_static: false, is_export: false };
+        let lf = Func { name: name.clone(), tparams: Vec::new(), params: lp, ret: Ty::I64, body: bbody, is_static: false, is_export: false, defaults: Vec::new() };
         *changed = true;
         // Also lift lambdas nested inside this lambda's body (so they get indices too).
         lifted.push(lf);
@@ -2811,7 +2818,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 Err(_) => match em.fns.get(n) {
                     Some(&fi) => {
                         let is_zero_fn = em.funcs.iter().any(|f| f.name == *n && f.params.is_empty());
-                        if em.kotlin && is_zero_fn {
+                        if (em.kotlin && is_zero_fn) || em.consts.iter().any(|c| c == n) {
                             let rt = ret_ty_of(em, fi);
                             b.call(fi, &[], rt)
                         } else {
@@ -3827,7 +3834,20 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 b.call(fi, &av, rt)
             } else if let Some(&fi) = em.fns.get(&target) {
                 let rt = ret_ty_of(em, fi);
-                let av2 = pack_varargs(em, b, fi, av.clone());
+                // Fill trailing default parameter values (`fun f(a: Int = 1)`).
+                let mut avd = av.clone();
+                if let Some(fdef) = em.funcs.get(fi as usize) {
+                    let want = fdef.params.len();
+                    let dflts = fdef.defaults.clone();
+                    while avd.len() < want {
+                        let k = avd.len();
+                        match dflts.get(k).cloned().flatten() {
+                            Some(d) => { let v = emit_expr(em, b, &d)?; avd.push(v); }
+                            None => break,
+                        }
+                    }
+                }
+                let av2 = pack_varargs(em, b, fi, avd);
                 b.call(fi, &av2, rt)
             } else if em.methods.contains_key(&target) {
                 emit_method_call(em, b, &target, &mut av.clone(), args)?
@@ -3850,6 +3870,17 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let ctor_fi = em.ctors.get(&(target.clone(), args.len() + 1)).copied()
                     .or_else(|| em.fns.get(&ctor_name).copied());
                 if let Some(fi) = ctor_fi {
+                    // Derived ctor: also run the base-class constructor with the same args (demo
+                    // subset: `B(n) : A(n)` passes its args through to A's constructor).
+                    if let Some(base) = &sd.base {
+                        let bctor = alloc::format!("{}____ctor", base);
+                        if let Some(&bfi) = em.fns.get(&bctor) {
+                            let mut bav = alloc::vec![rec];
+                            for a in args { bav.push(emit_expr(em, b, a)?); }
+                            let brt = ret_ty_of(em, bfi);
+                            b.call(bfi, &bav, brt);
+                        }
+                    }
                     let mut cav = alloc::vec![rec];
                     for a in args { cav.push(emit_expr(em, b, a)?); }
                     let rt = ret_ty_of(em, fi);
@@ -4162,9 +4193,9 @@ mod generics_tests {
     fn ast(g: GenericsStrategy) -> Ast {
         let tmpl = Func { name: "twice".into(), tparams: vec!["T".into()],
             params: vec![("a".into(), Ty::I64)], ret: Ty::I64,
-            body: vec![Stmt::Return(Expr::Bin(BinOp::Add, Box::new(Expr::Var("a".into())), Box::new(Expr::Var("a".into()))))], is_static: false, is_export: false };
+            body: vec![Stmt::Return(Expr::Bin(BinOp::Add, Box::new(Expr::Var("a".into())), Box::new(Expr::Var("a".into()))))], is_static: false, is_export: false, defaults: Vec::new() };
         let main = Func { name: "main".into(), tparams: vec![], params: vec![], ret: Ty::Unit,
-            body: vec![Stmt::ExprStmt(Expr::Call("twice<i64>".into(), vec![Expr::Int(21)]))], is_static: false, is_export: false };
+            body: vec![Stmt::ExprStmt(Expr::Call("twice<i64>".into(), vec![Expr::Int(21)]))], is_static: false, is_export: false, defaults: Vec::new() };
         Ast { funcs: vec![main, tmpl], structs: vec![], memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: g }
     }
     #[test]

@@ -351,7 +351,7 @@ pub fn parse(src: &str, print_name: &'static str, clojure: bool) -> Result<Ast, 
                         _ => return Err("sx: defn needs [params]".to_string()),
                     };
                     let body = sexpr_body(&items[3..], &cx)?;
-                    funcs.push(Func { name, tparams: Vec::new(), params, ret: Ty::I64, body, is_static: false, is_export: false });
+                    funcs.push(Func { name, tparams: Vec::new(), params, ret: Ty::I64, body, is_static: false, is_export: false, defaults: Vec::new() });
                 } else {
                     // Racket style: (define (f x y) body...)
                     let sig = match items.get(1) {
@@ -371,7 +371,7 @@ pub fn parse(src: &str, print_name: &'static str, clojure: bool) -> Result<Ast, 
                         else { return Err("sx: param name".to_string()); }
                     }
                     let body = sexpr_body(&items[2..], &cx)?;
-                    funcs.push(Func { name, tparams: Vec::new(), params, ret: Ty::I64, body, is_static: false, is_export: false });
+                    funcs.push(Func { name, tparams: Vec::new(), params, ret: Ty::I64, body, is_static: false, is_export: false, defaults: Vec::new() });
                 }
             } else if is_defvar && items.len() == 3 {
                 // top-level constant: ignore for execution, but keep the symbol available.
@@ -398,5 +398,6 @@ pub fn parse(src: &str, print_name: &'static str, clojure: bool) -> Result<Ast, 
         kotlin: false,
     dart: false,
         enums: Vec::new(),
+        consts: Vec::new(),
     })
 }

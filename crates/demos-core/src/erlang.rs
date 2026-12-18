@@ -810,7 +810,7 @@ pub fn parse(src: &str) -> Result<Ast, String> {
             let call = Expr::Call(String::from("__apply"), alloc::vec![lam, Expr::Var(arg0)]);
             alloc::vec![Stmt::Return(call)]
         };
-        funcs.push(Func { name, tparams: Vec::new(), params, ret: Ty::I64, body, is_static: false, is_export });
+        funcs.push(Func { name, tparams: Vec::new(), params, ret: Ty::I64, body, is_static: false, is_export, defaults: Vec::new() });
     }
     if funcs.is_empty() { return Err("erl: no functions".into()); }
     Ok(Ast {
@@ -829,5 +829,6 @@ pub fn parse(src: &str) -> Result<Ast, String> {
         kotlin: false,
     dart: false,
         enums: Vec::new(),
+        consts: Vec::new(),
     })
 }

@@ -326,7 +326,7 @@ impl P {
         let params = self.parse_params()?;
         self.eat_op("{")?;
         let body = self.parse_block_body()?;
-        Ok(Func { name, tparams: Vec::new(), params, ret, body, is_static: false, is_export: false })
+        Ok(Func { name, tparams: Vec::new(), params, ret, body, is_static: false, is_export: false, defaults: Vec::new() })
     }
 
     fn parse_template_func(&mut self) -> Result<Func, String> {
@@ -369,9 +369,9 @@ impl P {
             // `name<int>(...)` resolves to it directly (the generic template is an ordinary Func
             // created by parse_template_func; a specialization is just a concrete Func).
             name = alloc::format!("{}__{}", name, spec_args.join("_"));
-            return Ok(Func { name, tparams: Vec::new(), params, ret, body, is_static: false, is_export: false });
+            return Ok(Func { name, tparams: Vec::new(), params, ret, body, is_static: false, is_export: false, defaults: Vec::new() });
         }
-        Ok(Func { name, tparams, params, ret, body, is_static: false, is_export: false })
+        Ok(Func { name, tparams, params, ret, body, is_static: false, is_export: false, defaults: Vec::new() })
     }
 
     fn parse_params(&mut self) -> Result<Vec<(String, Ty)>, String> {
@@ -460,7 +460,7 @@ impl P {
                 let params = self.parse_params()?;
                 self.eat_op("{")?;
                 let body = self.parse_block_body()?;
-                methods.push(Func { name: mname, tparams: Vec::new(), params, ret: mt, body, is_static: false, is_export: false });
+                methods.push(Func { name: mname, tparams: Vec::new(), params, ret: mt, body, is_static: false, is_export: false, defaults: Vec::new() });
             } else {
                 self.eat_op(";")?;
                 fields.push((mname, mt));

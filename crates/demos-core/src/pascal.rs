@@ -337,7 +337,7 @@ impl P {
                 // forward decl (`procedure X;` in interface) has no body; skip until `begin` or `end`
                 if !self.at_id("begin") {
                     // This is a forward declaration (common in Delphi interface sections).
-                    methods.push(crate::Func { name: mname, tparams: alloc::vec::Vec::new(), params, ret: Ty::I64, body: alloc::vec::Vec::new(), is_static: false, is_export: false });
+                    methods.push(crate::Func { name: mname, tparams: alloc::vec::Vec::new(), params, ret: Ty::I64, body: alloc::vec::Vec::new(), is_static: false, is_export: false, defaults: Vec::new() });
                     continue;
                 }
                 // inline method body (rare) — parse it
@@ -346,7 +346,7 @@ impl P {
                 let body = self.compound()?;
                 self.result_var = saved;
                 if self.at_op(";") { self.i += 1; }
-                methods.push(crate::Func { name: mname, tparams: alloc::vec::Vec::new(), params, ret: Ty::I64, body, is_static: false, is_export: false });
+                methods.push(crate::Func { name: mname, tparams: alloc::vec::Vec::new(), params, ret: Ty::I64, body, is_static: false, is_export: false, defaults: Vec::new() });
                 continue;
             }
             // variant-record part: `case [tag:] TagType of 0: (w: integer); 1: (h: integer);`
@@ -557,7 +557,7 @@ pub fn parse(src: &str, print: &'static str) -> Result<Ast, String> {
             if !prologue.is_empty() { prologue.append(&mut body); body = prologue; }
             // trailing `.` (program terminator)
             if p.at_op(".") { p.i += 1; }
-            funcs.push(crate::Func { name: alloc::string::String::from("main"), tparams: alloc::vec::Vec::new(), params: alloc::vec::Vec::new(), ret: Ty::I64, body, is_static: false, is_export: false });
+            funcs.push(crate::Func { name: alloc::string::String::from("main"), tparams: alloc::vec::Vec::new(), params: alloc::vec::Vec::new(), ret: Ty::I64, body, is_static: false, is_export: false, defaults: Vec::new() });
             continue;
         }
         // `type` section: `TName = class ... end;` / `= record ... end;`
@@ -628,7 +628,7 @@ pub fn parse(src: &str, print: &'static str) -> Result<Ast, String> {
         let body = p.compound()?;
         p.result_var = None;
         p.expect_op(";")?;
-        funcs.push(Func { name, tparams: Vec::new(), params, ret: Ty::I64, body, is_static: false, is_export: false });
+        funcs.push(Func { name, tparams: Vec::new(), params, ret: Ty::I64, body, is_static: false, is_export: false, defaults: Vec::new() });
     }
     if funcs.is_empty() { return Err("pas: no procedures".into()); }
     Ok(Ast {
@@ -647,5 +647,6 @@ pub fn parse(src: &str, print: &'static str) -> Result<Ast, String> {
         kotlin: false,
     dart: false,
         enums: Vec::new(),
+        consts: Vec::new(),
     })
 }
