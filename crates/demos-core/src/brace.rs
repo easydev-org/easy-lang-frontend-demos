@@ -300,8 +300,8 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
     // pseudo-object created once at entry; static field reads/writes inside static methods and
     // `__static_init` are rewritten to that instance's fields (via a global `__staticinit_<Class>`
     // variable in the emitter).
-    ast.static_init_classes = p.static_fields.iter().filter(|(c, _)| {
-        ast.structs.iter().any(|s| &s.name == c && s.methods.iter().any(|m| m.name == "__static_init"))
+    ast.static_init_classes = p.static_fields.iter().filter(|(c, f)| {
+        ast.structs.iter().any(|s| &s.name == c && (s.methods.iter().any(|m| m.name == "__static_init") || s.fields.iter().any(|(fname, _)| fname == f)))
     }).map(|(c, _)| c.clone()).collect();
     ast.static_init_classes.sort(); ast.static_init_classes.dedup();
     Ok(ast)
@@ -630,6 +630,7 @@ impl P {
         let mut fields = Vec::new();
         let mut field_inits: Vec<(String, Expr)> = Vec::new();
         let mut methods = Vec::new();
+        let mut static_inits: Vec<(String, Expr)> = Vec::new();
         while !self.at_op("}") {
             // Skip annotations `@Name(...)` before a member declaration.
             while self.at_op("@") {
@@ -822,6 +823,11 @@ impl P {
             } else {
                 fields.push((mname.clone(), mt));
                 if is_static { self.static_fields.push((name.clone(), mname.clone())); }
+                if self.at_op("=") {
+                    self.i += 1;
+                    let init = self.expr()?;
+                    if is_static { static_inits.push((mname.clone(), init)); } else { field_inits.push((mname.clone(), init)); }
+                }
                 if self.at_op(";") { self.i += 1; }
                 let _ = save;
             }
@@ -835,6 +841,12 @@ impl P {
                 Stmt::FieldAssign(Expr::Var(String::from("this")), n, e)
             }).collect();
             methods.push(Func { name: String::from("__fieldinit"), tparams: Vec::new(), params: Vec::new(), ret: Ty::Unit, body, is_static: false, is_export: false });
+        }
+        if !static_inits.is_empty() {
+            let mut body: Vec<Stmt> = methods.iter().find(|m| m.name == "__static_init").map(|m| m.body.clone()).unwrap_or_default();
+            for (n, e) in static_inits { body.push(Stmt::FieldAssign(Expr::Var(String::from("this")), n, e)); }
+            if let Some(m) = methods.iter_mut().find(|m| m.name == "__static_init") { m.body = body; }
+            else { methods.push(Func { name: String::from("__static_init"), tparams: Vec::new(), params: Vec::new(), ret: Ty::Unit, body, is_static: true, is_export: false }); }
         }
         // Generic field types (`T v;`): a field declared with a type parameter is a value slot.
         self.cur_class = prev_class;
@@ -941,6 +953,14 @@ impl P {
 
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
         if self.at_op(";") { self.i += 1; return Ok(Stmt::ExprStmt(Expr::Int(0))); }
+        // Java labeled loop: `outer: for (...) { ... }` / `outer: while (...) { ... }`.
+        if let Tk::Id(lbl) = self.peek().clone() {
+            if matches!(self.peek_n(1), Tk::Op(":")) && matches!(self.peek_n(2), Tk::Id(w) if matches!(w.as_str(), "for" | "while" | "do")) {
+                self.i += 2;
+                let inner = self.parse_stmt()?;
+                return Ok(Stmt::Labeled(lbl, Box::new(inner)));
+            }
+        }
         // declaration: <decl_keyword> name = expr;   OR  <decl_keyword> name  (uninit)
         let w0 = if let Tk::Id(w) = self.peek().clone() { Some(w) } else { None };
         if let Some(w) = &w0 {
@@ -1117,6 +1137,29 @@ impl P {
         // try { .. } catch (T e) { .. } catch (e: T) { .. } [finally { .. }]
         if self.at_kw("try") {
             self.i += 1;
+            let mut resources: Vec<Stmt> = Vec::new();
+            if self.at_op("(") {
+                self.i += 1;
+                while !self.at_op(")") && !matches!(self.peek(), Tk::Eof) {
+                    // resource: `var x = expr` / `Type x = expr`
+                    if self.at_kw("var") || self.at_kw("final") {
+                        self.i += 1;
+                        let rn = self.ident()?;
+                        let re = if self.at_op("=") { self.i += 1; self.expr()? } else { Expr::Int(0) };
+                        resources.push(Stmt::Let(rn, None, re));
+                    } else if let (Tk::Id(_), Tk::Id(_)) = (self.peek().clone(), self.peek_n(1).clone()) {
+                        let _t = self.ty()?;
+                        let rn = self.ident()?;
+                        let re = if self.at_op("=") { self.i += 1; self.expr()? } else { Expr::Int(0) };
+                        resources.push(Stmt::Let(rn, None, re));
+                    } else {
+                        let re = self.expr()?;
+                        resources.push(Stmt::ExprStmt(re));
+                    }
+                    if self.at_op(";") { self.i += 1; } else { break; }
+                }
+                self.eat_op(")")?;
+            }
             let body = self.parse_block_as_stmts()?;
             let mut cvar: Option<String> = None;
             let mut ctype: Option<String> = None;
@@ -1165,6 +1208,10 @@ impl P {
             if self.at_kw("finally") { self.i += 1; saw_finally = Some(self.parse_block_as_stmts()?); }
             // attach finally to the OUTERMOST try
             if let Stmt::Try(_, _, _, _, ref mut fin) = try_stmt { *fin = saw_finally.unwrap_or_default(); }
+            if !resources.is_empty() {
+                resources.push(try_stmt);
+                return Ok(Stmt::Block(resources));
+            }
             return Ok(try_stmt);
         }
         if self.at_kw("throw") {
@@ -1180,8 +1227,18 @@ impl P {
             self.end_stmt()?;
             return Ok(Stmt::Return(e));
         }
-        if self.at_kw("break") { self.i += 1; self.end_stmt()?; return Ok(Stmt::Break); }
-        if self.at_kw("continue") { self.i += 1; self.end_stmt()?; return Ok(Stmt::Continue); }
+        if self.at_kw("break") {
+            self.i += 1;
+            let lbl = if let Tk::Id(n) = self.peek().clone() { self.i += 1; Some(n) } else { None };
+            self.end_stmt()?;
+            return Ok(match lbl { Some(n) => Stmt::BreakLabel(n), None => Stmt::Break });
+        }
+        if self.at_kw("continue") {
+            self.i += 1;
+            let lbl = if let Tk::Id(n) = self.peek().clone() { self.i += 1; Some(n) } else { None };
+            self.end_stmt()?;
+            return Ok(match lbl { Some(n) => Stmt::ContinueLabel(n), None => Stmt::Continue });
+        }
         // Go short declaration: `name := expr` (type inferred) — treat as a `let`.
         if let (Tk::Id(name), Tk::Op(op)) = (self.peek().clone(), self.peek_n(1).clone()) {
             if op == ":=" {
@@ -1745,6 +1802,23 @@ impl P {
     fn cmp(&mut self) -> Result<Expr, String> {
         let mut l = self.add()?;
         loop {
+            // Java `x instanceof T` / pattern matching `x instanceof T s`.
+            if self.at_kw("instanceof") {
+                self.i += 1;
+                let _ty = self.ident()?;
+                if self.at_op("<") {
+                    let mut depth = 0i32;
+                    while !matches!(self.peek(), Tk::Eof) {
+                        if self.at_op("<") { depth += 1; } else if self.at_op(">") { depth -= 1; if depth == 0 { self.i += 1; break; } }
+                        self.i += 1;
+                    }
+                }
+                let bind = if let Tk::Id(n) = self.peek().clone() {
+                    if !matches!(n.as_str(), "and" | "or" | "else") && !self.at_op(")") { self.i += 1; n } else { String::new() }
+                } else { String::new() };
+                l = Expr::Call(alloc::string::String::from("__instanceof"), alloc::vec![l, Expr::Str(bind)]);
+                continue;
+            }
             let op = if self.at_op("==") { BinOp::Eq } else if self.at_op("!=") { BinOp::Ne }
                 else if self.at_op("<=") { BinOp::Le } else if self.at_op(">=") { BinOp::Ge }
                 else if self.at_op("<") { BinOp::Lt } else if self.at_op(">") { BinOp::Gt } else { break };
@@ -1824,8 +1898,25 @@ impl P {
                     }
                     self.i = save;
                 }
+                let is_coloncolon = self.at_op("::");
                 self.i += 1;
                 let f = self.ident()?;
+                // Java method reference `P::sq` / `Integer::intValue` — a first-class function value.
+                if is_coloncolon && !self.at_op("(") {
+                    if let Expr::Var(cls) = &e {
+                        if cls.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) {
+                            if matches!(f.as_str(), "intValue" | "longValue" | "doubleValue" | "toString" | "valueOf") {
+                                // Boxed identity method reference: `Integer::intValue` -> `x -> x`.
+                                e = Expr::Lambda(alloc::vec![String::from("it")], alloc::vec![Stmt::Return(Expr::Var(String::from("it")))]);
+                                continue;
+                            }
+                            e = Expr::FnRef(alloc::format!("{}__{}", cls, f));
+                            continue;
+                        }
+                    }
+                    e = Expr::FnRef(f);
+                    continue;
+                }
                 // Detect a print builtin written as a dotted path, e.g. `console.log`,
                 // `System.out.println`, `System.Console.WriteLine`, `io.println`. We rebuild the
                 // path seen so far (receiver expression as text) and match it against the syntax's
@@ -1854,7 +1945,8 @@ impl P {
                     self.eat_op(")")?;
                     // Library static calls: `Math.max(...)`, `System.Math.Max(...)`, `Integer.parseInt(...)`
                     // — keep the receiver path in the callee name so the emitter can map them.
-                    let is_lib = matches!(recv_path.as_str(), "Math" | "System.Math" | "Integer" | "Long" | "Int32" | "Console" | "String");
+                    let is_lib = matches!(recv_path.as_str(), "Math" | "System.Math" | "Integer" | "Long" | "Int32" | "Console" | "String"
+                        | "Arrays" | "Collections" | "Objects" | "Character" | "Boolean" | "Double" | "Float" | "Short" | "Byte" | "System");
                     e = if is_lib {
                         Expr::Call(alloc::format!("{}.{}", recv_path, f), args[1..].to_vec())
                     } else {
@@ -2009,6 +2101,39 @@ impl P {
                     }
                     self.eat_op(")")?;
                 }
+                // Java anonymous class: `new F() { public int apply(int x) { ... } }` — a
+                // single-method anonymous implementation is semantically a lambda over the
+                // interface's functional method.
+                if self.at_op("{") {
+                    let save = self.i;
+                    self.i += 1;
+                    let mut anon: Option<Expr> = None;
+                    while !self.at_op("}") && !matches!(self.peek(), Tk::Eof) {
+                        while self.at_op("@") { self.i += 1; if matches!(self.peek(), Tk::Id(_)) { self.i += 1; } }
+                        while self.at_kw("public") || self.at_kw("private") || self.at_kw("protected") || self.at_kw("static") || self.at_kw("final") || self.at_kw("abstract") { self.i += 1; }
+                        if self.at_op("}") { break; }
+                        let _rt = self.ty()?;
+                        let _mname = self.ident()?;
+                        let (params, _ret) = self.parse_sig()?;
+                        if self.at_kw("throws") { self.i += 1; while matches!(self.peek(), Tk::Id(_)) || self.at_op(",") || self.at_op(".") { self.i += 1; } }
+                        if self.at_op("{") {
+                            self.eat_op("{")?;
+                            let prev_cf = core::mem::replace(&mut self.cur_fields, Vec::new());
+                            let prev_loc = core::mem::replace(&mut self.cur_locals, params.iter().map(|(n, _)| n.clone()).collect());
+                            let body = self.parse_block_body()?;
+                            self.cur_fields = prev_cf; self.cur_locals = prev_loc;
+                            if anon.is_none() {
+                                let pnames: Vec<String> = params.iter().map(|(n, _)| n.clone()).collect();
+                                anon = Some(Expr::Lambda(pnames, body));
+                            }
+                        } else {
+                            self.i += 1;
+                        }
+                    }
+                    if self.at_op("}") { self.i += 1; }
+                    if let Some(e) = anon { return Ok(e); }
+                    self.i = save;
+                }
                 // Java/C# array allocation: `new int[N]` / `new long[n]` -> N zero-initialised
                 // elements. Represented as a list of N zeros (a real array value on every target).
                 if self.at_op("[") {
@@ -2031,7 +2156,17 @@ impl P {
                     self.i += 1;
                     let n = self.expr()?;
                     self.eat_op("]")?;
-                    return Ok(Expr::Call(String::from("__zeros"), alloc::vec![n]));
+                    let mut dims = alloc::vec![n];
+                    while self.at_op("[") {
+                        self.i += 1;
+                        let d = self.expr()?;
+                        self.eat_op("]")?;
+                        dims.push(d);
+                    }
+                    if dims.len() > 1 {
+                        return Ok(Expr::Call(String::from("__mdzeros"), dims));
+                    }
+                    return Ok(Expr::Call(String::from("__zeros"), alloc::vec![dims.remove(0)]));
                 }
                 // Common generic collections start empty (a list cell) so `.add/.get/.size` work;
                 // other `new T()` stays a struct construction.

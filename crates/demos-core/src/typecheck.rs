@@ -119,6 +119,7 @@ fn check_stmt(s: &Stmt, env: &mut BTreeMap<String, CT>, ret: Option<CT>, fname: 
         }
         Stmt::If(c, t, e) => { check_block(t, env, ret, fname)?; check_block(e, env, ret, fname)?; Ok(()) }
         Stmt::While(c, b) => { check_block(b, env, ret, fname)?; Ok(()) }
+        Stmt::Labeled(_, inner) => check_stmt(inner, env, ret, fname),
         Stmt::Block(b) => check_block(b, env, ret, fname),
         _ => Ok(()),
     }

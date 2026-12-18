@@ -105,6 +105,11 @@ pub enum Stmt {
     Return(Expr),
     Break,
     Continue,
+    /// `break label` / `continue label` (Java labeled loops).
+    BreakLabel(String),
+    ContinueLabel(String),
+    /// `label: loopStmt` (Java labeled loop).
+    Labeled(String, Box<Stmt>),
     /// A sequence of statements (used to desugar `for` into init + while).
     Block(Vec<Stmt>),
     /// `try { body } catch (e) { handler } finally { fin }` — exception handling.
@@ -274,6 +279,8 @@ struct Emitter {
     varargs: BTreeMap<u16, usize>,
     /// Classes that have a `static { ... }` block.
     static_classes: Vec<String>,
+    /// Active loop labels (innermost last) while emitting a loop body.
+    label_depth: core::cell::RefCell<Vec<String>>,
     /// Names of abstract/interface methods (empty body) — calls on a closure variable go indirect.
     abstract_methods: alloc::collections::BTreeSet<String>,
     memory: MemoryModel,
@@ -306,6 +313,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         ctors: BTreeMap::new(),
         varargs: BTreeMap::new(),
         static_classes: ast.static_init_classes.clone(),
+        label_depth: core::cell::RefCell::new(Vec::new()),
         abstract_methods: ast.structs.iter().flat_map(|s| s.methods.iter()).filter(|m| m.body.is_empty() && m.name != "__ctor").map(|m| m.name.clone()).collect(),
         memory: ast.memory,
         generics: ast.generics,
@@ -392,6 +400,12 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
             let mut m2 = m.clone();
             // `static` members have no receiver. A `static main` is the program entry: emit it as
             // plain `main` (so ProgramBuilder moves it to funcs[0]) rather than `Class__main`.
+            if m2.is_static && m.name == "__static_init" {
+                m2.name = alloc::format!("{}____static_init", s.name);
+                m2.params = alloc::vec![(String::from("this"), Ty::Unit)];
+                ordered.push(m2);
+                continue;
+            }
             if m2.is_static {
                 let is_entry = m.name == "main" || m.name == "Main";
                 m2.name = if is_entry { String::from("main") } else { alloc::format!("{}__{}", s.name, m.name) };
@@ -515,7 +529,8 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     }
     // Register constructors by (class, arity including `this`).
     for (i, f) in ordered.iter().enumerate() {
-        if let Some(cls) = f.name.strip_suffix("____ctor") {
+        let base = f.name.rsplit_once("##").map(|(b, _)| b).unwrap_or(&f.name);
+        if let Some(cls) = base.strip_suffix("____ctor") {
             em.ctors.insert((cls.to_string(), f.params.len()), i as u16);
         }
     }
@@ -546,11 +561,15 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         if let Some(mi) = main_idx {
             let mut mf = ordered[mi].clone();
             let mut pre: Vec<Stmt> = Vec::new();
+            let main_cls = em.structs.iter().find(|(_, sd)| sd.methods.iter().any(|m| m.is_static && (m.name == "main" || m.name == "Main"))).map(|(c, _)| c.clone());
             for cls in &ast.static_init_classes {
-                pre.push(Stmt::Let(alloc::format!("__static_{}", cls), None, Expr::Call(alloc::format!("__new_{}", cls), Vec::new())));
+                let nm = if main_cls.as_ref().map(|s| s.as_str()) == Some(cls) { String::from("this") } else { alloc::format!("__static_{}", cls) };
+                pre.push(Stmt::Let(nm, None, Expr::Call(alloc::format!("__new_{}", cls), Vec::new())));
             }
             for (fname, _) in &static_inits {
-                pre.push(Stmt::ExprStmt(Expr::Call(fname.clone(), Vec::new())));
+                let cls = fname.strip_suffix("____static_init").unwrap_or(fname);
+                let nm = if main_cls.as_ref().map(|s| s.as_str()) == Some(cls) { String::from("this") } else { alloc::format!("__static_{}", cls) };
+                pre.push(Stmt::ExprStmt(Expr::Call(fname.clone(), alloc::vec![Expr::Var(nm)])));
             }
             pre.extend(core::mem::take(&mut mf.body));
             mf.body = pre;
@@ -622,7 +641,8 @@ fn collect_used(st: &Stmt, used: &mut alloc::collections::BTreeSet<String>) {
         Stmt::Block(b) => for x in b { collect_used(x, used); },
         Stmt::Try(t, _, _, h, fin) => { for x in t { collect_used(x, used); } for x in h { collect_used(x, used); } for x in fin { collect_used(x, used); } }
         Stmt::ForEach(_, c, b) => { collect_used_expr(c, used); for x in b { collect_used(x, used); } }
-        Stmt::Break | Stmt::Continue => {}
+        Stmt::Labeled(_, inner) => collect_used(inner, used),
+        Stmt::Break | Stmt::Continue | Stmt::BreakLabel(_) | Stmt::ContinueLabel(_) => {}
     }
 }
 
@@ -653,9 +673,10 @@ fn lift_lambdas_in_stmts(stmts: &mut Vec<Stmt>, lifted: &mut Vec<Func>, counter:
             Stmt::If(c, t, e) => { lift_lambdas_in_expr(c, lifted, counter, changed); lift_lambdas_in_stmts(t, lifted, counter, changed); lift_lambdas_in_stmts(e, lifted, counter, changed); }
             Stmt::While(c, b) => { lift_lambdas_in_expr(c, lifted, counter, changed); lift_lambdas_in_stmts(b, lifted, counter, changed); }
             Stmt::Block(b) => lift_lambdas_in_stmts(b, lifted, counter, changed),
+            Stmt::Labeled(_, inner) => { let mut v = alloc::vec![core::mem::replace(&mut **inner, Stmt::Break)]; lift_lambdas_in_stmts(&mut v, lifted, counter, changed); **inner = v.remove(0); }
             Stmt::Try(t, _, _, h, fin) => { lift_lambdas_in_stmts(t, lifted, counter, changed); lift_lambdas_in_stmts(h, lifted, counter, changed); lift_lambdas_in_stmts(fin, lifted, counter, changed); }
             Stmt::ForEach(_, c, b) => { lift_lambdas_in_expr(c, lifted, counter, changed); lift_lambdas_in_stmts(b, lifted, counter, changed); }
-            Stmt::Break | Stmt::Continue => {}
+            Stmt::Break | Stmt::Continue | Stmt::BreakLabel(_) | Stmt::ContinueLabel(_) => {}
         }
     }
 }
@@ -785,8 +806,9 @@ fn walk_stmts_for_calls(s: &Stmt, f: &mut impl FnMut(&str, &[Expr])) {
         Stmt::FieldAssign(a, _, v) => { walk_expr_for_calls(a, f); walk_expr_for_calls(v, f); }
         Stmt::If(c, t, e) => { walk_expr_for_calls(c, f); for s in t { walk_stmts_for_calls(s, f); } for s in e { walk_stmts_for_calls(s, f); } }
         Stmt::While(c, b) => { walk_expr_for_calls(c, f); for s in b { walk_stmts_for_calls(s, f); } }
-        Stmt::Break | Stmt::Continue => {}
+        Stmt::Break | Stmt::Continue | Stmt::BreakLabel(_) | Stmt::ContinueLabel(_) => {}
         Stmt::Block(b) => for s in b { walk_stmts_for_calls(s, f); }
+        Stmt::Labeled(_, inner) => walk_stmts_for_calls(inner, f),
         Stmt::Try(t, _, _, c, fin) => { for s in t { walk_stmts_for_calls(s, f); } for s in c { walk_stmts_for_calls(s, f); } for s in fin { walk_stmts_for_calls(s, f); } }
         Stmt::Throw(e) => walk_expr_for_calls(e, f),
         Stmt::ForEach(_, coll, b) => { walk_expr_for_calls(coll, f); for s in b { walk_stmts_for_calls(s, f); } }
@@ -1053,10 +1075,22 @@ fn emit_func(em: &Emitter, f: &Func) -> Result<easy_lang_ir::Func, String> {
     for (n, _) in &f.params { let nm = n.strip_suffix("__va").unwrap_or(n); let r = b.load(nm).map_err(|e| alloc::format!("{}", e))?; let _ = r; }
     // Static methods of a class with a static-initializer block: `this` is the per-class pseudo
     // instance holding its static fields.
-    if f.is_static {
-        if let Some((cls, _)) = f.name.split_once("__") {
-            if em.static_classes.iter().any(|c| c == cls) {
-                if let Ok(sv) = b.load(&alloc::format!("__static_{}", cls)) { b.define("this", sv); }
+    if f.is_static && !f.name.ends_with("____static_init") {
+        let cls_opt = match f.name.split_once("__") {
+            Some((cls, _)) => Some(cls.to_string()),
+            _ => None,
+        };
+        if let Some(cls) = cls_opt {
+            if em.static_classes.iter().any(|c| c == &cls) {
+                match b.load(&alloc::format!("__static_{}", cls)) {
+                    Ok(sv) => { b.define("this", sv); }
+                    Err(_) => {
+                        let flds: Vec<&str> = em.structs.get(&cls).map(|sd| sd.fields.iter().map(|(n, _)| n.as_str()).collect()).unwrap_or_default();
+                        let sv = b.new_obj(&flds);
+                        b.define(&alloc::format!("__static_{}", cls), sv);
+                        b.define("this", sv);
+                    }
+                }
             }
         }
     }
@@ -1082,6 +1116,7 @@ pub fn inject_post_into_continue(body: &mut Vec<Stmt>, post: &Stmt) {
             }
             Stmt::If(_, t, e) => { inject_post_into_continue(t, post); inject_post_into_continue(e, post); }
             Stmt::Block(b) => inject_post_into_continue(b, post),
+            Stmt::Labeled(_, _) => {} // `continue` inside a labeled loop refers to that loop: do not rewrite
             Stmt::Try(t, _, _, h, fin) => {
                 inject_post_into_continue(t, post); inject_post_into_continue(h, post); inject_post_into_continue(fin, post);
             }
@@ -1127,6 +1162,7 @@ fn is_object_expr(e: &Expr) -> bool {
 /// end) and inserting `retain` when an owning variable is copied into another.
 fn emit_stmt_arc(em: &Emitter, b: &mut FnBuilder, s: &Stmt, owned: &mut Vec<String>) -> Result<(), String> {
     match s {
+        Stmt::Labeled(_, _) => { emit_stmt(em, b, s)?; return Ok(()); }
         Stmt::Let(n, dt, e) => {
             // `let x = if c then a else b` -> a REAL value branch (`if_else_value`): only the taken
             // arm runs (recursion-safe), the value joins through a block parameter, and variables
@@ -1314,7 +1350,20 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
                 |bb| emit_block(em, bb, &bc).map_err(SsaError::Msg),
             ).map_err(|e| alloc::format!("{}", e))?;
         }
+        Stmt::Labeled(lbl, inner) => {
+            em.label_depth.borrow_mut().push(lbl.clone());
+            emit_stmt(em, b, inner)?;
+            em.label_depth.borrow_mut().pop();
+        }
         Stmt::Break => { b.break_loop().map_err(|e| alloc::format!("{}", e))?; }
+        Stmt::BreakLabel(lbl) => {
+            let depth = em.label_depth.borrow().iter().rposition(|x| x == lbl).map(|p| em.label_depth.borrow().len() - p).unwrap_or(1);
+            b.break_n(depth).map_err(|e| alloc::format!("{}", e))?;
+        }
+        Stmt::ContinueLabel(lbl) => {
+            let depth = em.label_depth.borrow().iter().rposition(|x| x == lbl).map(|p| em.label_depth.borrow().len() - p).unwrap_or(1);
+            b.continue_n(depth).map_err(|e| alloc::format!("{}", e))?;
+        }
         Stmt::Block(stmts) => { emit_block(em, b, stmts)?; }
         Stmt::Continue => { b.continue_loop().map_err(|e| alloc::format!("{}", e))?; }
         Stmt::Try(body, cvar, cty, handler, fin) => {
@@ -1800,6 +1849,15 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 return Ok(emit_expr(em, b, &args[0])?);
             }
             // `null` — a zero value that is type-compatible with references (Any in the checker).
+            if name == "__instanceof" && args.len() == 2 {
+                let x = emit_expr(em, b, &args[0])?;
+                if let Expr::Str(bind) = &args[1] {
+                    if !bind.is_empty() { b.define(bind, x); }
+                }
+                let z = b.const_i64(0);
+                let is_null = b.bin(BinOp::Eq, x, z);
+                return Ok(b.not(is_null));
+            }
             if name == "__null" {
                 return Ok(b.const_i64(0));
             }
@@ -1881,6 +1939,70 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // `ArrOp::Zeros` (a native int64[] / cranelift heap block / JVM long[]), NOT a
             // growable list — so element access is O(1) with no boxing. The array is 1-based
             // internally (ArrOp convention), so we allocate n+1 and add 1 to every user index.
+            if name == "__mdzeros" && !args.is_empty() {
+                // Multi-dimensional `new T[a][b]...`: nested lists of zero-initialised elements.
+                let mut dims: Vec<u32> = Vec::new();
+                for a in args { dims.push(emit_expr(em, b, a)?); }
+                fn build(b: &mut FnBuilder, dims: &[u32], tag: &mut usize) -> Result<u32, String> {
+                    let n = dims[0];
+                    let lst = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                    if dims.len() == 1 {
+                        let zero = b.const_i64(0);
+                        let one = b.const_i64(1);
+                        let id = *tag; *tag += 1;
+                        let iname = alloc::format!("__mdi{}", id);
+                        let nname = alloc::format!("__mdn{}", id);
+                        b.define(&iname, zero);
+                        b.define(&nname, n);
+                        let iname_c = iname.clone(); let nname_c = nname.clone();
+                        b.while_loop(
+                            |bb| {
+                                let iv = bb.load(&iname_c).map_err(|e| SsaError::Msg(alloc::format!("{}", e)))?;
+                                let nv = bb.load(&nname_c).map_err(|e| SsaError::Msg(alloc::format!("{}", e)))?;
+                                Ok(bb.bin(BinOp::Lt, iv, nv))
+                            },
+                            |bb| {
+                                bb.builtin(easy_lang_ir::B::Append, &[lst, zero], Ty::Unit);
+                                let cur = bb.load(&iname_c).map_err(|e| SsaError::Msg(alloc::format!("{}", e)))?;
+                                let nx = bb.bin(BinOp::Add, cur, one);
+                                bb.define(&iname_c, nx);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(lst);
+                    }
+                    let one = b.const_i64(1);
+                    let zero = b.const_i64(0);
+                    let id = *tag; *tag += 1;
+                    let iname = alloc::format!("__mdi{}", id);
+                    let nname = alloc::format!("__mdn{}", id);
+                    b.define(&iname, zero);
+                    b.define(&nname, n);
+                    let iname_c = iname.clone(); let nname_c = nname.clone();
+                    let rest: Vec<u32> = dims[1..].to_vec();
+                    // Build each row once per iteration by calling `build` inside the loop body
+                    // and appending it to `lst`.
+                    // Use a closure over FnBuilder inside while_loop body; `build` needs &mut FnBuilder.
+                    b.while_loop(
+                        |bb| {
+                            let iv = bb.load(&iname_c).map_err(|e| SsaError::Msg(alloc::format!("{}", e)))?;
+                            let nv = bb.load(&nname_c).map_err(|e| SsaError::Msg(alloc::format!("{}", e)))?;
+                            Ok(bb.bin(BinOp::Lt, iv, nv))
+                        },
+                        |bb| {
+                            let row = build(bb, &rest, tag).map_err(SsaError::Msg)?;
+                            bb.builtin(easy_lang_ir::B::Append, &[lst, row], Ty::Unit);
+                            let cur = bb.load(&iname_c).map_err(|e| SsaError::Msg(alloc::format!("{}", e)))?;
+                            let nx = bb.bin(BinOp::Add, cur, one);
+                            bb.define(&iname_c, nx);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(lst);
+                }
+                let mut tag = b.block_count() * 1000;
+                return build(b, &dims, &mut tag);
+            }
             if name == "__zeros" && args.len() == 1 {
                 let n = emit_expr(em, b, &args[0])?;
                 let one = b.const_i64(1);
@@ -2130,8 +2252,8 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // Java `Arrays.sort(a)` — in-place sort; `Arrays.toString(a)`; `Arrays.fill(a, v)`.
             if target == "Arrays.sort" && av.len() == 1 {
                 let sorted = b.builtin(easy_lang_ir::B::Sorted, &[av[0]], Ty::Unit);
-                // replace contents in place: re-push elements into the same list handle is complex;
-                // return the sorted list value instead (used as statement is rare).
+                // In-place semantics: rebind the array variable to the sorted list.
+                if let Expr::Var(v) = &args[0] { b.define(v, sorted); }
                 return Ok(sorted);
             }
             if target == "Arrays.toString" && av.len() == 1 {
@@ -2222,9 +2344,15 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 return Ok(b.bin(BinOp::Eq, n, z));
             }
             // JS array higher-order methods: `xs.map(f)`, `xs.filter(f)`, `xs.forEach(f)`.
-            if (target == "map" || target == "filter" || target == "forEach" || target == "Select" || target == "Where") && av.len() == 2 {
-                let which = match target.as_str() { "Select" => "map", "Where" => "filter", other => other };
+            // Java Stream pipeline methods are lowered the same way (a stream is a list value):
+            // `.stream()` is the identity and `.mapToInt(f)` is `map(f)`.
+            if (target == "map" || target == "filter" || target == "forEach" || target == "Select" || target == "Where"
+                || target == "mapToInt" || target == "mapToLong" || target == "mapToDouble") && av.len() == 2 {
+                let which = match target.as_str() { "Select" => "map", "Where" => "filter", "mapToInt" | "mapToLong" | "mapToDouble" => "map", other => other };
                 return emit_array_method(em, b, which, av[0], av[1]);
+            }
+            if target == "stream" && av.len() == 1 {
+                return Ok(av[0]);
             }
             // `xs.join(sep)`.
             if target == "join" && av.len() == 2 {

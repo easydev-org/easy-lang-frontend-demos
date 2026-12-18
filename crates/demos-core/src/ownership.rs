@@ -113,7 +113,8 @@ fn check_stmt(s: &Stmt, env: &mut BTreeMap<String, State>) -> Result<(), String>
             *env = be;
             Ok(())
         }
-        Stmt::Break | Stmt::Continue => Ok(()),
+        Stmt::Break | Stmt::Continue | Stmt::BreakLabel(_) | Stmt::ContinueLabel(_) => Ok(()),
+        Stmt::Labeled(_, inner) => check_stmt(inner, env),
         Stmt::Block(b) => check_block(b, env),
     }
 }
