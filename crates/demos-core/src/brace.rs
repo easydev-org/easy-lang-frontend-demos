@@ -312,7 +312,7 @@ fn tokenize_with(src: &str, interp: bool) -> Result<Vec<Tk>, String> {
 /// Parse `src` with the given surface `Syntax` into a `demos_core::Ast`.
 pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
     let toks = tokenize_with(src, syn.kotlin || syn.dart)?;
-    let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false, no_brace_lit: false, cur_fields: Vec::new(), cur_locals: Vec::new(), enums: Vec::new(), cur_class: String::new(), static_fields: Vec::new(), const_names: Vec::new(), cur_defaults: Vec::new(), mixins: alloc::collections::BTreeMap::new(), pending_mixins: Vec::new(), fn_names: alloc::collections::BTreeSet::new() };
+    let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false, no_brace_lit: false, cur_fields: Vec::new(), cur_locals: Vec::new(), enums: Vec::new(), cur_class: String::new(), static_fields: Vec::new(), const_names: Vec::new(), cur_defaults: Vec::new(), mixins: alloc::collections::BTreeMap::new(), pending_mixins: Vec::new(), fn_names: alloc::collections::BTreeSet::new(), proto_methods: Vec::new(), pending_structs: Vec::new() };
     let mut ast = Ast::new().with_memory(syn.memory).with_types(syn.types).with_generics(syn.generics);
     ast.host_jvm = syn.host_jvm;
     ast.host_clr = syn.host_clr;
@@ -509,6 +509,27 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
     // pseudo-object created once at entry; static field reads/writes inside static methods and
     // `__static_init` are rewritten to that instance's fields (via a global `__staticinit_<Class>`
     // variable in the emitter).
+    for sd in p.pending_structs.drain(..) {
+        if !ast.structs.iter().any(|s| s.name == sd.name) { ast.structs.push(sd); }
+    }
+    // Attach JS prototype methods `P.prototype.f = function(...) {...}` to their classes; if the
+    // constructor was a plain `function P() {}` (not a class), create a struct for it.
+    for (cls, mname, e) in p.proto_methods.drain(..) {
+        let lam = match e {
+            Expr::Lambda(params, body) => Some((params, body)),
+            Expr::FnRef(f) => ast.funcs.iter().find(|f2| f2.name == f).map(|f2| (f2.params.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(), f2.body.clone())),
+            _ => None,
+        };
+        let Some((params, body)) = lam else { continue; };
+        if !ast.structs.iter().any(|s| s.name == cls) {
+            ast.structs.push(StructDecl { name: cls.clone(), tparams: Vec::new(), base: None, ifaces: Vec::new(), fields: Vec::new(), methods: Vec::new() });
+        }
+        if let Some(sd) = ast.structs.iter_mut().find(|s| s.name == cls) {
+            if !sd.methods.iter().any(|m| m.name == mname) {
+                sd.methods.push(Func { name: mname, tparams: Vec::new(), params: params.into_iter().map(|p| (p, Ty::I64)).collect(), ret: Ty::I64, body, is_static: false, is_export: false, defaults: Vec::new() });
+            }
+        }
+    }
     ast.enums = p.enums.clone();
     ast.consts = p.const_names.clone();
     ast.static_init_classes = p.static_fields.iter().filter(|(c, f)| {
@@ -547,7 +568,7 @@ fn expr_path(e: &Expr) -> alloc::string::String {
     }
 }
 
-struct P { t: Vec<Tk>, i: usize, syn: Syntax, in_method: bool, no_brace_lit: bool, cur_fields: Vec<String>, cur_locals: Vec<String>, enums: Vec<(String, Vec<String>)>, cur_class: String, static_fields: Vec<(String, String)>, const_names: Vec<String>, cur_defaults: Vec<Option<Expr>>, mixins: alloc::collections::BTreeMap<String, Vec<Func>>, pending_mixins: Vec<Func>, fn_names: alloc::collections::BTreeSet<String> }
+struct P { t: Vec<Tk>, i: usize, syn: Syntax, in_method: bool, no_brace_lit: bool, cur_fields: Vec<String>, cur_locals: Vec<String>, enums: Vec<(String, Vec<String>)>, cur_class: String, static_fields: Vec<(String, String)>, const_names: Vec<String>, cur_defaults: Vec<Option<Expr>>, mixins: alloc::collections::BTreeMap<String, Vec<Func>>, pending_mixins: Vec<Func>, fn_names: alloc::collections::BTreeSet<String>, proto_methods: Vec<(String, String, Expr)>, pending_structs: Vec<StructDecl> }
 
 impl P {
     fn peek(&self) -> &Tk { self.t.get(self.i).unwrap_or(&Tk::Eof) }
@@ -1920,6 +1941,12 @@ impl P {
             self.end_stmt()?;
             return Ok(Stmt::Let(n, None, init));
         }
+        // JS `class P { ... }` declaration inside a function body: hoist to a top-level struct.
+        if (self.at_kw("class") || self.at_kw("interface")) && matches!(self.peek_n(1), Tk::Id(_)) {
+            let sd = self.parse_class()?;
+            self.pending_structs.push(sd);
+            return Ok(Stmt::ExprStmt(Expr::Int(0)));
+        }
         // JS nested function declaration `function f(a, b) { ... }` inside a block -> closure let.
         if !self.syn.func_keyword.is_empty() && self.at_kw(self.syn.func_keyword) && matches!(self.peek_n(1), Tk::Id(_)) {
             let f = self.parse_func()?;
@@ -2296,6 +2323,21 @@ impl P {
                 self.end_stmt()?;
                 return Ok(Stmt::ExprStmt(Expr::Call(alloc::string::String::from("print"), alloc::vec![e])));
             }
+        }
+        // JS prototype method assignment `P.prototype.f = function(...) { ... }`: register the
+        // function as method `f` of class `P`.
+        if matches!(self.peek(), Tk::Id(_)) && matches!(self.peek_n(1), Tk::Op("."))
+            && matches!(self.peek_n(2), Tk::Id(w) if w == "prototype")
+            && matches!(self.peek_n(3), Tk::Op(".")) && matches!(self.peek_n(4), Tk::Id(_))
+            && matches!(self.peek_n(5), Tk::Op("=")) {
+            let cls = self.ident()?;
+            self.i += 3; // . prototype .
+            let mname = self.ident()?;
+            self.i += 1; // =
+            let e = self.expr()?;
+            self.end_stmt()?;
+            self.proto_methods.push((cls, mname, e));
+            return Ok(Stmt::ExprStmt(Expr::Int(0)));
         }
         // expression / assignment
         let e = self.expr()?;
@@ -3365,6 +3407,12 @@ impl P {
             } else if self.at_op("[") {
                 self.i += 1; let idx = self.expr()?; self.eat_op("]")?;
                 e = Expr::Index(Box::new(e), Box::new(idx));
+            } else if self.syn.kotlin && self.at_op("{") && matches!(&e, Expr::Var(n) if matches!(n.as_str(), "runBlocking" | "launch" | "async" | "coroutineScope")) {
+                // Kotlin coroutine builders `runBlocking { ... }`: block is a zero-arg lambda.
+                let body = self.parse_block_as_stmts()?;
+                let n = match e { Expr::Var(n) => n, _ => String::new() };
+                e = Expr::Call(n, alloc::vec![Expr::Lambda(Vec::new(), body)]);
+                continue;
             } else if self.at_op("{") && !self.no_brace_lit {
                 // Go composite literal `P{3, 4}` — only when `e` is a bare type name (Var).
                 if let Expr::Var(name) = &e {
@@ -3393,6 +3441,14 @@ impl P {
                 self.i += 1;
                 let mut args = Vec::new();
                 args = self.parse_call_args()?;
+                // Kotlin coroutine builders `runBlocking { ... }` / `launch { ... }` / `async { ... }`:
+                // parse the block as a zero-arg lambda.
+                if self.syn.kotlin && matches!(&e, Expr::Var(n) if matches!(n.as_str(), "runBlocking" | "launch" | "async" | "coroutineScope")) && self.at_op("{") {
+                    let body = self.parse_block_as_stmts()?;
+                    args.push(Expr::Lambda(Vec::new(), body));
+                    e = Expr::Call(match e { Expr::Var(n) => n, _ => String::new() }, args);
+                    continue;
+                }
                 // Kotlin/Dart trailing lambda: `repeat(4) { s += 1 }` / `fold(0) { a, b -> a + b }`.
                 if (self.syn.kotlin || self.syn.dart) && self.at_op("{") && self.is_brace_lambda_at(1) {
                     let mut lam = self.primary()?;
@@ -3447,6 +3503,13 @@ impl P {
                 }
                 self.eat_op("}")?;
                 Ok(Expr::Record(fs))
+            }
+            Tk::Id(w) if w == "function" && self.at_op("(") => {
+                // JS function expression `function(a) { return a; }` -> lambda.
+                let (params, _ret) = self.parse_sig()?;
+                self.eat_op("{")?;
+                let body = self.parse_block_body()?;
+                Ok(Expr::Lambda(params.iter().map(|(p, _)| p.clone()).collect(), body))
             }
             Tk::Id(w) if w == "true" || w == "True" => Ok(Expr::Bool(true)),
             Tk::Id(w) if w == "false" || w == "False" => Ok(Expr::Bool(false)),

@@ -4002,6 +4002,36 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let z = b.const_i64(0);
                 return Ok(b.bin(BinOp::Ne, v, z));
             }
+            // Kotlin coroutine builders: run the block synchronously (demo subset).
+            if em.kotlin && (name == "runBlocking" || name == "launch" || name == "async" || name == "coroutineScope") {
+                if let Some(last) = args.last() {
+                    // The block arrives either as a raw Lambda or as a lifted ClosureRef.
+                    let body_opt: Option<Vec<Stmt>> = match last {
+                        Expr::Lambda(_, body) => Some(body.clone()),
+                        Expr::ClosureRef(fname, _) => em.funcs.iter().find(|f| &f.name == fname).map(|f| f.body.clone()),
+                        _ => None,
+                    };
+                    if let Some(body) = body_opt {
+                        let mut sts = body;
+                        // Value-producing builders (`async { e }`, `runBlocking { e }`): emit all
+                        // statements inline and yield the last expression's value.
+                        if name == "async" || name == "runBlocking" {
+                            if let Some(Stmt::ExprStmt(e)) = sts.last().cloned() {
+                                sts.pop();
+                                emit_block(em, b, &sts)?;
+                                return emit_expr(em, b, &e);
+                            }
+                        }
+                        emit_block(em, b, &sts)?;
+                        return Ok(b.const_i64(0));
+                    }
+                    return emit_expr(em, b, last);
+                }
+                return Ok(b.const_i64(0));
+            }
+            if em.kotlin && name == "delay" {
+                return Ok(b.const_i64(0));
+            }
             // Kotlin `try { ... } catch (e) { ... }` as an expression: evaluate the try body.
             if name == "__try_expr" && args.len() == 2 {
                 let f = emit_expr(em, b, &args[0])?;
@@ -5068,6 +5098,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
         }
         Expr::Method(recv, mname, margs) => {
+            // Kotlin `deferred.await()` -> the deferred value itself (synchronous subset).
+            if em.kotlin && mname == "await" && margs.is_empty() {
+                return emit_expr(em, b, recv);
+            }
             // Kotlin enum companion `Color.values()`.
             if mname == "values" && margs.is_empty() {
                 if let Expr::Var(ename) = &**recv {
