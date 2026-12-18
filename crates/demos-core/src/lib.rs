@@ -230,7 +230,7 @@ fn is_lib_class(n: &str) -> bool {
     matches!(n, "Math" | "String" | "Arrays" | "Collections" | "Objects" | "Character" | "Boolean"
         | "Integer" | "Long" | "Int32" | "Console" | "Double" | "Float" | "Short" | "Byte" | "System"
         | "int" | "long" | "double" | "float" | "bool" | "string" | "char" | "decimal"
-        | "JSON" | "Object" | "Array" | "Number" | "Date" | "RegExp" | "Promise")
+        | "JSON" | "Object" | "Array" | "Number" | "Date" | "RegExp" | "Promise" | "Task" | "Thread")
 }
 
 /// A whole demo program: functions (+ structs with methods) and the entry name (`main`).
@@ -3391,6 +3391,19 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 for a in args { av.push(emit_expr(em, b, a)?); }
                 let r = b.call_extern(sym, &av, Ty::I64);
                 return Ok(r);
+            }
+            // C# `Task.Run(fn)` / `Task.FromResult(v)` / `Task.Delay(ms)` / `Task.CompletedTask`:
+            // the demo subset resolves tasks synchronously.
+            if em.host_clr && (name == "Task.Run" || name == "Task.FromResult") && args.len() == 1 {
+                let is_lambda = matches!(&args[0], Expr::Lambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_));
+                let arg = emit_expr(em, b, &args[0])?;
+                if name == "Task.Run" && is_lambda {
+                    return Ok(b.apply(arg, &[]));
+                }
+                return Ok(arg);
+            }
+            if em.host_clr && name == "Task.Delay" {
+                return Ok(b.const_i64(0));
             }
             // C# hosted .NET static calls: `String.Format`, `String.Concat`, `Array.Sort`,
             // `Console.WriteLine` (only when host_clr).

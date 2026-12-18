@@ -323,7 +323,7 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
         // C# `using ...;` directive — skip the statement (names resolve by qualified name at emit).
         // JS `export const N = 42;` / `export default function f() {}` / `export function f() {}`:
         // the export wrapper is stripped (single-module demo subset).
-        if p.at_kw("export") && matches!(p.peek_n(1), Tk::Id(_)) {
+        if p.at_kw("export") && matches!(p.peek_n(1), Tk::Id(w) if matches!(w.as_str(), "const" | "let" | "var" | "default")) {
             p.i += 1;
             if p.at_kw("default") { p.i += 1; }
         }
@@ -3398,7 +3398,7 @@ impl P {
                     let is_lib = matches!(recv_path.as_str(), "Math" | "System.Math" | "Integer" | "Long" | "Int32" | "Console" | "String"
                         | "Arrays" | "Collections" | "Objects" | "Character" | "Boolean" | "Double" | "Float" | "Short" | "Byte" | "System"
                         | "int" | "long" | "double" | "float" | "bool" | "string" | "char" | "decimal"
-                        | "JSON" | "Object" | "Array" | "Number" | "Date" | "RegExp" | "Promise");
+                        | "JSON" | "Object" | "Array" | "Number" | "Date" | "RegExp" | "Promise" | "Task" | "Thread");
                     e = if is_lib {
                         // Static library call (`Math.max`, `String.format`, `Arrays.sort`, ...):
                         // the receiver is a class path, not a value, so keep it in the callee name.
