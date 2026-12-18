@@ -38,11 +38,54 @@ easy_lang_plugin!(Cimo);
 
 pub fn parse_ok(src: &str) -> Result<Ast, String> {
     // Preprocessor directives (`#include <...>`, `#define ...`) are line-oriented: strip them.
-    let cleaned: String = src
-        .lines()
-        .map(|l| if l.trim_start().starts_with('#') { "" } else { l })
-        .collect::<Vec<_>>()
-        .join("\n");
+    // Object-like macros `#define NAME VALUE` are expanded textually in the remaining lines
+    // (identifier boundaries only, so `N` does not rewrite `NAME` or `snake_case`).
+    let mut macros: Vec<(String, String)> = Vec::new();
+    let mut body_lines: Vec<&str> = Vec::new();
+    for l in src.lines() {
+        let t = l.trim_start();
+        if t.starts_with('#') {
+            if let Some(rest) = t.strip_prefix("#define") {
+                let rest = rest.trim();
+                let mut parts = rest.splitn(2, |c: char| c.is_whitespace());
+                if let Some(name) = parts.next() {
+                    let val = parts.next().unwrap_or("").trim().to_string();
+                    if !name.is_empty() && !name.contains('(') {
+                        macros.push((name.to_string(), val));
+                    }
+                }
+            }
+            body_lines.push("");
+        } else {
+            body_lines.push(l);
+        }
+    }
+    let cleaned: String = if macros.is_empty() {
+        body_lines.join("\n")
+    } else {
+        body_lines.join("\n").split('\n').map(|line| {
+            let mut cur = line.to_string();
+            for (name, val) in &macros {
+                let mut out = String::new();
+                let bytes = cur.as_bytes();
+                let mut i = 0usize;
+                while i < bytes.len() {
+                    let is_id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+                    if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                        let start = i;
+                        while i < bytes.len() && is_id(bytes[i]) { i += 1; }
+                        let ident = &cur[start..i];
+                        if ident == name.as_str() { out.push_str(val); } else { out.push_str(ident); }
+                    } else {
+                        out.push(bytes[i] as char);
+                        i += 1;
+                    }
+                }
+                cur = out;
+            }
+            cur
+        }).collect::<Vec<_>>().join("\n")
+    };
     let toks = tokenize(&cleaned)?;
     let mut p = P { t: toks, i: 0, cur_fields: Vec::new(), enums: Vec::new() };
     let mut ast = Ast::new().with_memory(MemoryModel::Arc); // C++ objects => ARC
@@ -230,21 +273,47 @@ impl P {
     }
 
     fn parse_template_func(&mut self) -> Result<Func, String> {
+        let template_kw = match self.peek() { Tk::Id(w) => w.clone(), _ => String::new() };
         self.i += 1; // template
-        self.eat_op("<")?;
-        let mut tparams = Vec::new();
-        while !self.at_op(">") {
-            // `typename T` / `class T` / bare `T`
-            if self.at_kw("typename") || self.at_kw("class") { self.i += 1; }
-            tparams.push(self.ident()?);
-            if self.at_op(",") { self.i += 1; } else { break; }
+        // Full specialization: `template<> T name<int>(...) { ... }` — no template params; the
+        // call name gets the explicit specialization args (e.g. `name<int>` -> `name__int`).
+        let mut is_spec = false;
+        if self.at_op("<") && matches!(self.peek_n(1), Tk::Op(">")) {
+            self.i += 2;
+            is_spec = true;
         }
-        self.eat_op(">")?;
+        let mut tparams = Vec::new();
+        if !is_spec {
+            self.eat_op("<")?;
+            while !self.at_op(">") {
+                // `typename T` / `class T` / bare `T`
+                if self.at_kw("typename") || self.at_kw("class") { self.i += 1; }
+                tparams.push(self.ident()?);
+                if self.at_op(",") { self.i += 1; } else { break; }
+            }
+            self.eat_op(">")?;
+        }
         let ret = self.ty()?;
-        let name = self.ident()?;
+        let mut name = self.ident()?;
+        let mut spec_args: Vec<String> = Vec::new();
+        if is_spec && self.at_op("<") {
+            self.i += 1;
+            while !self.at_op(">") {
+                spec_args.push(self.ident()?);
+                if self.at_op(",") { self.i += 1; } else { break; }
+            }
+            self.eat_op(">")?;
+        }
         let params = self.parse_params()?;
         self.eat_op("{")?;
         let body = self.parse_block_body()?;
+        if is_spec && !spec_args.is_empty() {
+            // Register the specialization under its monomorphized name `name__<args>` so the call
+            // `name<int>(...)` resolves to it directly (the generic template is an ordinary Func
+            // created by parse_template_func; a specialization is just a concrete Func).
+            name = alloc::format!("{}__{}", name, spec_args.join("_"));
+            return Ok(Func { name, tparams: Vec::new(), params, ret, body, is_static: false, is_export: false });
+        }
         Ok(Func { name, tparams, params, ret, body, is_static: false, is_export: false })
     }
 
@@ -280,6 +349,13 @@ impl P {
             self.i += 1;
             while !self.at_op(">") { tparams.push(self.ident()?); if self.at_op(",") { self.i += 1; } else { break; } }
             self.eat_op(">")?;
+        }
+        // C++ inheritance: `class B : public A { ... }` (access specifiers skipped).
+        let mut base: Option<String> = None;
+        if self.at_op(":") {
+            self.i += 1;
+            while self.at_kw("public") || self.at_kw("protected") || self.at_kw("private") || self.at_kw("virtual") { self.i += 1; }
+            if let Tk::Id(b) = self.peek().clone() { base = Some(b); self.i += 1; }
         }
         self.eat_op("{")?;
         let mut fields = Vec::new();
@@ -338,7 +414,7 @@ impl P {
         // de-duplicate fields (prescan may have added them before the real pass)
         let mut seen = alloc::collections::BTreeSet::new();
         fields.retain(|(n, _)| seen.insert(n.clone()));
-        Ok(StructDecl { name, tparams, base: None, ifaces: Vec::new(), fields, methods })
+        Ok(StructDecl { name, tparams, base, ifaces: Vec::new(), fields, methods })
     }
 
     /// parse statements until the matching `}` (consumes it).

@@ -430,9 +430,19 @@ impl P {
         self.eat_op(")")?;
         let ret = if self.at_op("->") || self.at_op(":") {
             self.i += 1; self.ty()?
-        } else if matches!(self.peek(), Tk::Id(w) if is_type_keyword(w)) {
-            // Go-style trailing return type: `func f(a int) int {`
-            self.ty()?
+        } else if matches!(self.peek(), Tk::Id(w) if is_type_keyword(w) || w == "Task" || w == "Func" || w == "Action" || w == "Promise" || w == "Future") {
+            // Go-style trailing return type: `func f(a int) int {` — and C#/TS generic return
+            // types (`Task<int>`, `Promise<number>`, `Func<int,int>`) with `<...>` skipped.
+            let t = self.ty()?;
+            if self.at_op("<") {
+                let mut depth = 0i32;
+                while !matches!(self.peek(), Tk::Eof) {
+                    if self.at_op("<") { depth += 1; }
+                    else if self.at_op(">") { depth -= 1; if depth == 0 { self.i += 1; break; } }
+                    self.i += 1;
+                }
+            }
+            t
         } else { Ty::Unit };
         Ok((ps, ret))
     }
@@ -513,6 +523,19 @@ impl P {
     fn parse_class(&mut self) -> Result<StructDecl, String> {
         self.i += 1;
         let name = self.ident()?;
+        // Generic class declaration `class Box<T, U> { ... }` — skip the type parameter list.
+        let mut tparams: Vec<String> = Vec::new();
+        if self.at_op("<") {
+            self.i += 1;
+            while !self.at_op(">") && !matches!(self.peek(), Tk::Eof) {
+                match self.peek().clone() {
+                    Tk::Id(t) => { tparams.push(t); self.i += 1; }
+                    Tk::Op(",") => { self.i += 1; }
+                    _ => break,
+                }
+            }
+            if self.at_op(">") { self.i += 1; }
+        }
         // Superclass + interfaces:
         //   `extends A implements I1, I2` (Java/TS), `: A(), I1, I2` (Kotlin), `(A)` (Python/C++).
         let mut base: Option<String> = None;
@@ -561,7 +584,7 @@ impl P {
             let mut skipped = true;
             while skipped {
                 skipped = false;
-                for m in ["public", "private", "protected", "static", "final", "abstract", "override", "virtual", "internal", "sealed", "open"] {
+                for m in ["public", "private", "protected", "static", "final", "abstract", "override", "virtual", "internal", "sealed", "open", "async"] {
                     if self.at_kw(m) {
                         if m == "static" { is_static = true; }
                         self.i += 1; skipped = true;
@@ -619,6 +642,18 @@ impl P {
             // member: Type name ( `(` => method, else field )
             let save = self.i;
             let mt = self.ty()?;
+            // Generic return/field type in a member: `Task<int> f()`, `List<String> xs;`
+            if self.at_op("<") {
+                let mut depth = 0i32;
+                while !matches!(self.peek(), Tk::Eof) {
+                    if self.at_op("<") { depth += 1; }
+                    else if self.at_op(">") {
+                        depth -= 1;
+                        if depth == 0 { self.i += 1; break; }
+                    }
+                    self.i += 1;
+                }
+            }
             let mname = self.ident()?;
             if self.at_op("(") {
                 let (params, ret) = self.parse_sig()?;
@@ -655,7 +690,8 @@ impl P {
             }).collect();
             methods.push(Func { name: String::from("__fieldinit"), tparams: Vec::new(), params: Vec::new(), ret: Ty::Unit, body, is_static: false, is_export: false });
         }
-        Ok(StructDecl { name, tparams: Vec::new(), base, ifaces, fields, methods })
+        // Generic field types (`T v;`): a field declared with a type parameter is a value slot.
+        Ok(StructDecl { name, tparams, base, ifaces, fields, methods })
     }
 
     fn parse_block_as_stmts(&mut self) -> Result<Vec<Stmt>, String> {
@@ -1482,6 +1518,7 @@ impl P {
         Ok(l)
     }
     fn unary(&mut self) -> Result<Expr, String> {
+        if self.at_kw("await") { self.i += 1; if let Some(e) = self.try_lambda()? { return Ok(e); } return Ok(Expr::Call(alloc::string::String::from("__await"), alloc::vec![self.unary()?])); }
         if self.at_op("-") { self.i += 1; return Ok(Expr::Neg(Box::new(self.unary()?))); }
         if self.at_op("!") || self.at_kw("not") { self.i += 1; return Ok(Expr::Not(Box::new(self.unary()?))); }
         if self.at_op("&") || self.at_op("*") || self.at_op("~") { self.i += 1; return self.unary(); }
@@ -1598,6 +1635,22 @@ impl P {
             Tk::Id(w) if w == "true" || w == "True" => Ok(Expr::Bool(true)),
             Tk::Id(w) if w == "false" || w == "False" => Ok(Expr::Bool(false)),
             Tk::Id(w) if w == "null" || w == "nil" || w == "None" => Ok(Expr::Int(0)),
+            // LINQ query expression: `from x in xs where cond select expr` (also without
+            // `where`). Desugars to `__linq(coll, where_lambda, select_lambda)`; the emitter
+            // lowers it to an index loop applying both closures.
+            Tk::Id(w) if w == "from" => {
+                let var = self.ident()?;
+                if self.at_kw("in") { self.i += 1; }
+                let coll = self.expr()?;
+                let where_e = if self.at_kw("where") { self.i += 1; Some(self.expr()?) } else { None };
+                if !self.at_kw("select") { return Err("demo: expected select in LINQ query".to_string()); }
+                self.i += 1;
+                let sel = self.expr()?;
+                let mk = |body: Expr| Expr::Lambda(alloc::vec![var.clone()], alloc::vec![Stmt::Return(body)]);
+                let wlam = mk(where_e.unwrap_or(Expr::Bool(true)));
+                let slam = mk(sel);
+                Ok(Expr::Call(alloc::string::String::from("__linq"), alloc::vec![coll, wlam, slam]))
+            }
             Tk::Id(w) if w == "new" => {
                 let mut tyn = self.ident()?;
                 // Qualified type: `new java.util.ArrayList<Integer>()` — consume `.seg` parts and
@@ -1605,6 +1658,15 @@ impl P {
                 while self.at_op(".") && matches!(self.peek_n(1), Tk::Id(_)) {
                     self.i += 1;
                     tyn = self.ident()?;
+                }
+                // Generic type arguments: `new Box<Integer>()` (also `new Box<>()`).
+                if self.at_op("<") {
+                    let mut depth = 0i32;
+                    while !matches!(self.peek(), Tk::Eof) {
+                        if self.at_op("<") { depth += 1; }
+                        else if self.at_op(">") { depth -= 1; if depth == 0 { self.i += 1; break; } }
+                        self.i += 1;
+                    }
                 }
                 // Optional generic args `new ArrayList<>()` / `new List<T>()` — skip `<...>`.
                 if self.at_op("<") {

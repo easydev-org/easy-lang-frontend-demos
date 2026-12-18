@@ -367,10 +367,11 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
             // `static` members have no receiver. A `static main` is the program entry: emit it as
             // plain `main` (so ProgramBuilder moves it to funcs[0]) rather than `Class__main`.
             if m2.is_static {
-                m2.name = if m.name == "main" { String::from("main") } else { alloc::format!("{}__{}", s.name, m.name) };
-                // A `static main()`/`main(String[])` entry must be callable with zero args; drop any
-                // parameters from the entry signature (they are unused for our entry convention).
-                if m.name == "main" { m2.params.clear(); }
+                let is_entry = m.name == "main" || m.name == "Main";
+                m2.name = if is_entry { String::from("main") } else { alloc::format!("{}__{}", s.name, m.name) };
+                // A `static main()`/`main(String[])`/`Main()` entry must be callable with zero args;
+                // drop any parameters from the entry signature (unused for our entry convention).
+                if is_entry { m2.params.clear(); }
             } else {
                 m2.name = alloc::format!("{}__{}", s.name, m.name);
                 // Prepend the receiver as `this` (a REFERENCE to the instance; Unit -> reference slot).
@@ -849,6 +850,46 @@ fn emit_method_call(em: &Emitter, b: &mut FnBuilder, target: &str, av: &mut Vec<
         }
         None => Err(alloc::format!("demo: unknown function `{}`", target)),
     }
+}
+
+/// LINQ query: `from x in xs where wf(x) select sf(x)` — filter + map in one index loop.
+fn emit_linq(b: &mut FnBuilder, xs: u32, wf: u32, sf: u32) -> Result<u32, String> {
+    let n = b.coll_op(easy_lang_ir::CollOp::Len, &[xs]);
+    let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+    let zero = b.const_i64(0);
+    let one = b.const_i64(1);
+    let xs_name = alloc::format!("__linq_xs_{}", b.block_count());
+    b.define(&xs_name, xs);
+    b.define("__linq_i", zero);
+    b.define("__linq_out", out);
+    b.while_loop(
+        |bb| {
+            let i = bb.load("__linq_i").map_err(|e| alloc::format!("{}", e))?;
+            Ok(bb.bin(BinOp::Lt, i, n))
+        },
+        |bb| {
+            let i = bb.load("__linq_i").map_err(|e| alloc::format!("{}", e))?;
+            let xsv = bb.load(&xs_name).map_err(|e| alloc::format!("{}", e))?;
+            let elem = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[xsv, i]);
+            let keep_raw = bb.call_ind(wf, elem);
+            let z = bb.const_i64(0);
+            let keep = bb.bin(BinOp::Ne, keep_raw, z);
+            let cur = bb.load("__linq_out").map_err(|e| alloc::format!("{}", e))?;
+            let out2 = bb.if_else_value(keep,
+                |bb2| {
+                    let mapped = bb2.call_ind(sf, elem);
+                    Ok(bb2.builtin(easy_lang_ir::B::Append, &[cur, mapped], Ty::Unit))
+                },
+                |bb2| Ok(cur),
+            ).map_err(|e| alloc::format!("{}", e))?;
+            bb.define("__linq_out", out2);
+            let i2 = bb.load("__linq_i").map_err(|e| alloc::format!("{}", e))?;
+            let i3 = bb.bin(BinOp::Add, i2, one);
+            bb.define("__linq_i", i3);
+            Ok(())
+        },
+    ).map_err(|e| alloc::format!("{}", e))?;
+    b.load("__linq_out").map_err(|e| alloc::format!("{}", e))
 }
 
 /// `xs.map(f)` / `xs.filter(f)` / `xs.forEach(f)`: index loop applying the closure `f` to each
@@ -1593,6 +1634,17 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 for a in args { vs.push(emit_expr(em, b, a)?); }
                 return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &vs));
             }
+            // `await e` — in the demo subset a Promise is its resolved value, so await is identity.
+            if name == "__await" && args.len() == 1 {
+                return Ok(emit_expr(em, b, &args[0])?);
+            }
+            // `__linq(coll, where_fn, select_fn)` — LINQ `from x in coll where f(x) select g(x)`.
+            if name == "__linq" && args.len() == 3 {
+                let xs = emit_expr(em, b, &args[0])?;
+                let wf = emit_expr(em, b, &args[1])?;
+                let sf = emit_expr(em, b, &args[2])?;
+                return emit_linq(b, xs, wf, sf);
+            }
             // `__tuple_get(i, t)` — element i of a tuple/list.
             if name == "__tuple_get" && args.len() == 2 {
                 let i = emit_expr(em, b, &args[0])?;
@@ -1717,6 +1769,16 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     _ => if em.fns.contains_key(&mangle(&base, &targs)) { mangle(&base, &targs) } else { name_full.clone() },
                 }
             } else { name_full.clone() };
+            // `Promise.resolve(v)` — a Promise is its resolved value in the demo subset.
+            if target == "resolve" && args.len() == 2 && matches!(args[0], Expr::Var(ref pv) if pv == "Promise") {
+                return emit_expr(em, b, &args[1]);
+            }
+            // `p.then(cb)` — apply the callback to the resolved value.
+            if target == "then" && args.len() == 2 {
+                let v = emit_expr(em, b, &args[0])?;
+                let cb = emit_expr(em, b, &args[1])?;
+                return Ok(b.call_ind(cb, v));
+            }
             // Class-qualified call `P.f(1, 2)`: the receiver is the class name, not a value — do
             // not try to evaluate it as a variable; remember it for the static-method branch.
             let recv_class: Option<String> = args.first()
@@ -1989,6 +2051,11 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
         }
         Expr::Field(a, fname) => {
+            // C# `task.Result` / `Task<T>.Value`: async methods return their resolved value
+            // directly in the demo subset, so `.Result` is the value itself.
+            if fname == "Result" {
+                return emit_expr(em, b, a);
+            }
             let av = emit_expr(em, b, a)?;
             // Collection length as a property: `xs.Count` / `xs.Length` / `xs.size` -> Len.
             if matches!(fname.as_str(), "Count" | "count" | "Length" | "length" | "size") {
