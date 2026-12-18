@@ -230,7 +230,7 @@ fn is_lib_class(n: &str) -> bool {
     matches!(n, "Math" | "String" | "Arrays" | "Collections" | "Objects" | "Character" | "Boolean"
         | "Integer" | "Long" | "Int32" | "Console" | "Double" | "Float" | "Short" | "Byte" | "System"
         | "int" | "long" | "double" | "float" | "bool" | "string" | "char" | "decimal"
-        | "JSON" | "Object" | "Array" | "Number" | "Date" | "RegExp")
+        | "JSON" | "Object" | "Array" | "Number" | "Date" | "RegExp" | "Promise")
 }
 
 /// A whole demo program: functions (+ structs with methods) and the entry name (`main`).
@@ -1733,7 +1733,7 @@ fn emit_builtin_method(
                     if av.len() != 2 { return Ok(None); }
                     return Ok(Some(b.builtin(B::Replace, &[recv, av[0], av[1]], Ty::Str)));
                 }
-                "isEmpty" => {
+                "isEmpty" | "empty" => {
                     let n = b.coll_op(CollOp::Len, &[recv]);
                     let z = b.const_i64(0);
                     return Ok(Some(b.bin(BO::Eq, n, z)));
@@ -1854,10 +1854,10 @@ fn emit_builtin_method(
                     return Ok(Some(b.builtin(B::Contains, &[recv, av[0]], Ty::Bool)));
                 }
                 "map" | "filter" | "forEach" | "Select" | "Where" | "mapToInt" | "mapToLong" | "mapToDouble"
-                    | "where" | "every" | "any" => {
+                    | "where" | "every" | "any" | "some" => {
                     if av.len() != 1 { return Ok(None); }
                     let which = match name { "Select" => "map", "Where" | "where" => "filter",
-                        "every" => "all", "any" => "any",
+                        "every" => "all", "any" | "some" => "any",
                         "mapToInt" | "mapToLong" | "mapToDouble" => "map", other => other };
                     if which == "forEach" {
                         // Run the lambda for each element; returns unit.
@@ -2034,6 +2034,79 @@ fn emit_builtin_method(
                         return Ok(Some(b.bin(BO::Eq, n, total)));
                     }
                     return Ok(None);
+                }
+                "concat" => {
+                    if av.len() != 1 { return Ok(None); }
+                    // Concatenate two lists into a new list.
+                    let other = av[0];
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    for _k in 0..2 {
+                        let src = if _k == 0 { recv } else { other };
+                        let n = b.coll_op(CollOp::Len, &[src]);
+                        b.define(&alloc::format!("__cat_i{}", _k), zero);
+                        b.define("__cat_out", out);
+                        b.while_loop(
+                            |bb| { let i = bb.load(&alloc::format!("__cat_i{}", _k)).map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                            |bb| {
+                                let i = bb.load(&alloc::format!("__cat_i{}", _k)).map_err(|e| alloc::format!("{}", e))?;
+                                let x = bb.coll_op(CollOp::ListGet, &[src, i]);
+                                let cur = bb.load("__cat_out").map_err(|e| alloc::format!("{}", e))?;
+                                let nxt = bb.builtin(B::Append, &[cur, x], Ty::Unit);
+                                bb.define("__cat_out", nxt);
+                                let i2 = bb.bin(BO::Add, i, one);
+                                bb.define(&alloc::format!("__cat_i{}", _k), i2);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                    }
+                    return Ok(Some(b.load("__cat_out").map_err(|e| alloc::format!("{}", e))?));
+                }
+                "indexOf" => {
+                    if av.len() != 1 { return Ok(None); }
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let neg = b.const_i64(-1);
+                    b.define("__ix_i", zero);
+                    b.define("__ix_res", neg);
+                    b.while_loop(
+                        |bb| { let i = bb.load("__ix_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__ix_i").map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[recv, i]);
+                            let eq = bb.bin(BO::Eq, x, av[0]);
+                            let res = bb.load("__ix_res").map_err(|e| alloc::format!("{}", e))?;
+                            let not_found = bb.bin(BO::Eq, res, neg);
+                            let first = bb.bin(BO::And, eq, not_found);
+                            let res2 = bb.if_else_value(first, |_| Ok(i), |_| Ok(res)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define("__ix_res", res2);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__ix_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load("__ix_res").map_err(|e| alloc::format!("{}", e))?));
+                }
+                "some" | "find" => {
+                    if av.len() != 1 { return Ok(None); }
+                    let out = emit_array_method(em, b, "filter", recv, av[0])?;
+                    let n = b.coll_op(CollOp::Len, &[out]);
+                    let z = b.const_i64(0);
+                    if name == "some" { return Ok(Some(b.bin(BO::Gt, n, z))); }
+                    let idx = z;
+                    return Ok(Some(b.coll_op(CollOp::ListGet, &[out, idx])));
+                }
+                "findIndex" => {
+                    if av.len() != 1 { return Ok(None); }
+                    let out = emit_array_method(em, b, "filter", recv, av[0])?;
+                    let n = b.coll_op(CollOp::Len, &[out]);
+                    let z = b.const_i64(0);
+                    let neg = b.const_i64(-1);
+                    let gt = b.bin(BO::Gt, n, z);
+                    let r = b.if_else_value(gt, |_| Ok(z), |_| Ok(neg)).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(r));
                 }
                 "count" => {
                     if av.len() == 1 && matches!(margs.first(), Some(Expr::Lambda(..)) | Some(Expr::ClosureRef(..)) | Some(Expr::FnRef(_))) {
@@ -4042,6 +4115,21 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         return Ok(b.call_extern(&sym, &[], Ty::Unit));
                     }
                 }
+                if tyname == "Set" && em.host_js {
+                    // JS `new Set([1,2])`: a deduplicated list (has/add/delete/size handled below).
+                    if let Some(Expr::List(xs)) = args.first() {
+                        let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                        for x in xs {
+                            let v = emit_expr(em, b, x)?;
+                            let cur = out;
+                            let has = b.builtin(easy_lang_ir::B::Contains, &[cur, v], Ty::Bool);
+                            let app = b.builtin(easy_lang_ir::B::Append, &[cur, v], Ty::Unit);
+                            let _ = b.if_else_value(has, |_| Ok(cur), |_| Ok(app)).map_err(|e| alloc::format!("{}", e))?;
+                        }
+                        return Ok(out);
+                    }
+                    return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[]));
+                }
                 if matches!(tyname, "Map" | "WeakMap" | "Set" | "mutableMapOf" | "mapOf" | "hashMapOf" | "linkedMapOf") && !em.host_jvm && !em.host_clr {
                     let d = b.coll_op(easy_lang_ir::CollOp::NewDict, &[]);
                     // `#{k => v, ...}` / `__new_Map([k, v, ...])` initialiser list.
@@ -4164,6 +4252,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if target == "resolve" && args.len() == 2 && matches!(args[0], Expr::Var(ref pv) if pv == "Promise") {
                 return emit_expr(em, b, &args[1]);
             }
+            // `Promise.reject(v)` / `Promise.resolve(v)` lowered as static calls.
+            if (target == "Promise.resolve" || target == "Promise.reject") && args.len() == 1 {
+                return emit_expr(em, b, &args[0]);
+            }
             // `p.then(cb)` — apply the callback to the resolved value.
             if target == "then" && args.len() == 2 {
                 let v = emit_expr(em, b, &args[0])?;
@@ -4226,6 +4318,44 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 if (target == "get" || target == "Get" || target == "elementAt") && av.len() == 2 {
                     return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[recv, av[1]]));
                 }
+                if target == "insert" && av.len() == 3 {
+                    // vector.insert(index, value): rebuild with value inserted at index.
+                    let idx = av[1];
+                    let val = av[2];
+                    let n = b.coll_op(easy_lang_ir::CollOp::Len, &[recv]);
+                    let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    b.define("__ins_i", zero);
+                    b.define("__ins_out", out);
+                    b.while_loop(
+                        |bb| { let i = bb.load("__ins_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(easy_lang_ir::BinOp::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__ins_i").map_err(|e| alloc::format!("{}", e))?;
+                            let cur0 = bb.load("__ins_out").map_err(|e| alloc::format!("{}", e))?;
+                            let is_at = bb.bin(easy_lang_ir::BinOp::Eq, i, idx);
+                            let cur1 = bb.if_else_value(is_at,
+                                |bb2| Ok(bb2.builtin(easy_lang_ir::B::Append, &[cur0, val], Ty::Unit)),
+                                |_| Ok(cur0),
+                            ).map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[recv, i]);
+                            let cur2 = bb.builtin(easy_lang_ir::B::Append, &[cur1, x], Ty::Unit);
+                            bb.define("__ins_out", cur2);
+                            let i2 = bb.bin(easy_lang_ir::BinOp::Add, i, one);
+                            bb.define("__ins_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let n2 = b.coll_op(easy_lang_ir::CollOp::Len, &[recv]);
+                    let need_end = b.bin(easy_lang_ir::BinOp::Ge, idx, n2);
+                    let curf = b.load("__ins_out").map_err(|e| alloc::format!("{}", e))?;
+                    let fin = b.if_else_value(need_end,
+                        |bb2| Ok(bb2.builtin(easy_lang_ir::B::Append, &[curf, val], Ty::Unit)),
+                        |_| Ok(curf),
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    if let Expr::Var(v) = &args[0] { b.define(v, fin); }
+                    return Ok(fin);
+                }
                 if target == "insert" && av.len() == 2 {
                     let has = b.builtin(easy_lang_ir::B::Contains, &[recv, av[1]], Ty::Bool);
                     let appended = b.builtin(easy_lang_ir::B::Append, &[recv, av[1]], Ty::Unit);
@@ -4264,6 +4394,11 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     let res = b.load("__pp_out").map_err(|e| alloc::format!("{}", e))?;
                     if let Expr::Var(v) = &args[0] { b.define(v, res); }
                     return Ok(last);
+                }
+                if (target == "empty" || target == "isEmpty" || target == "IsEmpty") && av.len() == 1 {
+                    let n = b.coll_op(easy_lang_ir::CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    return Ok(b.bin(easy_lang_ir::BinOp::Eq, n, z));
                 }
                 if (target == "count" || target == "Count") && av.len() == 2 {
                     // For a map/dict receiver, count occurrences of the key via its Keys list.
@@ -4826,6 +4961,21 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     }
                 }
             }
+            // JS object method call `o.f(...)` where `o` is an object literal with a lambda field:
+            // load the closure field and call it with `o` bound to the leading `this` parameter.
+            if let Expr::Var(vn) = &**recv {
+                if let Some(fields) = em.rec_fields.borrow().get(vn).cloned() {
+                    if fields.iter().any(|f| f == mname) && !em.fns.contains_key(mname) && !em.structs.contains_key(vn) {
+                        let rv = emit_expr(em, b, recv)?;
+                        let fv = if ref_objects(em.memory) { b.obj_get(rv, mname) } else { b.field_get(rv, mname) };
+                        let mut av = alloc::vec![rv];
+                        for a in margs { av.push(emit_expr(em, b, a)?); }
+                        if av.len() == 1 { return Ok(b.call_ind(fv, av[0])); }
+                        if av.len() == 2 { return Ok(b.call_ind2(fv, av[0], av[1])); }
+                        return Ok(b.apply(fv, &av));
+                    }
+                }
+            }
             // Hosted JS: `m.set(...)`, `m.get(...)`, `xs.sort()`, `s.split(...)` etc. — dispatch
             // Map/Set methods to real JS `Map`/`Set` via `ext/js/obj-method`, and generic methods
             // on dynamic receivers to the JS runtime through the same channel.
@@ -4846,6 +4996,37 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         _ => Ty::Unit,
                     };
                     return Ok(b.call_extern(&sym, &av, ty));
+                }
+            }
+            // `Promise.reject(v).catch(cb)` / `Promise.resolve(v).then(cb)` where the receiver is a
+            // Call("Promise.reject", [v]) node.
+            if let Expr::Call(cn, ca) = &**recv {
+                if (cn == "Promise.reject" || cn == "Promise.resolve") && ca.len() == 1 && margs.len() == 1 && (mname == "catch" || mname == "then") {
+                    let v = emit_expr(em, b, &ca[0])?;
+                    let f = emit_expr(em, b, &margs[0])?;
+                    return Ok(b.call_ind(f, v));
+                }
+            }
+            // JS `Promise.reject(msg).catch(cb)` / `Promise.resolve(v).then(cb)`: the demo subset
+            // delivers the value/error synchronously.
+            if matches!(&**recv, Expr::Method(r2, m2, a2) if m2 == "reject" && matches!(&**r2, Expr::Var(v) if v == "Promise") && a2.len() == 1) {
+                if let Expr::Method(_, _, a2) = &**recv {
+                    let f = if margs.len() == 1 { emit_expr(em, b, &margs[0])? } else { 0 };
+                    if f != 0 {
+                        let v = emit_expr(em, b, &a2[0])?;
+                        return Ok(b.call_ind(f, v));
+                    }
+                    let _ = a2;
+                }
+            }
+            if matches!(&**recv, Expr::Method(r2, m2, a2) if m2 == "resolve" && matches!(&**r2, Expr::Var(v) if v == "Promise") && a2.len() == 1) {
+                if let Expr::Method(_, _, a2) = &**recv {
+                    let f = if margs.len() == 1 { emit_expr(em, b, &margs[0])? } else { 0 };
+                    if f != 0 {
+                        let v = emit_expr(em, b, &a2[0])?;
+                        return Ok(b.call_ind(f, v));
+                    }
+                    let _ = a2;
                 }
             }
             // Dart `Future.value(x)` / `Future<int> f() async`: futures are synchronous values.

@@ -101,6 +101,28 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
                     let Some(end) = arg_end else { break; };
                     let args: Vec<String> = cur[arg_start..end].split(',').map(|x| x.trim().to_string()).collect();
                     let mut expanded = body.clone();
+                    // Stringize `#param` -> `"arg"` before normal substitution (skip the `##`
+                    // token-paste operator, where the `#` is preceded by another `#`).
+                    for (p, a) in params.iter().zip(args.iter()) {
+                        let needle = alloc::format!("#{}", p);
+                        let mut out = String::new();
+                        let mut rest = expanded.as_str();
+                        while let Some(pos) = rest.find(&needle) {
+                            let prev_is_hash = pos > 0 && rest.as_bytes()[pos - 1] == b'#';
+                            if prev_is_hash {
+                                out.push_str(&rest[..pos + 1]);
+                                rest = &rest[pos + 1..];
+                            } else {
+                                out.push_str(&rest[..pos]);
+                                out.push('"');
+                                out.push_str(a.trim_matches('"'));
+                                out.push('"');
+                                rest = &rest[pos + needle.len()..];
+                            }
+                        }
+                        out.push_str(rest);
+                        expanded = out;
+                    }
                     for (p, a) in params.iter().zip(args.iter()) {
                         // word-boundary replace of param p with arg a
                         let mut out = String::new();
@@ -118,6 +140,15 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
                             }
                         }
                         expanded = out;
+                    }
+                    // Token paste `a ## b` first (concatenate the two operands' text).
+                    while let Some(hp) = expanded.find("##") {
+                        let left_end = expanded[..hp].trim_end().len();
+                        let right_start = expanded[hp + 2..].find(|c: char| !c.is_whitespace()).map(|k| hp + 2 + k).unwrap_or(expanded.len());
+                        let left_start = expanded[..left_end].rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).map(|k| k + 1).unwrap_or(0);
+                        let right_end = expanded[right_start..].find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).map(|k| right_start + k).unwrap_or(expanded.len());
+                        let joined = alloc::format!("{}{}", &expanded[left_start..left_end], &expanded[right_start..right_end]);
+                        expanded = alloc::format!("{}{}{}", &expanded[..left_start], joined, &expanded[right_end..]);
                     }
                     cur = alloc::format!("{}{}{}", &cur[..pos], expanded, &cur[end + 1..]);
                 }
@@ -1264,6 +1295,9 @@ mod tests {
         }
     }
 }
+
+
+
 
 
 

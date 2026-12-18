@@ -321,6 +321,15 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
     ast.dart = syn.dart;
     while !matches!(p.peek(), Tk::Eof) {
         // C# `using ...;` directive — skip the statement (names resolve by qualified name at emit).
+        // JS `async function f() {}` — the demo subset executes it synchronously.
+        if p.at_kw("async") && matches!(p.peek_n(1), Tk::Id(w) if w == syn.func_keyword || w == "function") {
+            p.i += 1;
+        }
+        // Top-level expression statement (JS script: `main();`).
+        if p.at_kw("main") && matches!(p.peek_n(1), Tk::Op("(")) && matches!(p.peek_n(2), Tk::Op(")")) && matches!(p.peek_n(3), Tk::Op(";")) {
+            p.i += 4;
+            continue;
+        }
         if p.at_kw("using") {
             while !p.at_op(";") && !matches!(p.peek(), Tk::Eof) { p.i += 1; }
             if p.at_op(";") { p.i += 1; }
@@ -1102,6 +1111,24 @@ impl P {
             }
             if self.at_op(";") { self.i += 1; continue; }
             if self.at_op("}") { break; }
+            // JS/TS class method `name(params) { ... }` (no `function` keyword; not Dart `P(this.x);`).
+            if self.syn.memory == MemoryModel::Dynamic && !self.syn.dart && matches!(self.peek(), Tk::Id(_)) && matches!(self.peek_n(1), Tk::Op("(")) {
+                let mname = self.ident()?;
+                let (params, ret) = self.parse_sig()?;
+                self.eat_op("{")?;
+                let prev_cf = core::mem::replace(&mut self.cur_fields, fields.iter().map(|(n, _t): &(String, Ty)| n.clone()).collect());
+                let prev_loc = core::mem::replace(&mut self.cur_locals, params.iter().map(|(n, _)| n.clone()).collect());
+                self.in_method = true;
+                let body = self.parse_block_body()?;
+                self.in_method = false;
+                self.cur_fields = prev_cf;
+                self.cur_locals = prev_loc;
+                let real_name = if mname == "constructor" { String::from("__ctor") } else { mname.clone() };
+                self.fn_names.insert(mname.clone());
+                methods.push(Func { name: real_name, tparams: Vec::new(), params, ret, body, is_static, is_export: false, defaults: Vec::new() });
+                let _ = ret;
+                continue;
+            }
             // Kotlin `init { ... }` instance initializer block.
             if self.syn.kotlin && self.at_kw("init") && matches!(self.peek_n(1), Tk::Op("{")) {
                 self.i += 2;
@@ -3192,7 +3219,7 @@ impl P {
                     let is_lib = matches!(recv_path.as_str(), "Math" | "System.Math" | "Integer" | "Long" | "Int32" | "Console" | "String"
                         | "Arrays" | "Collections" | "Objects" | "Character" | "Boolean" | "Double" | "Float" | "Short" | "Byte" | "System"
                         | "int" | "long" | "double" | "float" | "bool" | "string" | "char" | "decimal"
-                        | "JSON" | "Object" | "Array" | "Number" | "Date" | "RegExp");
+                        | "JSON" | "Object" | "Array" | "Number" | "Date" | "RegExp" | "Promise");
                     e = if is_lib {
                         // Static library call (`Math.max`, `String.format`, `Arrays.sort`, ...):
                         // the receiver is a class path, not a value, so keep it in the callee name.
@@ -3747,6 +3774,31 @@ impl P {
                     return Ok(Expr::Call(alloc::string::String::from("__spread_obj"), alloc::vec![Expr::List(parts)]));
                 }
                 let is_record = matches!(self.peek(), Tk::Id(_)) && matches!(self.peek_n(1), Tk::Op(":"));
+                // JS object literal with methods `{ f() { return this.a } }` -> object with lambda fields.
+                let has_method = matches!(self.peek(), Tk::Id(_)) && matches!(self.peek_n(1), Tk::Op("("));
+                if has_method && self.syn.memory == MemoryModel::Dynamic {
+                    let mut fs: Vec<(String, Expr)> = Vec::new();
+                    while !self.at_op("}") && !matches!(self.peek(), Tk::Eof) {
+                        let n = self.ident()?;
+                        if self.at_op("(") {
+                            let (params, _ret) = self.parse_sig()?;
+                            self.eat_op("{")?;
+                            let prev = core::mem::replace(&mut self.cur_fields, Vec::new());
+                            let body = self.parse_block_body()?;
+                            self.cur_fields = prev;
+                            let mut ps: Vec<String> = params.iter().map(|(p, _)| p.clone()).collect();
+                            ps.insert(0, String::from("this"));
+                            fs.push((n, Expr::Lambda(ps, body)));
+                        } else if self.at_op(":") {
+                            self.i += 1;
+                            let v = self.expr()?;
+                            fs.push((n, v));
+                        } else { break; }
+                        if self.at_op(",") { self.i += 1; } else { break; }
+                    }
+                    self.eat_op("}")?;
+                    return Ok(Expr::Record(fs));
+                }
                 if !is_record {
                     let mut xs = Vec::new();
                     while !self.at_op("}") {
@@ -3759,9 +3811,21 @@ impl P {
                 let mut fs = Vec::new();
                 while !self.at_op("}") {
                     let n = self.ident()?;
-                    self.eat_op(":")?;
-                    let v = self.expr()?;
-                    fs.push((n, v));
+                    if self.syn.memory == MemoryModel::Dynamic && self.at_op("(") {
+                        // JS object literal method `{ f() { return this.a } }` -> lambda field.
+                        let (params, _ret) = self.parse_sig()?;
+                        self.eat_op("{")?;
+                        let prev = core::mem::replace(&mut self.cur_fields, Vec::new());
+                        let body = self.parse_block_body()?;
+                        self.cur_fields = prev;
+                        let mut ps: Vec<String> = params.iter().map(|(p, _)| p.clone()).collect();
+                        ps.insert(0, String::from("this"));
+                        fs.push((n, Expr::Lambda(ps, body)));
+                    } else {
+                        self.eat_op(":")?;
+                        let v = self.expr()?;
+                        fs.push((n, v));
+                    }
                     if self.at_op(",") { self.i += 1; } else { break; }
                 }
                 self.eat_op("}")?;
