@@ -1829,8 +1829,7 @@ fn emit_builtin_method(
                     // Set-style insert: append only when the element is not already present.
                     let has = b.builtin(B::Contains, &[recv, av[0]], Ty::Bool);
                     let cur = recv;
-                    let appended = b.builtin(B::Append, &[cur, av[0]], Ty::Unit);
-                    let out = b.if_else_value(has, |_| Ok(cur), |_| Ok(appended)).map_err(|e| alloc::format!("{}", e))?;
+                    let out = b.if_else_value(has, |_| Ok(cur), |bb2| Ok(bb2.builtin(B::Append, &[cur, av[0]], Ty::Unit))).map_err(|e| alloc::format!("{}", e))?;
                     if let Expr::Var(v) = recv_expr { b.define(v, out); }
                     return Ok(Some(out));
                 }
@@ -4121,7 +4120,23 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 // Qualified type names (`java.util.ArrayList`, `java.util.ArrayList<>`) use their last
                 // segment; `ArrayList`/`LinkedList` are built in the same new-list path.
                 let tyname = tyname_full.rsplit('.').next().unwrap_or(tyname_full).trim_end_matches("<>");
-                if em.host_js && matches!(tyname, "Map" | "Set" | "WeakMap" | "WeakSet" | "Error" | "RegExp" | "Date") {
+                // JS `new Set([...])`: a deduplicated list so `.has`/`.add`/`.delete`/`.size` work
+                // on every backend (no host Set object needed).
+                if em.host_js && tyname == "Set" {
+                    let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                    b.define("__set_out", out);
+                    if let Some(Expr::List(xs)) = args.first() {
+                        for x in xs {
+                            let v = emit_expr(em, b, x)?;
+                            let cur = b.load("__set_out").map_err(|e| alloc::format!("{}", e))?;
+                            let has = b.builtin(easy_lang_ir::B::Contains, &[cur, v], Ty::Bool);
+                            let nxt = b.if_else_value(has, |_| Ok(cur), |bb2| Ok(bb2.builtin(easy_lang_ir::B::Append, &[cur, v], Ty::Unit))).map_err(|e| alloc::format!("{}", e))?;
+                            b.define("__set_out", nxt);
+                        }
+                    }
+                    return b.load("__set_out").map_err(|e| alloc::format!("{}", e));
+                }
+                if em.host_js && matches!(tyname, "Map" | "WeakMap" | "WeakSet" | "Error" | "RegExp" | "Date") {
                     let sym = js_sym_new(tyname);
                     return Ok(b.call_extern(&sym, &[], Ty::Unit));
                 }
@@ -4143,21 +4158,6 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         let sym = clr_sym_new(owner, "()void");
                         return Ok(b.call_extern(&sym, &[], Ty::Unit));
                     }
-                }
-                if tyname == "Set" && em.host_js {
-                    // JS `new Set([1,2])`: a deduplicated list (has/add/delete/size handled below).
-                    if let Some(Expr::List(xs)) = args.first() {
-                        let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
-                        for x in xs {
-                            let v = emit_expr(em, b, x)?;
-                            let cur = out;
-                            let has = b.builtin(easy_lang_ir::B::Contains, &[cur, v], Ty::Bool);
-                            let app = b.builtin(easy_lang_ir::B::Append, &[cur, v], Ty::Unit);
-                            let _ = b.if_else_value(has, |_| Ok(cur), |_| Ok(app)).map_err(|e| alloc::format!("{}", e))?;
-                        }
-                        return Ok(out);
-                    }
-                    return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[]));
                 }
                 if matches!(tyname, "Map" | "WeakMap" | "Set" | "mutableMapOf" | "mapOf" | "hashMapOf" | "linkedMapOf") && !em.host_jvm && !em.host_clr {
                     let d = b.coll_op(easy_lang_ir::CollOp::NewDict, &[]);
@@ -4387,8 +4387,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 }
                 if target == "insert" && av.len() == 2 {
                     let has = b.builtin(easy_lang_ir::B::Contains, &[recv, av[1]], Ty::Bool);
-                    let appended = b.builtin(easy_lang_ir::B::Append, &[recv, av[1]], Ty::Unit);
-                    let out = b.if_else_value(has, |_| Ok(recv), |_| Ok(appended)).map_err(|e| alloc::format!("{}", e))?;
+                    let out = b.if_else_value(has, |_| Ok(recv), |bb2| Ok(bb2.builtin(easy_lang_ir::B::Append, &[recv, av[1]], Ty::Unit))).map_err(|e| alloc::format!("{}", e))?;
                     if let Expr::Var(v) = &args[0] { b.define(v, out); }
                     return Ok(out);
                 }
@@ -5008,9 +5007,58 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // Hosted JS: `m.set(...)`, `m.get(...)`, `xs.sort()`, `s.split(...)` etc. — dispatch
             // Map/Set methods to real JS `Map`/`Set` via `ext/js/obj-method`, and generic methods
             // on dynamic receivers to the JS runtime through the same channel.
+            // JS Set methods on the internal deduplicated list.
             if em.host_js {
+                let is_set = matches!(&**recv, Expr::Call(n, _) if n == "__new_Set")
+                    || matches!(&**recv, Expr::Var(v) if em.var_types.borrow().get(v).map(|c| c == "Set").unwrap_or(false));
+                if is_set {
+                    let rv = emit_expr(em, b, recv)?;
+                    let mut av = Vec::new();
+                    for a in margs { av.push(emit_expr(em, b, a)?); }
+                    match mname.as_str() {
+                        "has" if av.len() == 1 => return Ok(b.builtin(easy_lang_ir::B::Contains, &[rv, av[0]], Ty::Bool)),
+                        "add" if av.len() == 1 => {
+                            let has = b.builtin(easy_lang_ir::B::Contains, &[rv, av[0]], Ty::Bool);
+                            let out = b.if_else_value(has, |_| Ok(rv), |bb2| Ok(bb2.builtin(easy_lang_ir::B::Append, &[rv, av[0]], Ty::Unit))).map_err(|e| alloc::format!("{}", e))?;
+                            if let Expr::Var(v) = &**recv { b.define(v, out); }
+                            return Ok(out);
+                        }
+                        "delete" if av.len() == 1 => {
+                            let n = b.coll_op(easy_lang_ir::CollOp::Len, &[rv]);
+                            let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                            let zero = b.const_i64(0);
+                            let one = b.const_i64(1);
+                            b.define("__sd_i", zero);
+                            b.define("__sd_out", out);
+                            b.while_loop(
+                                |bb| { let i = bb.load("__sd_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(easy_lang_ir::BinOp::Lt, i, n)) },
+                                |bb| {
+                                    let i = bb.load("__sd_i").map_err(|e| alloc::format!("{}", e))?;
+                                    let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, i]);
+                                    let keep = bb.bin(easy_lang_ir::BinOp::Ne, x, av[0]);
+                                    let cur = bb.load("__sd_out").map_err(|e| alloc::format!("{}", e))?;
+                                    let nxt = bb.if_else_value(keep, |b2| Ok(b2.builtin(easy_lang_ir::B::Append, &[cur, x], Ty::Unit)), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                                    bb.define("__sd_out", nxt);
+                                    let i2 = bb.bin(easy_lang_ir::BinOp::Add, i, one);
+                                    bb.define("__sd_i", i2);
+                                    Ok(())
+                                },
+                            ).map_err(|e| alloc::format!("{}", e))?;
+                            let res = b.load("__sd_out").map_err(|e| alloc::format!("{}", e))?;
+                            if let Expr::Var(v) = &**recv { b.define(v, res); }
+                            return Ok(res);
+                        }
+                        "clear" => {
+                            let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                            if let Expr::Var(v) = &**recv { b.define(v, out); }
+                            return Ok(out);
+                        }
+                        "size" => return Ok(b.coll_op(easy_lang_ir::CollOp::Len, &[rv])),
+                        _ => {}
+                    }
+                }
                 let kind = recv_kind_of(em, recv);
-                let is_jsmap = matches!(&**recv, Expr::Call(n, _) if n == "__new_Map" || n == "__new_Set" || n == "__new_WeakMap")
+                let is_jsmap = matches!(&**recv, Expr::Call(n, _) if n == "__new_Map" || n == "__new_WeakMap")
                     || matches!(&**recv, Expr::Var(v) if em.var_types.borrow().get(v).map(|c| c == "Map" || c == "Set").unwrap_or(false))
                     || matches!(recv_kind_of(em, recv), RecvKind::Dict);
                 if is_jsmap {
