@@ -331,6 +331,10 @@ struct Emitter {
     loop_depth: core::cell::Cell<usize>,
     /// Enum declarations: (name, constants).
     enums: Vec<(String, Vec<String>)>,
+    /// Variable -> record/object field names (for object spread `{...o, b: 2}`).
+    rec_fields: core::cell::RefCell<BTreeMap<String, Vec<String>>>,
+    /// Variable -> list-literal elements (for call spread `f(...xs)`).
+    list_lits: core::cell::RefCell<BTreeMap<String, Vec<Expr>>>,
     /// Top-level constant names.
     consts: Vec<String>,
     /// Names of abstract/interface methods (empty body) — calls on a closure variable go indirect.
@@ -387,6 +391,8 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         kotlin: ast.kotlin,
         dart: ast.dart,
         enums: ast.enums.clone(),
+        rec_fields: core::cell::RefCell::new(BTreeMap::new()),
+        list_lits: core::cell::RefCell::new(BTreeMap::new()),
         consts: ast.consts.clone(),
     };
     // Register structs with BASE FIELDS FLATTENED IN (single inheritance), so a subclass object
@@ -817,7 +823,10 @@ fn lift_lambdas_in_expr(e: &mut Expr, lifted: &mut Vec<Func>, counter: &mut usiz
     match e {
         Expr::Bin(_, a, b) => { lift_lambdas_in_expr(a, lifted, counter, changed); lift_lambdas_in_expr(b, lifted, counter, changed); }
         Expr::Neg(a) | Expr::Not(a) => lift_lambdas_in_expr(a, lifted, counter, changed),
-        Expr::Call(_, a) => for x in a { lift_lambdas_in_expr(x, lifted, counter, changed); },
+        Expr::Call(n, a) => {
+            if n == "__scope_inline" { /* emitted inline; do not lift */ }
+            else { for x in a { lift_lambdas_in_expr(x, lifted, counter, changed); } }
+        },
         Expr::Method(r, _, a) => { lift_lambdas_in_expr(r, lifted, counter, changed); for x in a { lift_lambdas_in_expr(x, lifted, counter, changed); } }
         Expr::Index(a, b) => { lift_lambdas_in_expr(a, lifted, counter, changed); lift_lambdas_in_expr(b, lifted, counter, changed); }
         Expr::Record(fs) => for (_, v) in fs { lift_lambdas_in_expr(v, lifted, counter, changed); },
@@ -948,7 +957,11 @@ fn collect_lambda_assigned_expr(e: &Expr, out: &mut alloc::collections::BTreeSet
         Expr::Lambda(_, b) => collect_assigned(b, out),
         Expr::Bin(_, a, b) => { collect_lambda_assigned_expr(a, out); collect_lambda_assigned_expr(b, out); }
         Expr::Neg(a) | Expr::Not(a) => collect_lambda_assigned_expr(a, out),
-        Expr::Call(_, a) => for x in a { collect_lambda_assigned_expr(x, out); },
+        Expr::Call(n, a) => {
+            if n == "__scope_inline" {
+                if let Some(Expr::Lambda(_, b)) = a.get(1) { collect_lambda_assigned_stmts(b, out); }
+            } else { for x in a { collect_lambda_assigned_expr(x, out); } }
+        },
         Expr::Method(r, _, a) => { collect_lambda_assigned_expr(r, out); for x in a { collect_lambda_assigned_expr(x, out); } }
         Expr::Index(a, b) => { collect_lambda_assigned_expr(a, out); collect_lambda_assigned_expr(b, out); }
         Expr::Field(a, _) => collect_lambda_assigned_expr(a, out),
@@ -2499,6 +2512,37 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
             }
             record_var_class(em, n, e);
             record_var_kind(em, n, dt, e);
+            // Track literal list variables (for call spread `f(...xs)`).
+            if let Expr::List(xs) = e {
+                em.list_lits.borrow_mut().insert(n.clone(), xs.clone());
+            }
+            // Track the field names of object-literal variables (for `{...o, b: 2}` spread).
+            if let Expr::Record(fs) = e {
+                em.rec_fields.borrow_mut().insert(n.clone(), fs.iter().map(|(f, _)| f.clone()).collect());
+            }
+            if let Expr::Call(fname, cargs) = e {
+                if fname == "__new_Map" || fname == "listOf" { }
+                if fname == "__spread_obj" {
+                    if let Some(Expr::List(parts)) = cargs.first() {
+                        let mut names: Vec<String> = Vec::new();
+                        for p in parts {
+                            if let Expr::Call(n2, a2) = p {
+                                if n2 == "__kv" && a2.len() == 2 {
+                                    if let Expr::Str(k) = &a2[0] { if !names.contains(k) { names.push(k.clone()); } }
+                                }
+                                if n2 == "__spread" && a2.len() == 1 {
+                                    if let Expr::Var(vn) = &a2[0] {
+                                        if let Some(fs) = em.rec_fields.borrow().get(vn).cloned() {
+                                            for f in fs { if !names.contains(&f) { names.push(f); } }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        em.rec_fields.borrow_mut().insert(n.clone(), names);
+                    }
+                }
+            }
             // Track the element type of a list-valued variable so `arr[i]` is typed correctly.
             if let Expr::List(xs) = e {
                 let et = match xs.first() {
@@ -3105,6 +3149,66 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             b.load(&res_name).map_err(|e| alloc::format!("{}", e))?
         }
         Expr::Call(name, args) => {
+            // Dart named arguments `f(b: 40)` / `f(a: 1, b: 2)`: bind by parameter name for
+            // user functions, filling omitted trailing parameters from their defaults.
+            if args.iter().any(|a| matches!(a, Expr::Call(n2, a2) if n2 == "__named" && a2.len() == 2)) {
+                let target_name = name.as_str();
+                let fi_opt = em.fns.get(target_name).copied()
+                    .or_else(|| em.overloads.get(&(target_name.to_string(), args.len())).copied());
+                if let Some(fi) = fi_opt {
+                    if let Some(fdef) = em.funcs.get(fi as usize) {
+                        let pnames: Vec<String> = fdef.params.iter().map(|(n, _)| n.clone()).collect();
+                        let dflts: Vec<Option<Expr>> = fdef.defaults.clone();
+                        let mut pos: Vec<Expr> = Vec::new();
+                        let mut named: BTreeMap<String, Expr> = BTreeMap::new();
+                        for a in args {
+                            if let Expr::Call(n2, a2) = a {
+                                if n2 == "__named" && a2.len() == 2 {
+                                    if let Expr::Str(k) = &a2[0] { named.insert(k.clone(), a2[1].clone()); continue; }
+                                }
+                            }
+                            pos.push(a.clone());
+                        }
+                        let mut ordered: Vec<Expr> = Vec::new();
+                        for (i, pn) in pnames.iter().enumerate() {
+                            if let Some(e) = named.get(pn) {
+                                ordered.push(e.clone());
+                            } else if i < pos.len() {
+                                ordered.push(pos[i].clone());
+                            } else if let Some(Some(d)) = dflts.get(i) {
+                                ordered.push(d.clone());
+                            } else {
+                                ordered.push(Expr::Int(0));
+                            }
+                        }
+                        return emit_expr(em, b, &Expr::Call(target_name.to_string(), ordered));
+                    }
+                }
+            }
+            // JS spread call `f(...xs)`: expand literal-list spreads into positional args.
+            let has_spread = args.iter().any(|a| matches!(a, Expr::Call(n2, a2) if n2 == "__spread" && a2.len() == 1));
+            if has_spread && name != "__spread_list" && name != "__spread_obj" {
+                let mut expanded: Vec<Expr> = Vec::new();
+                for a in args {
+                    if let Expr::Call(n2, a2) = a {
+                        if n2 == "__spread" && a2.len() == 1 {
+                            match &a2[0] {
+                                Expr::List(xs) => { expanded.extend(xs.iter().cloned()); continue; }
+                                Expr::Var(vn) => {
+                                    if let Some(xs) = em.list_lits.borrow().get(vn).cloned() {
+                                        expanded.extend(xs); continue;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    expanded.push(a.clone());
+                }
+                if !expanded.iter().any(|a| matches!(a, Expr::Call(n2, _) if n2 == "__spread")) {
+                    return emit_expr(em, b, &Expr::Call(name.clone(), expanded));
+                }
+            }
             // A call to a declared `extern` symbol lowers to an open foreign call (`CallExtern`);
             // the backend maps the symbol name onto its host ecosystem ABI.
             if let Some(sym) = em.externs.get(name) {
@@ -3606,6 +3710,119 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let c = emit_expr(em, b, &args[1])?;
                 return Ok(b.builtin(easy_lang_ir::B::Range, &[a, c], Ty::Unit));
             }
+            // JS array spread `[a, ...xs, b]` -> new list with xs' elements spliced in.
+            if name == "__spread_list" && args.len() == 1 {
+                if let Expr::List(items) = &args[0] {
+                    let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                    b.define("__sp_l", out);
+                    for it in items {
+                        let is_spread = matches!(it, Expr::Call(n2, a2) if n2 == "__spread" && a2.len() == 1);
+                        if is_spread {
+                            let inner = if let Expr::Call(_, a2) = it { &a2[0] } else { unreachable!() };
+                            let lst = emit_expr(em, b, inner)?;
+                            let n = b.coll_op(easy_lang_ir::CollOp::Len, &[lst]);
+                            let z = b.const_i64(0);
+                            let one = b.const_i64(1);
+                            b.define("__sp_i", z);
+                            b.while_loop(
+                                |bb| { let i = bb.load("__sp_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                                |bb| {
+                                    let i = bb.load("__sp_i").map_err(|e| alloc::format!("{}", e))?;
+                                    let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[lst, i]);
+                                    let cur = bb.load("__sp_l").map_err(|e| alloc::format!("{}", e))?;
+                                    let nxt = bb.builtin(easy_lang_ir::B::Append, &[cur, x], Ty::Unit);
+                                    bb.define("__sp_l", nxt);
+                                    let i2 = bb.bin(BinOp::Add, i, one);
+                                    bb.define("__sp_i", i2);
+                                    Ok(())
+                                },
+                            ).map_err(|e| alloc::format!("{}", e))?;
+                        } else {
+                            let v = emit_expr(em, b, it)?;
+                            let cur = b.load("__sp_l").map_err(|e| alloc::format!("{}", e))?;
+                            let nxt = b.builtin(easy_lang_ir::B::Append, &[cur, v], Ty::Unit);
+                            b.define("__sp_l", nxt);
+                        }
+                    }
+                    return Ok(b.load("__sp_l").map_err(|e| alloc::format!("{}", e))?);
+                }
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[]));
+            }
+            // JS object spread `{...o, b: 2}`.
+            if name == "__spread_obj" && args.len() == 1 {
+                if let Expr::List(parts) = &args[0] {
+                    let mut fnames: Vec<String> = Vec::new();
+                    let mut vals: Vec<(String, Expr)> = Vec::new();
+                    for p in parts {
+                        match p {
+                            Expr::Call(n2, a2) if n2 == "__kv" && a2.len() == 2 => {
+                                if let Expr::Str(k) = &a2[0] {
+                                    if !fnames.contains(k) { fnames.push(k.clone()); }
+                                    vals.push((k.clone(), a2[1].clone()));
+                                }
+                            }
+                            Expr::Call(n2, a2) if n2 == "__spread" && a2.len() == 1 => {
+                                if let Expr::Var(vn) = &a2[0] {
+                                    if let Some(fs) = em.rec_fields.borrow().get(vn).cloned() {
+                                        for f in fs { if !fnames.contains(&f) { fnames.push(f); } }
+                                        // copy each field from the source variable
+                                        for f in em.rec_fields.borrow().get(vn).cloned().unwrap_or_default() {
+                                            vals.push((f.clone(), Expr::Field(Box::new(Expr::Var(vn.clone())), f)));
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let ns: Vec<&str> = fnames.iter().map(|x| x.as_str()).collect();
+                    let obj = b.new_obj(&ns);
+                    for (f, e) in vals {
+                        let v = emit_expr(em, b, &e)?;
+                        b.obj_set(obj, &f, v);
+                    }
+                    return Ok(obj);
+                }
+                return Ok(b.new_obj(&[]));
+            }
+            // Kotlin inline scope block `__scope_inline(recv, Lambda([], body))`: emit body inline
+            // in the current function (so assignments/append rebind the receiver variable).
+            if name == "__scope_inline" && args.len() == 2 {
+                let rv = emit_expr(em, b, &args[0])?;
+                if let Expr::Lambda(_, body) = &args[1] {
+                    // The lambda's trailing `Return(e)` becomes an expression statement when
+                    // inlined into the enclosing function (must not return from it).
+                    fn strip_returns(sts: &[Stmt]) -> Vec<Stmt> {
+                        sts.iter().map(|s| match s {
+                            Stmt::Return(e) => Stmt::ExprStmt(e.clone()),
+                            Stmt::Block(b) => Stmt::Block(strip_returns(b)),
+                            Stmt::If(c, t, e) => Stmt::If(c.clone(), strip_returns(t), strip_returns(e)),
+                            Stmt::While(c, b) => Stmt::While(c.clone(), strip_returns(b)),
+                            other => other.clone(),
+                        }).collect()
+                    }
+                    let inlined = strip_returns(body);
+                    emit_block(em, b, &inlined)?;
+                }
+                return Ok(rv);
+            }
+            // Kotlin destructuring `__dtor(obj)` -> call obj.__dtor().
+            if name == "__dtor" && args.len() == 1 {
+                if let Some(cls) = receiver_class_of(em, &args[0]) {
+                    if let Some(owner) = resolve_method_owner(em, &cls, "__dtor") {
+                        let rv = emit_expr(em, b, &args[0])?;
+                        if let Some(r) = emit_user_method(em, b, &owner, "__dtor", rv, &[], &[])? { return Ok(r); }
+                    }
+                }
+                return Ok(b.const_i64(0));
+            }
+            // Kotlin `is Type` in `when`: approximate with a non-null check (demo objects carry no
+            // runtime class tag); `s.x` is resolved statically.
+            if name == "__is_type" && args.len() == 2 {
+                let v = emit_expr(em, b, &args[0])?;
+                let z = b.const_i64(0);
+                return Ok(b.bin(BinOp::Ne, v, z));
+            }
             // Kotlin scope functions: `x.let { ... }` / `x.run { ... }` / `x.apply { ... }` / `x.also { ... }`.
             if (name == "let" || name == "run" || name == "apply" || name == "also") && args.len() == 2 && em.kotlin {
                 let recv = emit_expr(em, b, &args[0])?;
@@ -3651,6 +3868,49 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 return Ok(b.call_ind(f, x));
             }
             // Kotlin safe call `__safe(recv, lambda)`: 0 -> 0, else lambda(recv).
+            if name == "__cascade" && args.len() == 2 {
+                let obj = emit_expr(em, b, &args[0])?;
+                if let Expr::List(ops) = &args[1] {
+                    for op in ops {
+                        if let Expr::Call(n2, a2) = op {
+                            match n2.as_str() {
+                                "__cset" if a2.len() == 2 => {
+                                    if let Expr::Str(f) = &a2[0] {
+                                        let v = emit_expr(em, b, &a2[1])?;
+                                        if ref_objects(em.memory) { b.obj_set(obj, f, v); } else { let o = b.field_set(obj, f, v); let _ = o; }
+                                    }
+                                }
+                                "__ccall" if a2.len() == 2 => {
+                                    if let (Expr::Str(f), Expr::List(cargs)) = (&a2[0], &a2[1]) {
+                                        let mut av = alloc::vec![obj];
+                                        for c in cargs { av.push(emit_expr(em, b, c)?); }
+                                        let _ = emit_method_call(em, b, f, &mut av, cargs)?;
+                                    }
+                                }
+                                "__cget" if a2.len() == 1 => {
+                                    if let Expr::Str(_f) = &a2[0] {}
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                return Ok(obj);
+            }
+            // Dart `Future.value(x)` / `await` — the demo subset has synchronous futures.
+            if name == "Future.value" && args.len() == 1 {
+                return emit_expr(em, b, &args[0]);
+            }
+            // Dart `extension on T { ... }` methods: `21.twice()` lowers to Call("twice", [21]).
+            if em.dart && !em.fns.contains_key(name) {
+                let ext = alloc::format!("__ext__{}", name);
+                if let Some(&fi) = em.fns.get(&ext) {
+                    let mut eav = Vec::new();
+                    for a in args { eav.push(emit_expr(em, b, a)?); }
+                    let rt = ret_ty_of(em, fi);
+                    return Ok(b.call(fi, &eav, rt));
+                }
+            }
             if name == "__safe" && args.len() == 2 {
                 let v = emit_expr(em, b, &args[0])?;
                 let f = emit_expr(em, b, &args[1])?;
@@ -3770,8 +4030,14 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         _ => b.new_rec(&field_refs),
                     };
                     // Field initializers (`class P { x = 1; }`) run first, then the constructor.
-                    let init_name = alloc::format!("{}__fieldinit", tyname);
+                    let init_name = alloc::format!("{}____fieldinit", tyname);
                     if let Some(&fi) = em.fns.get(&init_name) {
+                        let rt = ret_ty_of(em, fi);
+                        b.call(fi, &[obj], rt);
+                    }
+                    // Kotlin `init { ... }` instance initializer runs after field initializers.
+                    let init_block = alloc::format!("{}____init", tyname);
+                    if let Some(&fi) = em.fns.get(&init_block) {
                         let rt = ret_ty_of(em, fi);
                         b.call(fi, &[obj], rt);
                     }
@@ -4346,6 +4612,14 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 // Overloaded user function: pick by arity first.
                 let rt = ret_ty_of(em, fi);
                 b.call(fi, &av, rt)
+            } else if em.methods.contains_key(&target) && b.load("this").is_ok() && !av.is_empty() && false {
+                unreachable!()
+            } else if em.methods.contains_key(&target) && b.load("this").is_ok() && av.is_empty() && !em.fns.contains_key(&target) {
+                // Bare method call inside a scope lambda bound to `this` (with/apply/run).
+                let tv = b.load("this").map_err(|e| alloc::format!("{}", e))?;
+                let mut av2 = alloc::vec![tv];
+                av2.extend(av.clone());
+                emit_method_call(em, b, &target, &mut av2, args)?
             } else if let Some(&fi) = em.fns.get(&target) {
                 let rt = ret_ty_of(em, fi);
                 // Fill trailing default parameter values (`fun f(a: Int = 1)`).
@@ -4375,7 +4649,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     _ if ref_objects(em.memory) => { let ns: alloc::vec::Vec<&str> = fnames.iter().map(|n| n.as_str()).collect(); let o = b.new_obj(&ns); for n in &fnames { let z = b.const_i64(0); b.obj_set(o, n, z); } o }
                     _ => b.new_rec(&struct_fields),
                 };
-                let init_name = alloc::format!("{}__fieldinit", target);
+                let init_name = alloc::format!("{}____fieldinit", target);
                 if let Some(&fi) = em.fns.get(&init_name) {
                     let rt = ret_ty_of(em, fi);
                     b.call(fi, &[rec], rt);
@@ -4460,6 +4734,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     return Ok(b.call_extern(&sym, &av, ty));
                 }
             }
+            // Dart `Future.value(x)` / `Future<int> f() async`: futures are synchronous values.
+            if em.dart && mname == "value" && matches!(&**recv, Expr::Var(v) if v == "Future") && margs.len() == 1 {
+                return emit_expr(em, b, &margs[0]);
+            }
             // Library static calls (`String.format`, `Arrays.sort`, `Math.max`, ...): the
             // receiver is a class path, not a value — route to the legacy static-call chain,
             // which maps them onto builtins / foreign symbols.
@@ -4479,6 +4757,47 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     let mut av = Vec::new();
                     for a in margs { av.push(emit_expr(em, b, a)?); }
                     if let Some(r) = emit_user_method(em, b, &owner, mname, rv, &av, margs)? { return Ok(r); }
+                }
+            }
+            // Kotlin data class `p.copy(x = 5)`: construct a new instance with the named fields
+            // replaced (others copied from the receiver).
+            if mname == "copy" && em.kotlin {
+                if let Some(cls) = receiver_class_of(em, recv) {
+                    if let Some(sd) = em.structs.get(&cls).cloned() {
+                        let rv = emit_expr(em, b, recv)?;
+                        let ctor = em.fns.get(&alloc::format!("{}____ctor", cls)).copied();
+                        if let Some(fi) = ctor {
+                            let fnames: Vec<String> = sd.fields.iter().map(|(n, _)| n.clone()).collect();
+                            let mut named: alloc::collections::BTreeMap<String, Expr> = alloc::collections::BTreeMap::new();
+                            let mut pos: Vec<Expr> = Vec::new();
+                            for a in margs {
+                                if let Expr::Call(n2, a2) = a {
+                                    if n2 == "__named" && a2.len() == 2 {
+                                        if let Expr::Str(k) = &a2[0] { named.insert(k.clone(), a2[1].clone()); continue; }
+                                    }
+                                }
+                                pos.push(a.clone());
+                            }
+                            let zero = b.const_i64(0);
+                            let ns: Vec<&str> = fnames.iter().map(|x| x.as_str()).collect();
+                            let obj = b.new_obj(&ns);
+                            for f in &fnames { b.obj_set(obj, f, zero); }
+                            let mut cav = alloc::vec![obj];
+                            for (i, f) in fnames.iter().enumerate() {
+                                let v = if let Some(e) = named.get(f) {
+                                    emit_expr(em, b, e)?
+                                } else if i < pos.len() {
+                                    emit_expr(em, b, &pos[i])?
+                                } else {
+                                    b.obj_get(rv, f)
+                                };
+                                cav.push(v);
+                            }
+                            let rt = ret_ty_of(em, fi);
+                            b.call(fi, &cav, rt);
+                            return Ok(obj);
+                        }
+                    }
                 }
             }
             // Unknown receiver kind (dynamic languages, closures, generic values): preserve the
@@ -4503,6 +4822,16 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // Any user method declared under this name (e.g. an interface default).
             if let Some(owner) = em.methods.get(mname).cloned() {
                 if let Some(r) = emit_user_method(em, b, &owner, mname, rv, &av, margs)? { return Ok(r); }
+            }
+            // Dart `extension on T { ... }` methods: `21.twice()` -> `__ext__twice(21)`.
+            if em.dart {
+                let ext = alloc::format!("__ext__{}", mname);
+                if let Some(&fi) = em.fns.get(&ext) {
+                    let mut cav = alloc::vec![rv];
+                    cav.extend(av.iter().copied());
+                    let rt = ret_ty_of(em, fi);
+                    return Ok(b.call(fi, &cav, rt));
+                }
             }
             // Functional-interface value held in the receiver: `f.apply(x)` etc.
             if matches!(mname.as_str(), "apply" | "applyAsInt" | "applyAsLong" | "accept" | "run" | "test" | "get" | "call") {
@@ -4561,8 +4890,8 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             let mut vs = Vec::new();
             for (n, x) in fs { names.push(n.clone()); vs.push(emit_expr(em, b, x)?); }
             match em.memory {
-                // ARC / Dynamic: a heap object with named fields.
-                MemoryModel::Arc | MemoryModel::Dynamic => {
+                // ARC / Tracing / Dynamic: a heap object with named fields.
+                MemoryModel::Arc | MemoryModel::Tracing | MemoryModel::Dynamic => {
                     let ns: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
                     let obj = b.new_obj(&ns);
                     for (n, v) in names.iter().zip(vs.iter()) { b.obj_set(obj, n, *v); }
@@ -4602,6 +4931,20 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     return Ok(b.call_extern(list, &[raw], Ty::Unit));
                 }
                 return Ok(raw);
+            }
+            // Kotlin companion object constant `C.N`: a 0-arg static method `C__N`.
+            if em.kotlin {
+                if let Expr::Var(cls) = &**a {
+                    if em.structs.contains_key(cls) {
+                        let m = alloc::format!("{}__{}", cls, fname);
+                        if let Some(&fi) = em.fns.get(&m) {
+                            if em.funcs.iter().any(|f| f.name == m && f.params.is_empty()) {
+                                let rt = ret_ty_of(em, fi);
+                                return Ok(b.call(fi, &[], rt));
+                            }
+                        }
+                    }
+                }
             }
             // Dict properties for every target: `m.keys`, `m.values`, `m.size` / `m.count`, `m.isEmpty`.
             if matches!(recv_kind_of(em, a), RecvKind::Dict)
