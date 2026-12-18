@@ -394,5 +394,6 @@ pub fn parse(src: &str, print_name: &'static str, clojure: bool) -> Result<Ast, 
         extern_sigs: Vec::new(),
         host_jvm: false,
         host_clr: false,
+        host_js: false,
     })
 }

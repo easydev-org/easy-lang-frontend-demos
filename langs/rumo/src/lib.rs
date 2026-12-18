@@ -20,6 +20,7 @@ const SYN: Syntax = Syntax {
     implicit_return: false,
     host_jvm: false,
     host_clr: false,
+    host_js: false,
 };
 
 /// Parse + ownership check (single source of truth for both `check` and `lower_program`).

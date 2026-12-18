@@ -643,5 +643,6 @@ pub fn parse(src: &str, print: &'static str) -> Result<Ast, String> {
         extern_sigs: Vec::new(),
         host_jvm: false,
         host_clr: false,
+        host_js: false,
     })
 }

@@ -19,6 +19,7 @@ const SYN: Syntax = Syntax {
     implicit_return: false,
     host_jvm: false,
     host_clr: false,
+    host_js: false,
 };
 
 struct Phamo;

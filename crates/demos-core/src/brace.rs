@@ -62,6 +62,9 @@ pub struct Syntax {
     /// Hosted-CLR language (chamo): standard-library types (`StringBuilder`, `Dictionary`,
     /// `String.Format`, `Array.Sort`, ...) lower to `ext/clr/...` hosted calls to real .NET.
     pub host_clr: bool,
+    /// Hosted-JS language (jsomo): standard-library types (`Map`, `Set`, `Array` methods) lower
+    /// to `ext/js/...` calls executed by the real JS runtime.
+    pub host_js: bool,
 }
 
 impl Syntax {
@@ -209,6 +212,7 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
     let mut ast = Ast::new().with_memory(syn.memory).with_types(syn.types).with_generics(syn.generics);
     ast.host_jvm = syn.host_jvm;
     ast.host_clr = syn.host_clr;
+    ast.host_js = syn.host_js;
     while !matches!(p.peek(), Tk::Eof) {
         // C# `using ...;` directive — skip the statement (names resolve by qualified name at emit).
         if p.at_kw("using") {

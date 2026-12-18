@@ -253,10 +253,12 @@ pub struct Ast {
     pub host_jvm: bool,
     /// True for a hosted-CLR language: standard-library types lower to `ext/clr/...` symbols.
     pub host_clr: bool,
+    /// True for a hosted-JS language: standard-library objects lower to `ext/js/...` symbols.
+    pub host_js: bool,
 }
 
 impl Default for Ast {
-    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono, externs: Vec::new(), static_init_classes: Vec::new(), extern_types: Vec::new(), extern_sigs: Vec::new(), host_jvm: false, host_clr: false } }
+    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono, externs: Vec::new(), static_init_classes: Vec::new(), extern_types: Vec::new(), extern_sigs: Vec::new(), host_jvm: false, host_clr: false, host_js: false } }
 }
 
 impl Ast {
@@ -323,6 +325,8 @@ struct Emitter {
     host_jvm: bool,
     /// Hosted-CLR language: stdlib types lower to `ext/clr/...` calls instead of simulation.
     host_clr: bool,
+    /// Hosted-JS language: stdlib objects lower to `ext/js/...` calls.
+    host_js: bool,
 }
 
 /// Compile an AST to the canonical `easy_lang_ir::Program`.
@@ -359,6 +363,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         generics: ast.generics,
         host_jvm: ast.host_jvm,
         host_clr: ast.host_clr,
+        host_js: ast.host_js,
     };
     // Register structs with BASE FIELDS FLATTENED IN (single inheritance), so a subclass object
     // stores its superclass's fields too. Base-before-derived order keeps offsets/field names sane.
@@ -1067,6 +1072,16 @@ fn emit_list_hof(em: &Emitter, b: &mut FnBuilder, which: &str, f: u32, xs: u32) 
     b.load("__hof_out").map_err(|e| alloc::format!("{}", e))
 }
 
+/// JS ext symbols (language-level call shapes, same vocabulary as ext/jvm/clr):
+///   `ext/js/new/<Ctor>()`            `new Ctor()`
+///   `ext/js/type-method/<Obj>/<M>()` `Obj.M(...)`
+///   `ext/js/obj-method/<M>()`        receiver method `recv.M(...)`
+///   `ext/js/field/<F>`               receiver property read
+fn js_sym_new(ctor: &str) -> String { alloc::format!("ext/js/new/{}", ctor) }
+fn js_sym_type(obj: &str, method: &str) -> String { alloc::format!("ext/js/type-method/{}/{}", obj, method) }
+fn js_sym_obj(method: &str) -> String { alloc::format!("ext/js/obj-method/{}", method) }
+fn js_sym_field(field: &str) -> String { alloc::format!("ext/js/field/{}", field) }
+
 /// CLR ext symbols use the same language-level call shapes as `ext/jvm`:
 ///   `ext/clr/new/<Owner><desc>`                construct
 ///   `ext/clr/type-method/<Owner>/<M><desc>`    class-qualified (static) call
@@ -1441,7 +1456,7 @@ fn emit_builtin_method(
                 "lower" | "toLowerCase" | "ToLower" => return Ok(Some(b.builtin(B::Lower, &[recv], Ty::Str))),
                 "trim" | "Trim" | "strip" => return Ok(Some(b.builtin(B::Strip, &[recv], Ty::Str))),
                 "length" | "Length" | "len" | "size" | "Size" => return Ok(Some(b.coll_op(CollOp::Len, &[recv]))),
-                "substring" | "Substring" | "slice" => {
+                "substring" | "Substring" | "slice" | "substr" => {
                     if av.len() == 1 { return Ok(Some(b.coll_op(CollOp::Slice, &[recv, av[0], av[0]]))); }
                     if av.len() == 2 {
                         let end = b.bin(BO::Add, av[0], av[1]);
@@ -1449,6 +1464,7 @@ fn emit_builtin_method(
                     }
                     return Ok(None);
                 }
+                "size" | "Size" | "length" | "Length" | "len" => return Ok(Some(b.coll_op(CollOp::Len, &[recv]))),
                 "equals" | "Equals" | "equalsIgnoreCase" => {
                     if av.len() != 1 { return Ok(None); }
                     if name == "equalsIgnoreCase" {
@@ -1527,6 +1543,18 @@ fn emit_builtin_method(
                     return Ok(Some(emit_array_method(em, b, which, recv, av[0])?));
                 }
                 "stream" | "toList" | "asReversed" => return Ok(Some(recv)),
+                "sort" | "Sort" | "sorted" => {
+                    // In-place ascending sort: returns the sorted list value and rebinds the receiver
+                    // variable (arrays are passed by reference to the same list cell on most targets).
+                    let sorted = b.builtin(B::Sorted, &[recv], Ty::Unit);
+                    if let Expr::Var(v) = recv_expr { b.define(v, sorted); }
+                    return Ok(Some(sorted));
+                }
+                "reverse" | "Reverse" => {
+                    let r = b.builtin(B::Reversed, &[recv], Ty::Unit);
+                    if let Expr::Var(v) = recv_expr { b.define(v, r); }
+                    return Ok(Some(r));
+                }
                 "isEmpty" => {
                     let n = b.coll_op(CollOp::Len, &[recv]);
                     let z = b.const_i64(0);
@@ -2530,6 +2558,58 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let a = emit_expr(em, b, &args[0])?;
                 return Ok(b.builtin(easy_lang_ir::B::Sorted, &[a], Ty::Unit));
             }
+            // Erlang stdlib module calls (portable builtins): `string:uppercase` / `lowercase`,
+            // `string:length`, `lists:append/flatten`, `lists:nth`, `lists:member`, `lists:last`.
+            if let Some((module, fun)) = name.split_once(':') {
+                match (module, fun) {
+                    ("string", "uppercase") | ("string", "to_upper") | ("lists", "to_upper") if args.len() == 1 => {
+                        let a = emit_expr(em, b, &args[0])?;
+                        return Ok(b.builtin(easy_lang_ir::B::Upper, &[a], Ty::Str));
+                    }
+                    ("string", "lowercase") | ("string", "to_lower") if args.len() == 1 => {
+                        let a = emit_expr(em, b, &args[0])?;
+                        return Ok(b.builtin(easy_lang_ir::B::Lower, &[a], Ty::Str));
+                    }
+                    ("string", "trim") | ("string", "strip") if args.len() == 1 => {
+                        let a = emit_expr(em, b, &args[0])?;
+                        return Ok(b.builtin(easy_lang_ir::B::Strip, &[a], Ty::Str));
+                    }
+                    ("string", "length") | ("string", "len") if args.len() == 1 => {
+                        let a = emit_expr(em, b, &args[0])?;
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::Len, &[a]));
+                    }
+                    ("lists", "append") if args.len() == 2 => {
+                        let a = emit_expr(em, b, &args[0])?;
+                        let c = emit_expr(em, b, &args[1])?;
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::Concat, &[a, c]));
+                    }
+                    ("lists", "nth") if args.len() == 2 => {
+                        // Erlang nth is 1-based
+                        let i = emit_expr(em, b, &args[0])?;
+                        let l = emit_expr(em, b, &args[1])?;
+                        let one = b.const_i64(1);
+                        let i0 = b.bin(BinOp::Sub, i, one);
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[l, i0]));
+                    }
+                    ("lists", "member") if args.len() == 2 => {
+                        let x = emit_expr(em, b, &args[0])?;
+                        let l = emit_expr(em, b, &args[1])?;
+                        return Ok(b.builtin(easy_lang_ir::B::Contains, &[l, x], Ty::Bool));
+                    }
+                    ("lists", "last") if args.len() == 1 => {
+                        let l = emit_expr(em, b, &args[0])?;
+                        let n = b.coll_op(easy_lang_ir::CollOp::Len, &[l]);
+                        let one = b.const_i64(1);
+                        let i = b.bin(BinOp::Sub, n, one);
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[l, i]));
+                    }
+                    ("lists", "reverse") if args.len() == 1 => {
+                        let a = emit_expr(em, b, &args[0])?;
+                        return Ok(b.builtin(easy_lang_ir::B::Reversed, &[a], Ty::Unit));
+                    }
+                    _ => {}
+                }
+            }
             // `__tuple(a, b, ...)` — a tuple is a small list in this demo subset.
             if name == "__tuple" {
                 let mut vs = Vec::new();
@@ -2764,6 +2844,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 // Qualified type names (`java.util.ArrayList`, `java.util.ArrayList<>`) use their last
                 // segment; `ArrayList`/`LinkedList` are built in the same new-list path.
                 let tyname = tyname_full.rsplit('.').next().unwrap_or(tyname_full).trim_end_matches("<>");
+                if em.host_js && matches!(tyname, "Map" | "Set" | "WeakMap" | "WeakSet" | "Error" | "RegExp" | "Date") {
+                    let sym = js_sym_new(tyname);
+                    return Ok(b.call_extern(&sym, &[], Ty::Unit));
+                }
                 if matches!(tyname, "ArrayList" | "LinkedList") {
                     return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[]));
                 }
@@ -2782,6 +2866,9 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         let sym = clr_sym_new(owner, "()void");
                         return Ok(b.call_extern(&sym, &[], Ty::Unit));
                     }
+                }
+                if matches!(tyname, "Map" | "WeakMap" | "Set") && !em.host_jvm && !em.host_clr {
+                    return Ok(b.coll_op(easy_lang_ir::CollOp::NewDict, &[]));
                 }
                 if matches!(tyname, "HashMap" | "TreeMap" | "LinkedHashMap" | "Map" | "Dict" | "Dictionary") {
                     if em.host_jvm && tyname != "Dict" && tyname != "Dictionary" {
@@ -2937,6 +3024,34 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if matches!(target.as_str(), "listOf" | "mutableListOf" | "arrayListOf" | "ArrayList" | "LinkedList" | "java.util.ArrayList" | "java.util.LinkedList" | "ArrayList<>" | "LinkedList<>") {
                 return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &av));
             }
+            // C++/STL iterator helpers: `v.begin()` / `v.end()` are the container itself in the
+            // demo subset (iterators are index positions).
+            if (name == "begin" || name == "end" || name == "rbegin" || name == "rend") && args.len() == 1 {
+                return Ok(emit_expr(em, b, &args[0])?);
+            }
+            // `sort(xs)` / `sort(xs.begin(), xs.end())` — in-place ascending sort.
+            if (name == "sort" || name == "stable_sort") && !em.fns.contains_key("sort") {
+                if args.is_empty() { return Err("demo: sort arity".into()); }
+                // Unwrap iterator wrappers `v.begin()` / `v.end()` to the underlying container.
+                fn base_var(e: &Expr) -> Option<&str> {
+                    match e {
+                        Expr::Var(v) => Some(v.as_str()),
+                        Expr::Call(f, a) if matches!(f.as_str(), "begin" | "end" | "rbegin" | "rend") && a.len() == 1 => base_var(&a[0]),
+                        _ => None,
+                    }
+                }
+                let target_var = base_var(&args[0]);
+                let v = emit_expr(em, b, &args[0])?;
+                let sorted = b.builtin(easy_lang_ir::B::Sorted, &[v], Ty::Unit);
+                if let Some(vn) = target_var { b.define(vn, sorted); }
+                return Ok(sorted);
+            }
+            // `String(x)` (JS/Python/Java-style conversion) — but not when the user declared a
+            // struct named `String`.
+            if name == "String" && args.len() == 1 && !em.structs.contains_key("String") && !em.fns.contains_key("String") {
+                let v = emit_expr(em, b, &args[0])?;
+                return Ok(b.builtin(easy_lang_ir::B::Str, &[v], Ty::Str));
+            }
             // `name.call(args)` / `name.()` where `name` holds a function value -> indirect call.
             if let Some(recv) = target.strip_suffix(".call") {
                 if let Ok(fv) = b.load(recv) {
@@ -2978,7 +3093,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 if target == "trim" || target == "Trim" || target == "strip" { return Ok(b.builtin(easy_lang_ir::B::Strip, &[av[0]], Ty::Str)); }
             }
             // `s.substring(a, b)` (Java: [a, b)) / `s.Substring(a, len)` — normalize to slice.
-            if (target == "substring" || target == "Substring" || target == "slice") && (av.len() == 2 || av.len() == 3) {
+            if (target == "substring" || target == "Substring" || target == "slice" || target == "substr") && (av.len() == 2 || av.len() == 3) {
                 if av.len() == 2 {
                     return Ok(b.coll_op(easy_lang_ir::CollOp::Slice, &[av[0], av[1], av[1]]));
                 }
@@ -3270,6 +3385,28 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
         }
         Expr::Method(recv, mname, margs) => {
+            // Hosted JS: `m.set(...)`, `m.get(...)`, `xs.sort()`, `s.split(...)` etc. — dispatch
+            // Map/Set methods to real JS `Map`/`Set` via `ext/js/obj-method`, and generic methods
+            // on dynamic receivers to the JS runtime through the same channel.
+            if em.host_js {
+                let kind = recv_kind_of(em, recv);
+                let is_jsmap = matches!(&**recv, Expr::Call(n, _) if n == "__new_Map" || n == "__new_Set" || n == "__new_WeakMap")
+                    || matches!(&**recv, Expr::Var(v) if em.var_types.borrow().get(v).map(|c| c == "Map" || c == "Set").unwrap_or(false))
+                    || matches!(recv_kind_of(em, recv), RecvKind::Dict);
+                if is_jsmap {
+                    let rv = emit_expr(em, b, recv)?;
+                    let mut av = alloc::vec![rv];
+                    for a in margs { av.push(emit_expr(em, b, a)?); }
+                    let sym = js_sym_obj(mname);
+                    let ty = match mname.as_str() {
+                        "set" | "add" | "delete" | "clear" => Ty::Unit,
+                        "has" => Ty::Bool,
+                        "size" => Ty::I64,
+                        _ => Ty::Unit,
+                    };
+                    return Ok(b.call_extern(&sym, &av, ty));
+                }
+            }
             // Library static calls (`String.format`, `Arrays.sort`, `Math.max`, ...): the
             // receiver is a class path, not a value — route to the legacy static-call chain,
             // which maps them onto builtins / foreign symbols.
