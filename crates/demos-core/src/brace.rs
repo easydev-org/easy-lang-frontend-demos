@@ -594,6 +594,57 @@ impl P {
             }
             if self.at_op(";") { self.i += 1; continue; }
             if self.at_op("}") { break; }
+            // C# property: `Type Name { get { ... } set { ... } }` — expose as a field plus
+            // synthetic `get_Name`/`set_Name` methods and rewrite uses to them.
+            {
+                let save_prop = self.i;
+                if matches!(self.peek(), Tk::Id(_)) {
+                    // tentative: type ident then ident then `{`
+                    let mut j = self.i + 2;
+                    if matches!(self.t.get(self.i + 1), Some(Tk::Id(_))) && matches!(self.t.get(j), Some(Tk::Op("{"))) {
+                        // look past balanced braces for `get`/`set` accessors
+                        let mut depth = 0i32;
+                        let mut saw_acc = false;
+                        while j < self.t.len() {
+                            match &self.t[j] {
+                                Tk::Op("{") => depth += 1,
+                                Tk::Op("}") => { depth -= 1; if depth == 0 { break; } }
+                                Tk::Id(w) if depth == 1 && (w == "get" || w == "set") => saw_acc = true,
+                                _ => {}
+                            }
+                            j += 1;
+                        }
+                        if saw_acc {
+                            let _ty = self.ty()?;
+                            let pname = self.ident()?;
+                            self.eat_op("{")?;
+                            let mut get_body: Option<Vec<Stmt>> = None;
+                            let mut set_body: Option<Vec<Stmt>> = None;
+                            while !self.at_op("}") && !matches!(self.peek(), Tk::Eof) {
+                                if self.at_kw("get") || self.at_kw("set") {
+                                    let is_get = self.at_kw("get");
+                                    self.i += 1;
+                                    self.eat_op("{")?;
+                                    let prev_cf = core::mem::replace(&mut self.cur_fields, fields.iter().map(|(n, _t): &(String, Ty)| n.clone()).collect());
+                                    let b = self.parse_block_body()?;
+                                    self.cur_fields = prev_cf;
+                                    if is_get { get_body = Some(b); } else { set_body = Some(b); }
+                                } else { self.i += 1; }
+                            }
+                            self.eat_op("}")?;
+                            fields.push((pname.clone(), Ty::I64));
+                            if let Some(g) = get_body {
+                                methods.push(Func { name: alloc::format!("get_{}", pname), tparams: Vec::new(), params: Vec::new(), ret: Ty::I64, body: g, is_static, is_export: false });
+                            }
+                            if let Some(sb) = set_body {
+                                methods.push(Func { name: alloc::format!("set_{}", pname), tparams: Vec::new(), params: alloc::vec![(String::from("value"), Ty::I64)], ret: Ty::Unit, body: sb, is_static, is_export: false });
+                            }
+                            continue;
+                        }
+                    }
+                }
+                self.i = save_prop;
+            }
             // Constructor: `ClassName(params) { body }` — a bare identifier (not a type keyword)
             // immediately followed by `(`, named after the class.
             if matches!(self.peek(), Tk::Id(w) if (w.as_str() == name.as_str() || w == "constructor") && !is_type_keyword(w))

@@ -41,12 +41,27 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
     // Object-like macros `#define NAME VALUE` are expanded textually in the remaining lines
     // (identifier boundaries only, so `N` does not rewrite `NAME` or `snake_case`).
     let mut macros: Vec<(String, String)> = Vec::new();
+    let mut fmacros: Vec<(String, Vec<String>, String)> = Vec::new();
     let mut body_lines: Vec<&str> = Vec::new();
     for l in src.lines() {
         let t = l.trim_start();
         if t.starts_with('#') {
             if let Some(rest) = t.strip_prefix("#define") {
                 let rest = rest.trim();
+                // Function-like macro `#define NAME(a, b) body` — record params + body; expansion
+                // happens by textual substitution of the argument expressions at each call site.
+                if let Some(lp) = rest.find('(') {
+                    let name = rest[..lp].trim();
+                    if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                        if let Some(rp) = rest[lp..].find(')') {
+                            let params: Vec<String> = rest[lp + 1..lp + rp].split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
+                            let body = rest[lp + rp + 1..].trim().to_string();
+                            fmacros.push((name.to_string(), params, body));
+                            body_lines.push("");
+                            continue;
+                        }
+                    }
+                }
                 let mut parts = rest.splitn(2, |c: char| c.is_whitespace());
                 if let Some(name) = parts.next() {
                     let val = parts.next().unwrap_or("").trim().to_string();
@@ -60,11 +75,53 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
             body_lines.push(l);
         }
     }
-    let cleaned: String = if macros.is_empty() {
+    let cleaned: String = if macros.is_empty() && fmacros.is_empty() {
         body_lines.join("\n")
     } else {
         body_lines.join("\n").split('\n').map(|line| {
             let mut cur = line.to_string();
+            // Function-like macro expansion: find `NAME(`, parse balanced args, substitute params.
+            for (name, params, body) in &fmacros {
+                let pat = alloc::format!("{}(", name);
+                while let Some(pos) = cur.find(&pat) {
+                    let before_ok = pos == 0 || !(cur.as_bytes()[pos - 1] as char).is_ascii_alphanumeric() && cur.as_bytes()[pos - 1] != b'_';
+                    if !before_ok { break; }
+                    let arg_start = pos + pat.len();
+                    let mut depth = 0i32;
+                    let mut i = arg_start;
+                    let mut arg_end = None;
+                    while i < cur.len() {
+                        match cur.as_bytes()[i] {
+                            b'(' => depth += 1,
+                            b')' => { if depth == 0 { arg_end = Some(i); break; } depth -= 1; }
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    let Some(end) = arg_end else { break; };
+                    let args: Vec<String> = cur[arg_start..end].split(',').map(|x| x.trim().to_string()).collect();
+                    let mut expanded = body.clone();
+                    for (p, a) in params.iter().zip(args.iter()) {
+                        // word-boundary replace of param p with arg a
+                        let mut out = String::new();
+                        let b = expanded.as_bytes();
+                        let mut k = 0usize;
+                        while k < b.len() {
+                            if b[k].is_ascii_alphabetic() || b[k] == b'_' {
+                                let s0 = k;
+                                while k < b.len() && (b[k].is_ascii_alphanumeric() || b[k] == b'_') { k += 1; }
+                                let id = &expanded[s0..k];
+                                if id == p.as_str() { out.push_str(a); } else { out.push_str(id); }
+                            } else {
+                                out.push(b[k] as char);
+                                k += 1;
+                            }
+                        }
+                        expanded = out;
+                    }
+                    cur = alloc::format!("{}{}{}", &cur[..pos], expanded, &cur[end + 1..]);
+                }
+            }
             for (name, val) in &macros {
                 let mut out = String::new();
                 let bytes = cur.as_bytes();
@@ -322,6 +379,8 @@ impl P {
         let mut ps = Vec::new();
         if self.at_op(")") { self.i += 1; return Ok(ps); }
         loop {
+            // Annotation keywords in C++ parameter list (`const`, `struct`, `class`) are skipped.
+            while self.at_kw("const") || self.at_kw("struct") || self.at_kw("class") { self.i += 1; }
             let t = self.ty()?;
             // C array parameter suffix: `int xs[]` (also `int xs[N]`) — a list reference.
             let mut t = t;

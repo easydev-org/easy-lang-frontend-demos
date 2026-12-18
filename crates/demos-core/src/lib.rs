@@ -1888,8 +1888,9 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 return Ok(b.bin(easy_lang_ir::BinOp::Eq, av[0], av[1]));
             }
             // JS array higher-order methods: `xs.map(f)`, `xs.filter(f)`, `xs.forEach(f)`.
-            if (target == "map" || target == "filter" || target == "forEach") && av.len() == 2 {
-                return emit_array_method(em, b, &target, av[0], av[1]);
+            if (target == "map" || target == "filter" || target == "forEach" || target == "Select" || target == "Where") && av.len() == 2 {
+                let which = match target.as_str() { "Select" => "map", "Where" => "filter", other => other };
+                return emit_array_method(em, b, which, av[0], av[1]);
             }
             // `xs.join(sep)`.
             if target == "join" && av.len() == 2 {
