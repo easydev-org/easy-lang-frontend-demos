@@ -3629,6 +3629,8 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if name == "__send" && args.len() == 2 {
                 let pid = emit_expr(em, b, &args[0])?;
                 let msg = emit_expr(em, b, &args[1])?;
+                // SendMsg(tag, val): the local mailbox stores (msg-as-tag, pid) so a matching
+                // `receive tag -> ...` (RecvTag) finds the message.
                 b.send_msg(msg, pid);
                 return Ok(b.const_i64(0));
             }
@@ -3637,6 +3639,17 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if name == "__recv_tag_once" && args.len() == 1 {
                 let t = emit_expr(em, b, &args[0])?;
                 return Ok(b.recv_tag(t));
+            }
+            if name == "__recv_any" && args.is_empty() {
+                return Ok(b.recv_any());
+            }
+            // `spawn(fun() -> ... end)` — run the fun and discard its result (demo subset: no
+            // real concurrency).
+            if name == "spawn" && args.len() == 1 {
+                let f = emit_expr(em, b, &args[0])?;
+                let r = b.apply(f, &[]);
+                let _ = r;
+                return Ok(b.const_i64(0));
             }
             // `lists:map(fun, xs)` — apply a function value to each element (higher-order).
             if (name == "lists:map" || name == "lists:filter") && args.len() == 2 {

@@ -94,6 +94,28 @@ impl P {
         if self.at_op(")") { self.i += 1; return Ok((params, pat0)); }
         let mut k = 0usize;
         loop {
+            // Bit-string pattern `<<A:8, B:8>>` in a clause head: bind the first 8-bit chunk and
+            // the whole packed value (represented as [packed, bitlen]).
+            if self.at_op("<<") {
+                self.i += 1;
+                let mut fields: Vec<String> = Vec::new();
+                while !self.at_op(">>") && self.peek().is_some() {
+                    if let Some(Tok::Id(v)) = self.peek().cloned() {
+                        self.i += 1;
+                        fields.push(v);
+                        if self.at_op(":") { self.i += 1; if matches!(self.peek(), Some(Tok::Num(_))) { self.i += 1; } }
+                    } else { self.i += 1; }
+                    if self.at_op(",") { self.i += 1; } else { break; }
+                }
+                self.expect_op(">>")?;
+                if k == 0 { pat0 = Some(LambdaPat::Bind(String::from("__binp"))); }
+                // Param name encodes its pattern fields after `#`: `__binp#A,B`.
+                let pname = alloc::format!("__binp#{}", fields.join(","));
+                params.push((pname, Ty::I64));
+                k += 1;
+                if self.at_op(",") { self.i += 1; } else { break; }
+                continue;
+            }
             match self.bump() {
                 Some(Tok::Id(v)) => {
                     if k == 0 {
@@ -102,7 +124,7 @@ impl P {
                     params.push((v, Ty::I64));
                 }
                 Some(Tok::Atom(a)) => {
-                    if k == 0 { pat0 = Some(LambdaPat::Lit(Expr::Var(a.clone()))); }
+                    if k == 0 { pat0 = Some(if a == "_" { LambdaPat::Wild } else { LambdaPat::Lit(Expr::Str(a.clone())) }); }
                     params.push((a, Ty::I64));
                 }
                 Some(Tok::Num(n)) => {
@@ -163,14 +185,22 @@ impl P {
         let mut stmts: Vec<Stmt> = Vec::new();
         loop {
             if self.at_kw_or_atom("end") { self.i += 1; break; }
-            let pat = match self.peek().cloned() {
-                Some(Tok::Atom(a)) => { self.i += 1; Expr::Str(a) }
-                Some(Tok::Id(_)) => self.expr()?,
-                _ => self.expr()?,
+            let (pat, bind): (Expr, Option<String>) = match self.peek().cloned() {
+                Some(Tok::Atom(a)) => { self.i += 1; (Expr::Str(a), None) }
+                Some(Tok::Id(v)) => { self.i += 1; (Expr::Str(String::from("__any")), Some(v)) }
+                _ => { let e = self.expr()?; (e, None) }
             };
             if !self.at_op("->") { return Err("erl: expected -> in receive".into()); }
             self.i += 1;
-            stmts.push(Stmt::ExprStmt(Expr::Call(String::from("__recv_tag_once"), alloc::vec![pat.clone()])));
+            // `receive X -> ...`: receive-any and bind X; `receive tag -> ...`: receive that tag.
+            let recv_call = match &bind {
+                Some(_) => Expr::Call(String::from("__recv_any"), Vec::new()),
+                None => Expr::Call(String::from("__recv_tag_once"), alloc::vec![pat.clone()]),
+            };
+            match bind {
+                Some(v) => stmts.push(Stmt::Let(v, None, recv_call)),
+                None => stmts.push(Stmt::ExprStmt(recv_call)),
+            }
             loop {
                 let e = self.expr()?;
                 if self.at_op(",") { self.i += 1; stmts.push(Stmt::ExprStmt(e)); continue; }
@@ -846,7 +876,69 @@ pub fn parse(src: &str) -> Result<Ast, String> {
             }
             if !p.at_op("->") { return Err("erl: expected ->".into()); }
             p.i += 1;
-            let body = p.body()?;
+            let mut body = p.body()?;
+            // Sequential same-process send/receive peephole: `self() ! E, receive X -> B` becomes
+            // `X = E, B` (the message is delivered synchronously in this demo subset).
+            {
+                let mut out: Vec<Stmt> = Vec::new();
+                let mut bi = 0usize;
+                while bi < body.len() {
+                    let is_self_send = matches!(&body[bi], Stmt::ExprStmt(Expr::Call(n, a)) if n == "__send" && a.len() == 2 && matches!(a[0], Expr::Int(0)));
+                    if is_self_send && bi + 1 < body.len() {
+                        // The receive may be an expression statement or the tail return.
+                        let (ret_tail, apply_call) = match &body[bi + 1] {
+                            Stmt::ExprStmt(c) => (false, Some(c.clone())),
+                            Stmt::Return(c) => (true, Some(c.clone())),
+                            _ => (false, None),
+                        };
+                        let mut done = false;
+                        if let Some(Expr::Call(n2, a2)) = apply_call {
+                            if n2 == "__apply" && !a2.is_empty() {
+                                if let Expr::Lambda(_, lstmts) = &a2[0] {
+                                    if let Some(Stmt::Let(x, None, Expr::Call(rn, ra))) = lstmts.first() {
+                                        if rn == "__recv_any" && ra.is_empty() {
+                                            let msg = if let Stmt::ExprStmt(Expr::Call(_, a)) = &body[bi] { a[1].clone() } else { Expr::Int(0) };
+                                            let mut inner: Vec<Stmt> = alloc::vec![Stmt::Let(x.clone(), None, msg)];
+                                            inner.extend(lstmts[1..].iter().cloned());
+                                            if ret_tail {
+                                                // A tail receive can still be followed by the function's
+                                                // implicit end; keep its statements as the block value.
+                                                out.push(Stmt::Block(inner));
+                                            } else {
+                                                out.push(Stmt::Block(inner));
+                                            }
+                                            bi += 2;
+                                            done = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if done { continue; }
+                    }
+                    out.push(body[bi].clone());
+                    bi += 1;
+                }
+                body = out;
+            }
+            // Bit-string pattern bindings: param `__binp#A,B` -> A = (packed >> (8*(n-1))) & 0xFF.
+            // The packed value is `[value, bitlength]`; bind each field to its byte chunk. The
+            // body may reference the parameter by its raw name, so alias it to `__binp` first.
+            if let Some((pname, rest)) = params.iter().find_map(|(n, _)| n.split_once('#').map(|(a, b)| (a.to_string(), b.to_string()))) {
+                let names: Vec<&str> = rest.split(',').filter(|x| !x.is_empty()).collect();
+                let nf = names.len() as i64;
+                let full = params.iter().find(|(n, _)| n.contains('#')).map(|(n, _)| n.clone()).unwrap_or(pname);
+                let mut pre: Vec<Stmt> = alloc::vec![Stmt::Let(String::from("__binp"), None, Expr::Var(full))];
+                for (i, fld) in names.iter().enumerate() {
+                    let shift = 8 * (nf - 1 - i as i64);
+                    let packed = Expr::Index(Box::new(Expr::Var(String::from("__binp"))), Box::new(Expr::Int(0)));
+                    let shifted = if shift > 0 { Expr::Bin(BinOp::Shr, Box::new(packed), Box::new(Expr::Int(shift))) } else { packed };
+                    let masked = Expr::Bin(BinOp::BitAnd, Box::new(shifted), Box::new(Expr::Int(255)));
+                    pre.push(Stmt::Let((*fld).to_string(), None, masked));
+                }
+                pre.extend(body);
+                body = pre;
+            }
             if let Some(g) = guard {
                 // wrap the clause body in `if g { body } else { false-fallthrough }`
                 let mut else_branch: Vec<Stmt> = alloc::vec![Stmt::Return(Expr::Int(0))];
