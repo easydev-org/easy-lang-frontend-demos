@@ -21,6 +21,8 @@ const SYN: Syntax = Syntax {
     host_jvm: false,
     host_clr: false,
     host_js: false,
+    kotlin: false,
+    dart: false,
 };
 
 /// Parse + ownership check (single source of truth for both `check` and `lower_program`).

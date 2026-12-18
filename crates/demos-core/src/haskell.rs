@@ -601,6 +601,8 @@ pub fn parse_dialect(src: &str, d: &'static MlDialect) -> Result<Ast, String> {
         host_jvm: false,
         host_clr: false,
         host_js: false,
+        kotlin: false,
+    dart: false,
     })
 }
 

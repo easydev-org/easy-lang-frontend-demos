@@ -644,5 +644,7 @@ pub fn parse(src: &str, print: &'static str) -> Result<Ast, String> {
         host_jvm: false,
         host_clr: false,
         host_js: false,
+        kotlin: false,
+    dart: false,
     })
 }

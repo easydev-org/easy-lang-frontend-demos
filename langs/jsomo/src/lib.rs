@@ -20,6 +20,8 @@ const SYN: Syntax = Syntax {
     host_jvm: false,
     host_clr: false,
     host_js: true,
+    kotlin: false,
+    dart: false,
 };
 
 struct Jsomo;

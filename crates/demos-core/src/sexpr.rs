@@ -395,5 +395,7 @@ pub fn parse(src: &str, print_name: &'static str, clojure: bool) -> Result<Ast, 
         host_jvm: false,
         host_clr: false,
         host_js: false,
+        kotlin: false,
+    dart: false,
     })
 }

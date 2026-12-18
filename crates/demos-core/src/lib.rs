@@ -255,10 +255,14 @@ pub struct Ast {
     pub host_clr: bool,
     /// True for a hosted-JS language: standard-library objects lower to `ext/js/...` symbols.
     pub host_js: bool,
+    /// Kotlin-style surface features (string templates, trailing lambdas, ranges, `?.`, `= expr`).
+    pub kotlin: bool,
+    /// Dart-style surface features (`=> expr` arrow bodies, `P(this.x)` constructor init, `$x`).
+    pub dart: bool,
 }
 
 impl Default for Ast {
-    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono, externs: Vec::new(), static_init_classes: Vec::new(), extern_types: Vec::new(), extern_sigs: Vec::new(), host_jvm: false, host_clr: false, host_js: false } }
+    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono, externs: Vec::new(), static_init_classes: Vec::new(), extern_types: Vec::new(), extern_sigs: Vec::new(), host_jvm: false, host_clr: false, host_js: false, kotlin: false, dart: false } }
 }
 
 impl Ast {
@@ -327,6 +331,10 @@ struct Emitter {
     host_clr: bool,
     /// Hosted-JS language: stdlib objects lower to `ext/js/...` calls.
     host_js: bool,
+    /// Kotlin surface features enabled while emitting.
+    kotlin: bool,
+    /// Dart surface features enabled while emitting.
+    dart: bool,
 }
 
 /// Compile an AST to the canonical `easy_lang_ir::Program`.
@@ -364,6 +372,8 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         host_jvm: ast.host_jvm,
         host_clr: ast.host_clr,
         host_js: ast.host_js,
+        kotlin: ast.kotlin,
+        dart: ast.dart,
     };
     // Register structs with BASE FIELDS FLATTENED IN (single inheritance), so a subclass object
     // stores its superclass's fields too. Base-before-derived order keeps offsets/field names sane.
@@ -1542,7 +1552,12 @@ fn emit_builtin_method(
                         "mapToInt" | "mapToLong" | "mapToDouble" => "map", other => other };
                     return Ok(Some(emit_array_method(em, b, which, recv, av[0])?));
                 }
-                "stream" | "toList" | "asReversed" => return Ok(Some(recv)),
+                "stream" | "toList" | "asReversed" | "toList" => return Ok(Some(recv)),
+                "joinToString" => {
+                    if av.len() == 1 { let sep = b.const_str(","); return Ok(Some(b.builtin(B::Join, &[sep, recv], Ty::Str))); }
+                    if av.len() == 2 { return Ok(Some(b.builtin(B::Join, &[av[0], recv], Ty::Str))); }
+                    return Ok(None);
+                }
                 "sort" | "Sort" | "sorted" => {
                     // In-place ascending sort: returns the sorted list value and rebinds the receiver
                     // variable (arrays are passed by reference to the same list cell on most targets).
@@ -2822,6 +2837,26 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let mut tag = b.block_count() * 1000;
                 return build(b, &dims, &mut tag);
             }
+            // Kotlin `a..b` -> inclusive integer list [a, b].
+            if name == "__range" && args.len() == 2 {
+                let a = emit_expr(em, b, &args[0])?;
+                let bb = emit_expr(em, b, &args[1])?;
+                let one = b.const_i64(1);
+                let b1 = b.bin(BinOp::Add, bb, one);
+                return Ok(b.builtin(easy_lang_ir::B::Range, &[a, b1], Ty::Unit));
+            }
+            // Kotlin safe call `__safe(recv, lambda)`: 0 -> 0, else lambda(recv).
+            if name == "__safe" && args.len() == 2 {
+                let v = emit_expr(em, b, &args[0])?;
+                let f = emit_expr(em, b, &args[1])?;
+                let z = b.const_i64(0);
+                let is_null = b.bin(BinOp::Eq, v, z);
+                let r = b.if_else_value(is_null,
+                    |bb| Ok(z),
+                    |bb| Ok(bb.call_ind(f, v)),
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return Ok(r);
+            }
             if name == "__zeros" && args.len() == 1 {
                 let n = emit_expr(em, b, &args[0])?;
                 let one = b.const_i64(1);
@@ -3263,6 +3298,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // JS array higher-order methods: `xs.map(f)`, `xs.filter(f)`, `xs.forEach(f)`.
             // Java Stream pipeline methods are lowered the same way (a stream is a list value):
             // `.stream()` is the identity and `.mapToInt(f)` is `map(f)`.
+            if target == "joinToString" && !av.is_empty() && av.len() <= 2 {
+                let sep = if av.len() == 2 { av[1] } else { b.const_str(",") };
+                return Ok(b.builtin(easy_lang_ir::B::Join, &[sep, av[0]], Ty::Str));
+            }
             if (target == "map" || target == "filter" || target == "forEach" || target == "Select" || target == "Where"
                 || target == "mapToInt" || target == "mapToLong" || target == "mapToDouble") && av.len() == 2 {
                 let which = match target.as_str() { "Select" => "map", "Where" => "filter", "mapToInt" | "mapToLong" | "mapToDouble" => "map", other => other };
@@ -3353,6 +3392,43 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 b.call(fi, &av2, rt)
             } else if em.methods.contains_key(&target) {
                 emit_method_call(em, b, &target, &mut av.clone(), args)?
+            } else if let Some(sd) = em.structs.get(&target).cloned() {
+                // Struct/class constructor call `P(args)`: build a record, run field initializers
+                // and the class constructor `__ctor` (with the same arg list), then return it.
+                let fnames: alloc::vec::Vec<alloc::string::String> = sd.fields.iter().map(|(n, _)| n.clone()).collect();
+                let zero = b.const_i64(0);
+                let struct_fields: alloc::vec::Vec<(&str, u32)> = fnames.iter().map(|n| (n.as_str(), zero)).collect();
+                let rec = match em.memory {
+                    _ if ref_objects(em.memory) => { let ns: alloc::vec::Vec<&str> = fnames.iter().map(|n| n.as_str()).collect(); let o = b.new_obj(&ns); for n in &fnames { let z = b.const_i64(0); b.obj_set(o, n, z); } o }
+                    _ => b.new_rec(&struct_fields),
+                };
+                let init_name = alloc::format!("{}__fieldinit", target);
+                if let Some(&fi) = em.fns.get(&init_name) {
+                    let rt = ret_ty_of(em, fi);
+                    b.call(fi, &[rec], rt);
+                }
+                let ctor_name = alloc::format!("{}____ctor", target);
+                let ctor_fi = em.ctors.get(&(target.clone(), args.len() + 1)).copied()
+                    .or_else(|| em.fns.get(&ctor_name).copied());
+                if let Some(fi) = ctor_fi {
+                    let mut cav = alloc::vec![rec];
+                    for a in args { cav.push(emit_expr(em, b, a)?); }
+                    let rt = ret_ty_of(em, fi);
+                    b.call(fi, &cav, rt);
+                    rec
+                } else {
+                    // No constructor: assign positional args to fields in order.
+                    let mut r = rec;
+                    for (i, arg) in args.iter().enumerate() {
+                        if i >= fnames.len() { break; }
+                        let v = emit_expr(em, b, arg)?;
+                        r = match em.memory {
+                            _ if ref_objects(em.memory) => { b.obj_set(r, &fnames[i], v); r }
+                            _ => b.field_set(r, &fnames[i], v),
+                        };
+                    }
+                    r
+                }
             } else if !em.methods.contains_key(&target) && args.len() == 1 {
                 // Indirect call through a first-class function value: `f(x)` -> CallInd.
                 if let Ok(fv) = b.load(&target) {
@@ -3361,25 +3437,6 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 } else {
                     return Err(alloc::format!("demo: unknown function `{}`", target));
                 }
-            } else if let Some(sd) = em.structs.get(&target).cloned() {
-                // Struct/class constructor call `P(args)`: build a record and set fields in order.
-                let fnames: alloc::vec::Vec<alloc::string::String> = sd.fields.iter().map(|(n, _)| n.clone()).collect();
-                let zero = b.const_i64(0);
-                let struct_fields: alloc::vec::Vec<(&str, u32)> = fnames.iter().map(|n| (n.as_str(), zero)).collect();
-                let rec = match em.memory {
-                    _ if ref_objects(em.memory) => { let ns: alloc::vec::Vec<&str> = fnames.iter().map(|n| n.as_str()).collect(); let o = b.new_obj(&ns); for n in &fnames { let z = b.const_i64(0); b.obj_set(o, n, z); } o }
-                    _ => b.new_rec(&struct_fields),
-                };
-                let mut r = rec;
-                for (i, arg) in args.iter().enumerate() {
-                    if i >= fnames.len() { break; }
-                    let v = emit_expr(em, b, arg)?;
-                    r = match em.memory {
-                        _ if ref_objects(em.memory) => { b.obj_set(r, &fnames[i], v); r }
-                        _ => b.field_set(r, &fnames[i], v),
-                    };
-                }
-                r
             } else {
                 return Err(alloc::format!("demo: unknown function `{}`", target));
             }
