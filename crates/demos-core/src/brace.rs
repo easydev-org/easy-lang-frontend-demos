@@ -312,7 +312,7 @@ fn tokenize_with(src: &str, interp: bool) -> Result<Vec<Tk>, String> {
 /// Parse `src` with the given surface `Syntax` into a `demos_core::Ast`.
 pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
     let toks = tokenize_with(src, syn.kotlin || syn.dart)?;
-    let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false, no_brace_lit: false, cur_fields: Vec::new(), cur_locals: Vec::new(), enums: Vec::new(), cur_class: String::new(), static_fields: Vec::new(), const_names: Vec::new(), cur_defaults: Vec::new(), mixins: alloc::collections::BTreeMap::new(), pending_mixins: Vec::new() };
+    let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false, no_brace_lit: false, cur_fields: Vec::new(), cur_locals: Vec::new(), enums: Vec::new(), cur_class: String::new(), static_fields: Vec::new(), const_names: Vec::new(), cur_defaults: Vec::new(), mixins: alloc::collections::BTreeMap::new(), pending_mixins: Vec::new(), fn_names: alloc::collections::BTreeSet::new() };
     let mut ast = Ast::new().with_memory(syn.memory).with_types(syn.types).with_generics(syn.generics);
     ast.host_jvm = syn.host_jvm;
     ast.host_clr = syn.host_clr;
@@ -487,10 +487,12 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
             continue;
         }
         if p.at_kw("interface") { ast.structs.push(p.parse_class()?); }
+        else if p.at_kw("struct") && matches!(p.peek_n(1), Tk::Id(_)) { ast.structs.push(p.parse_class()?); }
         else if syn.class_keyword != "" && p.at_kw(syn.class_keyword) { ast.structs.push(p.parse_class()?); }
         else {
             let mut f = p.parse_func()?;
             if top_export { f.is_export = true; }
+            p.fn_names.insert(f.name.clone());
             ast.funcs.push(f);
         }
     }
@@ -536,7 +538,7 @@ fn expr_path(e: &Expr) -> alloc::string::String {
     }
 }
 
-struct P { t: Vec<Tk>, i: usize, syn: Syntax, in_method: bool, no_brace_lit: bool, cur_fields: Vec<String>, cur_locals: Vec<String>, enums: Vec<(String, Vec<String>)>, cur_class: String, static_fields: Vec<(String, String)>, const_names: Vec<String>, cur_defaults: Vec<Option<Expr>>, mixins: alloc::collections::BTreeMap<String, Vec<Func>>, pending_mixins: Vec<Func> }
+struct P { t: Vec<Tk>, i: usize, syn: Syntax, in_method: bool, no_brace_lit: bool, cur_fields: Vec<String>, cur_locals: Vec<String>, enums: Vec<(String, Vec<String>)>, cur_class: String, static_fields: Vec<(String, String)>, const_names: Vec<String>, cur_defaults: Vec<Option<Expr>>, mixins: alloc::collections::BTreeMap<String, Vec<Func>>, pending_mixins: Vec<Func>, fn_names: alloc::collections::BTreeSet<String> }
 
 impl P {
     fn peek(&self) -> &Tk { self.t.get(self.i).unwrap_or(&Tk::Eof) }
@@ -721,9 +723,28 @@ impl P {
                 Some(t)
             } else { None };
             name = self.ident()?;
+            // C#/Java generic method type parameters `id<T>(T x)` — skip `<...>` after the name.
+            if self.at_op("<") && matches!(self.peek_n(1), Tk::Id(_)) {
+                let mut depth = 0i32;
+                let mut j = self.i;
+                while j < self.t.len() {
+                    match &self.t[j] {
+                        Tk::Op("<") => depth += 1,
+                        Tk::Op(">") => { depth -= 1; if depth == 0 { j += 1; break; } }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if matches!(self.t.get(j), Some(Tk::Op(o)) if *o == "(") { self.i = j; }
+            }
             let (p, r) = self.parse_sig()?;
             defs = self.cur_defaults.clone();
             params = p; ret = rt.unwrap_or(r);
+            // C# generic constraint clause `where T : IComparable<T>` — type parameters are erased.
+            if self.at_kw("where") {
+                self.i += 1;
+                while !self.at_op("{") && !self.at_op(";") && !matches!(self.peek(), Tk::Eof) { self.i += 1; }
+            }
         }
         // Dart `async` function modifier: run the body synchronously in the demo subset.
         if self.syn.dart && self.at_kw("async") {
@@ -833,7 +854,9 @@ impl P {
         }
         if named_brace && self.at_op("}") { self.i += 1; }
         self.eat_op(")")?;
-        let ret = if self.at_op("->") || self.at_op(":") {
+        // C# generic constraint `where T : IComparable<T>` right after the parameter list: it is a
+        // clause on the method, not a return type — stop parse_sig before consuming it.
+        let ret = if self.at_kw("where") { Ty::Unit } else if self.at_op("->") || self.at_op(":") {
             self.i += 1; self.ty()?
         } else if matches!(self.peek(), Tk::Id(w) if is_type_keyword(w) || w == "Task" || w == "Func" || w == "Action" || w == "Promise" || w == "Future") {
             // Go-style trailing return type: `func f(a int) int {` — and C#/TS generic return
@@ -1326,8 +1349,26 @@ impl P {
                 }
             }
             let mname = self.ident()?;
+            if self.at_op("<") && matches!(self.peek_n(1), Tk::Id(_)) {
+                let mut depth = 0i32;
+                let mut j = self.i;
+                while j < self.t.len() {
+                    match &self.t[j] {
+                        Tk::Op("<") => depth += 1,
+                        Tk::Op(">") => { depth -= 1; if depth == 0 { j += 1; break; } }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if matches!(self.t.get(j), Some(Tk::Op(o)) if *o == "(") { self.i = j; }
+            }
             if self.at_op("(") {
                 let (params, ret) = self.parse_sig()?;
+                // C# generic constraint clause `where T : IComparable<T>` on a member method.
+                if self.at_kw("where") {
+                    self.i += 1;
+                    while !self.at_op("{") && !self.at_op(";") && !matches!(self.peek(), Tk::Eof) { self.i += 1; }
+                }
                 // Java `throws A, B` on a member method.
                 if self.at_kw("throws") {
                     self.i += 1;
@@ -1343,7 +1384,8 @@ impl P {
                     self.cur_fields = prev_cf;
                     self.cur_locals = prev_loc;
                     let body = alloc::vec![Stmt::Return(expr)];
-                    methods.push(Func { name: mname, tparams: Vec::new(), params, ret: if ret == Ty::Unit { mt } else { ret }, body, is_static, is_export: false, defaults: Vec::new() });
+                    self.fn_names.insert(mname.clone());
+                methods.push(Func { name: mname, tparams: Vec::new(), params, ret: if ret == Ty::Unit { mt } else { ret }, body, is_static, is_export: false, defaults: Vec::new() });
                     continue;
                 }
                 // Scala member methods: `def f(x): T = { body }` — consume a `=` before `{`.
@@ -1361,6 +1403,7 @@ impl P {
                 let mut body = self.parse_block_body()?;
                 self.cur_fields = prev_cf;
                 self.in_method = false;
+                self.fn_names.insert(mname.clone());
                 // Groovy/Scala: a member method's trailing expression is its return value.
                 if self.syn.implicit_return && matches!(body.last(), Some(Stmt::ExprStmt(_))) {
                     if let Some(Stmt::ExprStmt(last)) = body.pop() { body.push(Stmt::Return(last)); }
@@ -1805,6 +1848,8 @@ impl P {
                 // type keyword, granularly record the declared type; otherwise it is inferred.
                 let mut decl_ty = type_of_keyword(w);
                 self.i += 1;
+                // C# nullable value type `int? x = null` — the `?` suffix is type-only (erased).
+                if self.syn.host_clr && self.at_op("?") { self.i += 1; }
                 // C/Java array type: `int[] a` — consume `[]` after the type keyword. An array
                 // local holds a list reference, so its type is Unit (a reference), not a scalar.
                 while self.at_op("[") { self.i += 1; if self.at_op("]") { self.i += 1; } decl_ty = Some(Ty::Unit); }
@@ -2064,6 +2109,27 @@ impl P {
             let e = self.expr()?;
             self.end_stmt()?;
             return Ok(Stmt::Throw(e));
+        }
+        // C# `using (var d = expr) { body }` resource statement: evaluate/release is a no-op in
+        // the demo subset; run the body (binding the declaration name if present).
+        if self.at_kw("using") && matches!(self.peek_n(1), Tk::Op("(")) {
+            self.i += 2;
+            let mut out: Vec<Stmt> = Vec::new();
+            if !self.at_op(")") {
+                if self.at_kw("var") || self.syn.is_decl_kw(match self.peek() { Tk::Id(w) => w.as_str(), _ => "" }) { self.i += 1; }
+                if matches!(self.peek(), Tk::Id(_)) && matches!(self.peek_n(1), Tk::Op("=")) {
+                    let n = self.ident()?;
+                    self.i += 1;
+                    let e = self.expr()?;
+                    out.push(Stmt::Let(n, None, e));
+                } else {
+                    while !self.at_op(")") && !matches!(self.peek(), Tk::Eof) { self.i += 1; }
+                }
+            }
+            self.eat_op(")")?;
+            let body = self.parse_block_as_stmts()?;
+            out.extend(body);
+            return Ok(Stmt::Block(out));
         }
         if self.at_kw("for") || self.at_kw("foreach") { return self.parse_for(); }
         if self.at_kw("return") {
@@ -2881,6 +2947,20 @@ impl P {
     fn cmp(&mut self) -> Result<Expr, String> {
         let mut l = self.add()?;
         loop {
+            // C# `x is T` / `x as T` (type tests / casts; the demo subset is statically typed).
+            if self.at_kw("is") && matches!(self.peek_n(1), Tk::Id(_)) && !matches!(self.peek_n(1), Tk::Id(w) if w == "A" && false) {
+                // Avoid stealing Kotlin `when (s) { is A -> ... }`: only inside cmp when not followed by `->`.
+                let is_when_arm = matches!(self.t.get(self.i + 2), Some(Tk::Op(o)) if *o == "->");
+                if !is_when_arm && !self.syn.kotlin {
+                    self.i += 2;
+                    l = Expr::Call(alloc::string::String::from("__instanceof"), alloc::vec![l, Expr::Str(String::new())]);
+                    continue;
+                }
+            }
+            if self.at_kw("as") && matches!(self.peek_n(1), Tk::Id(_)) && !self.syn.kotlin {
+                self.i += 2;
+                continue;
+            }
             // Java `x instanceof T` / pattern matching `x instanceof T s`.
             if self.at_kw("instanceof") {
                 self.i += 1;
@@ -3150,6 +3230,19 @@ impl P {
                     self.eat_op("}")?;
                     e = Expr::Call(nm, args);
                 } else { break; }
+            } else if self.at_op("<") && self.syn.host_clr && matches!(&e, Expr::Var(n) if self.fn_names.contains(n)) {
+                // C# explicit generic call `id<int>(42)` -> `id(42)` (type args erased).
+                let mut j = self.i;
+                let mut depth = 0i32;
+                while j < self.t.len() {
+                    match &self.t[j] {
+                        Tk::Op("<") => depth += 1,
+                        Tk::Op(">") => { depth -= 1; if depth == 0 { j += 1; break; } }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if matches!(self.t.get(j), Some(Tk::Op(o)) if *o == "(") { self.i = j; continue; }
             } else if self.at_op("(") {
                 // call on a bare name: primary already returned Var -> convert
                 self.i += 1;
@@ -3367,6 +3460,28 @@ impl P {
                 Ok(Expr::Call(alloc::string::String::from("__switchv"), alloc::vec![Expr::List(pairs), def]))
             }
             Tk::Id(w) if w == "new" => {
+                // Qualified host type `new System.IO.MemoryStream()` / `new java.util.ArrayList<>()`.
+                if matches!(self.peek(), Tk::Id(_)) && matches!(self.peek_n(1), Tk::Op(".")) {
+                    let save = self.i;
+                    let mut last = self.ident()?;
+                    while self.at_op(".") && matches!(self.peek_n(1), Tk::Id(_)) {
+                        self.i += 1;
+                        last = self.ident()?;
+                    }
+                    if self.at_op("<") {
+                        let mut depth = 0i32;
+                        while !matches!(self.peek(), Tk::Eof) {
+                            if self.at_op("<") { depth += 1; } else if self.at_op(">") { depth -= 1; if depth == 0 { self.i += 1; break; } }
+                            self.i += 1;
+                        }
+                    }
+                    if self.at_op("(") {
+                        self.i += 1;
+                        let args = self.parse_call_args()?;
+                        return Ok(Expr::Call(alloc::format!("__new_{}", last), args));
+                    }
+                    self.i = save;
+                }
                 let mut tyn = self.ident()?;
                 // Qualified type: `new java.util.ArrayList<Integer>()` — consume `.seg` parts and
                 // keep the last segment as the type name.

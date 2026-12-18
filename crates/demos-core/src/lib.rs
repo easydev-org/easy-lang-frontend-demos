@@ -1171,6 +1171,9 @@ fn resolve_method_owner(em: &Emitter, cls: &str, mname: &str) -> Option<String> 
         guard += 1;
         let sd = em.structs.get(&c)?;
         if sd.methods.iter().any(|m| m.name == mname) { return Some(c.clone()); }
+        for ifc in &sd.ifaces {
+            if let Some(own) = resolve_method_owner(em, ifc, mname) { return Some(own); }
+        }
         cur = sd.base.clone();
     }
     None
@@ -1408,7 +1411,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             | "charAt" | "upper" | "lower" | "strip" | "concat" | "uppercase" | "lowercase" | "replaceAll" => RecvKind::Str,
             "stream" | "filter" | "map" | "mapToInt" | "mapToLong" | "mapToDouble" | "sorted"
             | "reversed" | "toList" | "where" | "every" | "any" | "count" | "fold" | "joinToString"
-            | "first" | "last" | "take" | "drop" | "distinct" | "OrderBy" | "orderBy" | "sortedBy"
+            | "first" | "last" | "take" | "drop" | "distinct" | "OrderBy" | "orderBy" | "sortedBy" | "OrderByDescending" | "orderByDescending"
             | "Where" | "Select" | "Sum" | "First" | "Last" | "Count" | "Any" | "All" => RecvKind::List,
             _ => RecvKind::Unknown,
         },
@@ -1793,6 +1796,33 @@ fn emit_builtin_method(
                     if let Expr::Var(v) = recv_expr { b.define(v, res); }
                     return Ok(Some(res));
                 }
+                "pop_back" | "popBack" | "pop" => {
+                    if !av.is_empty() { return Ok(None); }
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let one = b.const_i64(1);
+                    let m = b.bin(BO::Sub, n, one);
+                    let last = b.coll_op(CollOp::ListGet, &[recv, m]);
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    let zero = b.const_i64(0);
+                    b.define("__pp_i", zero);
+                    b.define("__pp_out", out);
+                    b.while_loop(
+                        |bb| { let i = bb.load("__pp_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, m)) },
+                        |bb| {
+                            let i = bb.load("__pp_i").map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[recv, i]);
+                            let cur = bb.load("__pp_out").map_err(|e| alloc::format!("{}", e))?;
+                            let nxt = bb.builtin(B::Append, &[cur, x], Ty::Unit);
+                            bb.define("__pp_out", nxt);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__pp_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let res = b.load("__pp_out").map_err(|e| alloc::format!("{}", e))?;
+                    if let Expr::Var(v) = recv_expr { b.define(v, res); }
+                    return Ok(Some(last));
+                }
                 "insert" => {
                     if av.len() != 1 { return Ok(None); }
                     // Set-style insert: append only when the element is not already present.
@@ -1859,6 +1889,14 @@ fn emit_builtin_method(
                         return Ok(Some(b.bin(BO::Eq, n, total)));
                     }
                     return Ok(Some(emit_array_method(em, b, which, recv, av[0])?));
+                }
+                "OrderByDescending" | "orderByDescending" => {
+                    if av.len() != 1 { return Ok(None); }
+                    let sorted = emit_builtin_method(em, b, RecvKind::List, "OrderBy", recv, recv_expr, av, margs)?;
+                    if let Some(v) = sorted {
+                        return Ok(Some(b.builtin(easy_lang_ir::B::Reversed, &[v], Ty::Unit)));
+                    }
+                    return Ok(None);
                 }
                 "OrderBy" | "orderBy" | "sortedBy" => {
                     if av.len() != 1 { return Ok(None); }
@@ -1998,10 +2036,33 @@ fn emit_builtin_method(
                     return Ok(None);
                 }
                 "count" => {
-                    if av.len() == 1 {
+                    if av.len() == 1 && matches!(margs.first(), Some(Expr::Lambda(..)) | Some(Expr::ClosureRef(..)) | Some(Expr::FnRef(_))) {
                         let f = av[0];
                         let out = emit_array_method(em, b, "filter", recv, f)?;
                         return Ok(Some(b.coll_op(CollOp::Len, &[out])));
+                    }
+                    if av.len() == 1 {
+                        // Count occurrences of the value.
+                        let n = b.coll_op(CollOp::Len, &[recv]);
+                        let zero = b.const_i64(0);
+                        let one = b.const_i64(1);
+                        b.define("__cnt_i", zero);
+                        b.define("__cnt_acc", zero);
+                        b.while_loop(
+                            |bb| { let i = bb.load("__cnt_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                            |bb| {
+                                let i = bb.load("__cnt_i").map_err(|e| alloc::format!("{}", e))?;
+                                let x = bb.coll_op(CollOp::ListGet, &[recv, i]);
+                                let eq = bb.bin(BO::Eq, x, av[0]);
+                                let acc = bb.load("__cnt_acc").map_err(|e| alloc::format!("{}", e))?;
+                                let acc2 = bb.if_else_value(eq, |b2| Ok(b2.bin(BO::Add, acc, one)), |_| Ok(acc)).map_err(|e| alloc::format!("{}", e))?;
+                                bb.define("__cnt_acc", acc2);
+                                let i2 = bb.bin(BO::Add, i, one);
+                                bb.define("__cnt_i", i2);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(Some(b.load("__cnt_acc").map_err(|e| alloc::format!("{}", e))?));
                     }
                     return Ok(Some(b.coll_op(CollOp::Len, &[recv])));
                 }
@@ -2851,7 +2912,8 @@ fn name_or(s: &str) -> &str { s }
 fn is_std_class(name: &str) -> bool {
     matches!(
         name,
-        "Exception" | "RuntimeException" | "Throwable" | "Error"
+        "MemoryStream" | "Stream" | "StreamReader" | "StreamWriter" | "FileStream" | "StringReader" | "StringWriter"
+            | "Exception" | "RuntimeException" | "Throwable" | "Error"
             | "IllegalArgumentException" | "IllegalStateException" | "NullPointerException"
             | "NumberFormatException" | "IndexOutOfBoundsException" | "ArithmeticException"
             | "ClassCastException" | "UnsupportedOperationException" | "NoSuchElementException"
@@ -4164,6 +4226,45 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 if target == "erase" && av.len() == 2 {
                     return Ok(b.const_i64(0));
                 }
+                if (target == "pop_back" || target == "pop") && av.len() == 1 {
+                    let n = b.coll_op(easy_lang_ir::CollOp::Len, &[recv]);
+                    let one = b.const_i64(1);
+                    let m = b.bin(easy_lang_ir::BinOp::Sub, n, one);
+                    let last = b.coll_op(easy_lang_ir::CollOp::ListGet, &[recv, m]);
+                    let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                    let zero = b.const_i64(0);
+                    b.define("__pp_i", zero);
+                    b.define("__pp_out", out);
+                    b.while_loop(
+                        |bb| { let i = bb.load("__pp_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(easy_lang_ir::BinOp::Lt, i, m)) },
+                        |bb| {
+                            let i = bb.load("__pp_i").map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[recv, i]);
+                            let cur = bb.load("__pp_out").map_err(|e| alloc::format!("{}", e))?;
+                            let nxt = bb.builtin(easy_lang_ir::B::Append, &[cur, x], Ty::Unit);
+                            bb.define("__pp_out", nxt);
+                            let i2 = bb.bin(easy_lang_ir::BinOp::Add, i, one);
+                            bb.define("__pp_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let res = b.load("__pp_out").map_err(|e| alloc::format!("{}", e))?;
+                    if let Expr::Var(v) = &args[0] { b.define(v, res); }
+                    return Ok(last);
+                }
+                if (target == "count" || target == "Count") && av.len() == 2 {
+                    // For a map/dict receiver, count occurrences of the key via its Keys list.
+                    let recv_expr0 = &args[0];
+                    let is_dict = matches!(recv_kind_of(em, recv_expr0), RecvKind::Dict)
+                        || matches!(recv_expr0, Expr::Call(n, _) if n == "__new_Map")
+                        || matches!(recv_expr0, Expr::Var(v) if em.var_types.borrow().get(v).map(|c| c == "Map" || c == "HashMap" || c == "Dictionary").unwrap_or(false));
+                    let target_list = if is_dict { b.builtin(easy_lang_ir::B::Keys, &[recv], Ty::Unit) } else { recv };
+                    let c = b.builtin(easy_lang_ir::B::Contains, &[target_list, av[1]], Ty::Bool);
+                    let one = b.const_i64(1);
+                    let z = b.const_i64(0);
+                    let r = b.if_else_value(c, |_| Ok(one), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(r);
+                }
                 if (target == "size" || target == "Size" || target == "count" || target == "Count" || target == "len") && av.len() == 1 {
                     return Ok(b.coll_op(easy_lang_ir::CollOp::Len, &[recv]));
                 }
@@ -4758,6 +4859,19 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     for a in margs { av.push(emit_expr(em, b, a)?); }
                     if let Some(r) = emit_user_method(em, b, &owner, mname, rv, &av, margs)? { return Ok(r); }
                 }
+            }
+            // C#/Java `a.CompareTo(b)` on scalars -> -1/0/1.
+            if mname == "CompareTo" && margs.len() == 1 {
+                let rv = emit_expr(em, b, recv)?;
+                let other = emit_expr(em, b, &margs[0])?;
+                let lt = b.bin(BinOp::Lt, rv, other);
+                let gt = b.bin(BinOp::Gt, rv, other);
+                let one = b.const_i64(1);
+                let neg = b.const_i64(-1);
+                let z = b.const_i64(0);
+                let ifgt = b.if_else_value(gt, |_| Ok(one), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?;
+                let r = b.if_else_value(lt, |_| Ok(neg), |_| Ok(ifgt)).map_err(|e| alloc::format!("{}", e))?;
+                return Ok(r);
             }
             // Kotlin data class `p.copy(x = 5)`: construct a new instance with the named fields
             // replaced (others copied from the receiver).

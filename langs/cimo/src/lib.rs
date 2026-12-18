@@ -185,7 +185,21 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
             continue;
         }
         if p.at_kw("struct") || p.at_kw("class") { ast.structs.push(p.parse_struct()?); }
-        else if p.at_kw("template") { let f = p.parse_template_func()?; ast.funcs.push(f); }
+        else if p.at_kw("template") {
+            // `template<typename T> class Box { ... }` vs `template<typename T> T f(T a)`.
+            let mut j = p.i + 1;
+            let mut depth = 0i32;
+            while j < p.t.len() {
+                match &p.t[j] {
+                    Tk::Op("<") => depth += 1,
+                    Tk::Op(">") => { depth -= 1; if depth == 0 { j += 1; break; } }
+                    _ => {}
+                }
+                j += 1;
+            }
+            if matches!(p.t.get(j), Some(Tk::Id(w)) if w == "class" || w == "struct") { p.i = j; ast.structs.push(p.parse_struct()?); }
+            else { let f = p.parse_template_func()?; ast.funcs.push(f); }
+        }
         else if p.at_kw("extern") {
             // `extern int name(int a, int b) from "ext/<target>/...";`
             p.i += 1;
@@ -291,6 +305,10 @@ fn tokenize(src: &str) -> Result<Vec<Tk>, String> {
 
 fn is_builtin_kw(w: &str) -> bool {
     matches!(w, "int"|"let"|"const"|"auto"|"var"|"float"|"double"|"bool"|"void"|"if"|"else"|"while"|"return"|"print"|"new"|"this"|"true"|"false"|"struct"|"class"|"template")
+}
+
+fn is_c_keyword(w: &str) -> bool {
+    matches!(w, "int"|"let"|"const"|"auto"|"var"|"float"|"double"|"bool"|"void"|"if"|"else"|"while"|"for"|"return"|"print"|"new"|"this"|"true"|"false"|"struct"|"class"|"template"|"std"|"using"|"namespace"|"switch"|"case"|"default"|"break"|"continue"|"cout"|"printf"|"sizeof")
 }
 
 struct P { t: Vec<Tk>, i: usize, cur_fields: Vec<String>, cur_locals: Vec<String>, enums: Vec<(String, i64)> }
@@ -411,10 +429,17 @@ impl P {
         }
         // C++ inheritance: `class B : public A { ... }` (access specifiers skipped).
         let mut base: Option<String> = None;
+        let mut extra_bases: Vec<String> = Vec::new();
         if self.at_op(":") {
             self.i += 1;
-            while self.at_kw("public") || self.at_kw("protected") || self.at_kw("private") || self.at_kw("virtual") { self.i += 1; }
-            if let Tk::Id(b) = self.peek().clone() { base = Some(b); self.i += 1; }
+            loop {
+                while self.at_kw("public") || self.at_kw("protected") || self.at_kw("private") || self.at_kw("virtual") { self.i += 1; }
+                if let Tk::Id(b) = self.peek().clone() {
+                    self.i += 1;
+                    if base.is_none() { base = Some(b); } else { extra_bases.push(b); }
+                } else { break; }
+                if self.at_op(",") { self.i += 1; continue; } else { break; }
+            }
         }
         self.eat_op("{")?;
         let mut fields = Vec::new();
@@ -448,11 +473,12 @@ impl P {
         while !self.at_op("}") {
             // A member is a method if it looks like `Type name(` (has a following '(' after name)
             // else `Type name;`  (field). Access modifiers `public:`/`private:` are skipped.
-            if self.at_kw("public") || self.at_kw("private") || self.at_kw("protected") {
+            if self.at_kw("public") || self.at_kw("private") || self.at_kw("protected") || self.at_kw("virtual") || self.at_kw("override") || self.at_kw("static") || self.at_kw("inline") {
                 self.i += 1;
                 if self.at_op(":") { self.i += 1; }
                 continue;
             }
+            if self.at_kw("virtual") || self.at_kw("override") || self.at_kw("inline") { self.i += 1; continue; }
             let save = self.i;
             // C++ constructor `P(int x) : x(x) {}` (name == class name, no return type).
             if matches!(self.peek(), Tk::Id(w) if w == name.as_str()) && matches!(self.peek_n(1), Tk::Op("(")) {
@@ -483,6 +509,7 @@ impl P {
             let mname = self.ident()?;
             if self.at_op("(") {
                 let params = self.parse_params()?;
+                while self.at_kw("override") || self.at_kw("virtual") || self.at_kw("const") || self.at_kw("final") || self.at_kw("noexcept") { self.i += 1; }
                 let prev_loc = core::mem::replace(&mut self.cur_locals, params.iter().map(|(n, _)| n.clone()).collect());
                 let body = if self.at_op("{") { self.i += 1; self.parse_block_body()? } else { self.eat_op(";")?; Vec::new() };
                 self.cur_locals = prev_loc;
@@ -499,7 +526,7 @@ impl P {
         // de-duplicate fields (prescan may have added them before the real pass)
         let mut seen = alloc::collections::BTreeSet::new();
         fields.retain(|(n, _)| seen.insert(n.clone()));
-        Ok(StructDecl { name, tparams, base, ifaces: Vec::new(), fields, methods })
+        Ok(StructDecl { name, tparams, base, ifaces: extra_bases, fields, methods })
     }
 
     /// parse statements until the matching `}` (consumes it).
@@ -556,6 +583,20 @@ impl P {
 
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
         if self.at_op(";") { self.i += 1; return Ok(Stmt::ExprStmt(Expr::Int(0))); }
+        // User-type pointer/reference declaration `A *p = new B();` / `A &r = x;`.
+        if matches!(self.peek(), Tk::Id(w) if !is_c_keyword(w)) {
+            let after_ptr = matches!(self.peek_n(1), Tk::Op("*") | Tk::Op("&"));
+            let name_after = (after_ptr && matches!(self.peek_n(2), Tk::Id(_)))
+                || (matches!(self.peek_n(1), Tk::Id(_)) && matches!(self.peek_n(2), Tk::Op("=") | Tk::Op(";")));
+            if name_after {
+                let _ty = self.ident()?;
+                while self.at_op("*") || self.at_op("&") { self.i += 1; }
+                let n = self.ident()?;
+                let e = if self.at_op("=") { self.i += 1; self.expr()? } else { Expr::Int(0) };
+                self.eat_op(";")?;
+                return Ok(Stmt::Let(n, None, e));
+            }
+        }
         if self.at_kw("int") || self.at_kw("let") || self.at_kw("const") || self.at_kw("auto")
             || self.at_kw("var") || self.at_kw("float") || self.at_kw("double") || self.at_kw("bool")
             || self.at_kw("String") || self.at_kw("string") || self.at_kw("char") || self.at_kw("void") {
@@ -603,6 +644,33 @@ impl P {
                 _ => None,
             };
             return Ok(Stmt::Let(name, dt, e));
+        }
+        // Template-class declaration `Box<int> b(42);` / `Box<int> b;` — type args erased.
+        if matches!(self.peek(), Tk::Id(w) if w != "std" && w != "vector") && matches!(self.peek_n(1), Tk::Op("<")) {
+            let save = self.i;
+            let tname = self.ident()?;
+            let mut depth = 0i32;
+            while !matches!(self.peek(), Tk::Eof) {
+                if self.at_op("<") { depth += 1; }
+                else if self.at_op(">") { depth -= 1; if depth == 0 { self.i += 1; break; } }
+                self.i += 1;
+            }
+            if matches!(self.peek(), Tk::Id(_)) {
+                let vname = self.ident()?;
+                let args = if self.at_op("(") {
+                    self.i += 1;
+                    let mut a = Vec::new();
+                    if !self.at_op(")") { loop { a.push(self.expr()?); if self.at_op(",") { self.i += 1; } else { break; } } }
+                    self.eat_op(")")?;
+                    a
+                } else {
+                    if self.at_op(";") { self.i += 1; return Ok(Stmt::Let(vname, None, Expr::Call(alloc::format!("__new_{}", tname), Vec::new()))); }
+                    Vec::new()
+                };
+                self.eat_op(";")?;
+                return Ok(Stmt::Let(vname, None, Expr::Call(alloc::format!("__new_{}", tname), args)));
+            }
+            self.i = save;
         }
         // `vector<T> name;` / `vector<T> name = ...` / `std::vector<T> name` — a growable list.
         // (`std::` is tokenized as `std :: vector`.)
@@ -796,8 +864,9 @@ impl P {
             self.eat_op("(")?;
             // optional type: if two Ids in a row, first is the type.
             let mut var = String::new();
-            if matches!(self.peek(), Tk::Id(_)) && matches!(self.peek_n(1), Tk::Id(_)) {
+            if matches!(self.peek(), Tk::Id(_)) && (matches!(self.peek_n(1), Tk::Id(_)) || matches!(self.peek_n(1), Tk::Op("&")) || matches!(self.peek_n(1), Tk::Op("*"))) {
                 self.i += 1; // type
+                while self.at_op("&") || self.at_op("*") { self.i += 1; }
                 var = self.ident()?;
             } else {
                 var = self.ident()?;
@@ -907,7 +976,8 @@ impl P {
         }
         // assignment / field / index / expr  (`=`, `+=`, `-=`)
         let e = self.expr()?;
-        let compound = if self.at_op("+=") { Some(BinOp::Add) } else if self.at_op("-=") { Some(BinOp::Sub) } else { None };
+        let compound = if self.at_op("+=") { Some(BinOp::Add) } else if self.at_op("-=") { Some(BinOp::Sub) }
+            else if self.at_op("*=") { Some(BinOp::Mul) } else if self.at_op("/=") { Some(BinOp::Div) } else { None };
         if self.at_op("=") || compound.is_some() {
             self.i += 1;
             let rhs = self.expr()?;
@@ -1016,10 +1086,15 @@ impl P {
             Tk::Id(w) if w == "nullptr" || w == "NULL" => Ok(Expr::Int(0)),
             Tk::Id(w) if w == "this" => { self.finish_call(String::from("this")) }
             Tk::Id(w) if w == "new" => {
-                // `new Type` -> a default record of that type (mock). `new Type()` handled too.
+                // `new Type` / `new Type(args)` -> a record of that type.
                 let tyname = self.ident()?;
-                if self.at_op("(") { self.i += 1; self.eat_op(")")?; }
-                Ok(Expr::Call(alloc::format!("__new_{}", tyname), Vec::new()))
+                let mut args = Vec::new();
+                if self.at_op("(") {
+                    self.i += 1;
+                    if !self.at_op(")") { loop { args.push(self.expr()?); if self.at_op(",") { self.i += 1; } else { break; } } }
+                    self.eat_op(")")?;
+                }
+                Ok(Expr::Call(alloc::format!("__new_{}", tyname), args))
             }
             Tk::Id(name) => {
                 // `ns::name` — qualified call: resolve by the unqualified name (namespaces are inlined).
@@ -1189,4 +1264,7 @@ mod tests {
         }
     }
 }
+
+
+
 
