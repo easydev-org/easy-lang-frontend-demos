@@ -325,7 +325,7 @@ fn tokenize_with(src: &str, interp: bool) -> Result<Vec<Tk>, String> {
 /// Parse `src` with the given surface `Syntax` into a `demos_core::Ast`.
 pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
     let toks = tokenize_with(src, syn.kotlin || syn.dart)?;
-    let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false, no_brace_lit: false, cur_fields: Vec::new(), cur_locals: Vec::new(), enums: Vec::new(), cur_class: String::new(), static_fields: Vec::new(), const_names: Vec::new(), cur_defaults: Vec::new(), mixins: alloc::collections::BTreeMap::new(), pending_mixins: Vec::new(), fn_names: alloc::collections::BTreeSet::new(), proto_methods: Vec::new(), pending_structs: Vec::new(), sealed_names: Vec::new(), sealed_whens: Vec::new(), declared_var_types: alloc::collections::BTreeMap::new(), async_names: Vec::new(), class_tparams: alloc::collections::BTreeMap::new(), cur_tparams: Vec::new() };
+    let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false, no_brace_lit: false, cur_fields: Vec::new(), cur_locals: Vec::new(), enums: Vec::new(), cur_class: String::new(), static_fields: Vec::new(), const_names: Vec::new(), cur_defaults: Vec::new(), mixins: alloc::collections::BTreeMap::new(), pending_mixins: Vec::new(), fn_names: alloc::collections::BTreeSet::new(), proto_methods: Vec::new(), pending_structs: Vec::new(), sealed_names: Vec::new(), sealed_whens: Vec::new(), declared_var_types: alloc::collections::BTreeMap::new(), async_names: Vec::new(), class_tparams: alloc::collections::BTreeMap::new(), cur_tparams: Vec::new(), ann_decls: Vec::new(), ann_uses: Vec::new(), pending_anns: Vec::new() };
     let mut ast = Ast::new().with_memory(syn.memory).with_types(syn.types).with_generics(syn.generics);
     ast.host_jvm = syn.host_jvm;
     ast.host_clr = syn.host_clr;
@@ -361,18 +361,62 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
             if p.at_op(";") { p.i += 1; }
             continue;
         }
-        // Java/Kotlin annotations: `@Name` or `@Name(...)` before a declaration — skip.
-        while p.at_op("@") {
-            p.i += 1;
-            if matches!(p.peek(), Tk::Id(_)) { p.i += 1; }
-            if p.at_op("(") {
-                let mut depth = 0i32;
-                loop {
-                    if p.at_op("(") { depth += 1; }
-                    else if p.at_op(")") { depth -= 1; if depth == 0 { p.i += 1; break; } }
-                    if matches!(p.peek(), Tk::Eof) { break; }
+        // Java/Kotlin annotations before a declaration: `@Name` / `@Name(args)`.
+        // `@interface Info { ... }` declares an annotation type; other annotations are recorded
+        // against the following class/field/method declaration (Java metadata, read via
+        // `Class.getAnnotation` etc. in the jamo subset).
+        if p.at_op("@") {
+            let anns = p.parse_ann_uses();
+            if p.at_op("@") && matches!(p.peek_n(1), Tk::Id(w) if w == "interface") {
+                p.i += 2;
+                let aname = p.ident()?;
+                // Annotations that preceded this declaration (e.g. `@Inherited`, `@Target`) apply to
+                // the annotation type itself.
+                let mut anns = anns;
+                anns.extend(p.pending_anns.drain(..));
+                let mut members: Vec<(String, String, Option<crate::AnnValue>)> = Vec::new();
+                if p.at_op("{") {
                     p.i += 1;
+                    while !p.at_op("}") && !matches!(p.peek(), Tk::Eof) {
+                        if p.at_op(";") { p.i += 1; continue; }
+                        // `Type name() [default value];`
+                        let tstart = p.i;
+                        let _t = p.ty()?;
+                        let tend = p.i;
+                        let mut ttext = alloc::string::String::new();
+                        for tk in &p.t[tstart..tend] {
+                            if let Tk::Id(w) = tk { ttext.push_str(w); }
+                        }
+                        let mname = p.ident()?;
+                        if p.at_op("(") {
+                            let mut depth = 0i32;
+                            while !matches!(p.peek(), Tk::Eof) {
+                                if p.at_op("(") { depth += 1; }
+                                else if p.at_op(")") { depth -= 1; if depth == 0 { p.i += 1; break; } }
+                                p.i += 1;
+                            }
+                        }
+                        let mut def: Option<crate::AnnValue> = None;
+                        if p.at_kw("default") {
+                            p.i += 1;
+                            def = Some(p.parse_ann_value());
+                        }
+                        if p.at_op(";") { p.i += 1; }
+                        members.push((mname, ttext, def));
+                    }
+                    if p.at_op("}") { p.i += 1; }
                 }
+                let runtime = anns.iter().any(|(n, vals)| n == "Retention" && vals.iter().any(|(_, v)| matches!(v, crate::AnnValue::Raw(r) if r.ends_with("RUNTIME"))));
+                for (an, vals) in anns {
+                    p.ann_uses.push(crate::AnnUse { target: alloc::format!("class:{}", aname), name: an, values: vals });
+                }
+                p.ann_decls.push(crate::AnnDecl { name: aname, members, runtime });
+                continue;
+            }
+            if !anns.is_empty() {
+                // Keep pending annotations: they attach to the next class or top-level function.
+                p.pending_anns.extend(anns);
+                continue;
             }
         }
         // Skip top-level modifiers (`export`, `open class`, `abstract class`, `sealed class`,
@@ -553,12 +597,21 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
             ast.funcs.push(Func { name: n, tparams: Vec::new(), params: Vec::new(), ret: Ty::I64, body: alloc::vec![Stmt::Return(e)], is_static: true, is_export: false, defaults: Vec::new() });
             continue;
         }
-        if p.at_kw("interface") { ast.structs.push(p.parse_class()?); }
-        else if p.at_kw("struct") && matches!(p.peek_n(1), Tk::Id(_)) { ast.structs.push(p.parse_class()?); }
-        else if syn.class_keyword != "" && p.at_kw(syn.class_keyword) { ast.structs.push(p.parse_class()?); }
+        if p.at_kw("interface") || (p.at_kw("struct") && matches!(p.peek_n(1), Tk::Id(_))) || (syn.class_keyword != "" && p.at_kw(syn.class_keyword)) {
+            let sd = p.parse_class()?;
+            let cname = sd.name.clone();
+            for (an, vals) in p.pending_anns.drain(..) {
+                p.ann_uses.push(crate::AnnUse { target: alloc::format!("class:{}", cname), name: an, values: vals });
+            }
+            ast.structs.push(sd);
+        }
         else {
             let mut f = p.parse_func()?;
             if top_export { f.is_export = true; }
+            let fname = f.name.clone();
+            for (an, vals) in p.pending_anns.drain(..) {
+                p.ann_uses.push(crate::AnnUse { target: alloc::format!("func:{}", fname), name: an, values: vals });
+            }
             p.fn_names.insert(f.name.clone());
             ast.funcs.push(f);
         }
@@ -591,6 +644,8 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
     ast.enums = p.enums.clone();
     ast.sealed_classes = p.sealed_names.clone();
     ast.async_funcs = p.async_names.clone();
+    ast.annotations = p.ann_decls.clone();
+    ast.annotation_uses = p.ann_uses.clone();
     // Validate sealed `when` exhaustiveness (Kotlin: a `when` over a sealed type without an
     // `else` branch must cover every direct subclass of the sealed class; a sealed subclass
     // covers its own children).
@@ -670,9 +725,91 @@ fn expr_path(e: &Expr) -> alloc::string::String {
     }
 }
 
-struct P { t: Vec<Tk>, i: usize, syn: Syntax, in_method: bool, no_brace_lit: bool, cur_fields: Vec<String>, cur_locals: Vec<String>, enums: Vec<(String, Vec<String>)>, cur_class: String, static_fields: Vec<(String, String)>, const_names: Vec<String>, cur_defaults: Vec<Option<Expr>>, mixins: alloc::collections::BTreeMap<String, Vec<Func>>, pending_mixins: Vec<Func>, fn_names: alloc::collections::BTreeSet<String>, proto_methods: Vec<(String, String, Expr)>, pending_structs: Vec<StructDecl>, sealed_names: Vec<String>, sealed_whens: Vec<(String, Vec<String>)>, declared_var_types: alloc::collections::BTreeMap<String, String>, async_names: Vec<String>, class_tparams: alloc::collections::BTreeMap<String, Vec<String>>, cur_tparams: Vec<String> }
+struct P { t: Vec<Tk>, i: usize, syn: Syntax, in_method: bool, no_brace_lit: bool, cur_fields: Vec<String>, cur_locals: Vec<String>, enums: Vec<(String, Vec<String>)>, cur_class: String, static_fields: Vec<(String, String)>, const_names: Vec<String>, cur_defaults: Vec<Option<Expr>>, mixins: alloc::collections::BTreeMap<String, Vec<Func>>, pending_mixins: Vec<Func>, fn_names: alloc::collections::BTreeSet<String>, proto_methods: Vec<(String, String, Expr)>, pending_structs: Vec<StructDecl>, sealed_names: Vec<String>, sealed_whens: Vec<(String, Vec<String>)>, declared_var_types: alloc::collections::BTreeMap<String, String>, async_names: Vec<String>, class_tparams: alloc::collections::BTreeMap<String, Vec<String>>, cur_tparams: Vec<String>, ann_decls: Vec<crate::AnnDecl>, ann_uses: Vec<crate::AnnUse>, pending_anns: Vec<(String, Vec<(String, crate::AnnValue)>)> }
 
 impl P {
+    /// Parse a sequence of `@Name` / `@Name(args...)` annotations at the current position
+    /// (Java). Returns `(annotation name, explicit member values)`. `()` for a no-arg annotation
+    /// yields an empty value list. Named arguments `value = "x"` are keyed; a single positional
+    /// argument is the `value` member.
+    fn parse_ann_uses(&mut self) -> Vec<(String, Vec<(String, crate::AnnValue)>)> {
+        let mut out = Vec::new();
+        while self.at_op("@") {
+            // `@interface` introduces an annotation type declaration, not an annotation use.
+            if matches!(self.peek_n(1), Tk::Id(w) if w == "interface") { break; }
+            self.i += 1;
+            let name = match self.peek().clone() {
+                Tk::Id(n) => { self.i += 1; n }
+                _ => break,
+            };
+            let mut vals: Vec<(String, crate::AnnValue)> = Vec::new();
+            if self.at_op("(") {
+                self.i += 1;
+                let mut positional: Vec<crate::AnnValue> = Vec::new();
+                while !self.at_op(")") && !matches!(self.peek(), Tk::Eof) {
+                    // Named member `member = value`?
+                    let save = self.i;
+                    let mut key: Option<String> = None;
+                    if let Tk::Id(k) = self.peek().clone() {
+                        if matches!(self.peek_n(1), Tk::Op("=")) {
+                            self.i += 2;
+                            key = Some(k);
+                        }
+                    }
+                    let val = self.parse_ann_value();
+                    match key {
+                        Some(k) => vals.push((k, val)),
+                        None => positional.push(val),
+                    }
+                    if self.at_op(",") { self.i += 1; } else { break; }
+                    let _ = save;
+                }
+                if self.at_op(")") { self.i += 1; }
+                // Single positional argument is the `value` member; several positional arguments
+                // are kept in order for `@Pair("a", "b")`-style markers (stored as v0, v1, ...).
+                if positional.len() == 1 { vals.push((String::from("value"), positional.remove(0))); }
+                else {
+                    for (i, v) in positional.into_iter().enumerate() { vals.push((alloc::format!("v{}", i), v)); }
+                }
+            }
+            out.push((name, vals));
+        }
+        out
+    }
+
+    /// Parse one annotation member value: an integer, string, boolean literal, or a raw token
+    /// text (e.g. `RetentionPolicy.RUNTIME`).
+    fn parse_ann_value(&mut self) -> crate::AnnValue {
+        match self.peek().clone() {
+            Tk::Str(s) => { self.i += 1; crate::AnnValue::Str(s) }
+            Tk::Num(n) => { self.i += 1; crate::AnnValue::Int(n) }
+            Tk::Op("-") if matches!(self.peek_n(1), Tk::Num(_)) => {
+                self.i += 1;
+                if let Tk::Num(n) = self.bump() { crate::AnnValue::Int(-n) } else { crate::AnnValue::Int(0) }
+            }
+            Tk::Id(w) if w == "true" => { self.i += 1; crate::AnnValue::Bool(true) }
+            Tk::Id(w) if w == "false" => { self.i += 1; crate::AnnValue::Bool(false) }
+            _ => {
+                let mut raw = alloc::string::String::new();
+                let mut depth = 0i32;
+                while !matches!(self.peek(), Tk::Eof) {
+                    if self.at_op("(") { depth += 1; }
+                    else if self.at_op(")") { if depth == 0 { break; } depth -= 1; }
+                    else if self.at_op(",") && depth == 0 { break; }
+                    match self.peek().clone() {
+                        Tk::Id(w) => raw.push_str(&w),
+                        Tk::Num(n) => raw.push_str(&alloc::format!("{}", n)),
+                        Tk::Str(s) => { raw.push('"'); raw.push_str(&s); raw.push('"'); }
+                        Tk::Op(o) => raw.push_str(o),
+                        _ => {}
+                    }
+                    self.i += 1;
+                }
+                crate::AnnValue::Raw(raw)
+            }
+        }
+    }
+
     fn peek(&self) -> &Tk { self.t.get(self.i).unwrap_or(&Tk::Eof) }
     fn peek_n(&self, n: usize) -> &Tk { self.t.get(self.i + n).unwrap_or(&Tk::Eof) }
     fn bump(&mut self) -> Tk { let x = self.t.get(self.i).cloned().unwrap_or(Tk::Eof); self.i += 1; x }
@@ -1303,20 +1440,9 @@ impl P {
         let mut methods = Vec::new();
         let mut static_inits: Vec<(String, Expr)> = Vec::new();
         while !self.at_op("}") {
-            // Skip annotations `@Name(...)` before a member declaration.
-            while self.at_op("@") {
-                self.i += 1;
-                if matches!(self.peek(), Tk::Id(_)) { self.i += 1; }
-                if self.at_op("(") {
-                    let mut depth = 0i32;
-                    loop {
-                        if self.at_op("(") { depth += 1; }
-                        else if self.at_op(")") { depth -= 1; if depth == 0 { self.i += 1; break; } }
-                        if matches!(self.peek(), Tk::Eof) { break; }
-                        self.i += 1;
-                    }
-                }
-            }
+            // Member annotations `@Name(...)` before a field/method declaration: capture them for
+            // the next member (target recorded once the member name is known).
+            let member_anns = self.parse_ann_uses();
             // Skip access/qualifier modifiers (public static final ...), then parse the member.
             // Remember whether `static` appeared: a static method has no `this` receiver.
             let mut is_static = false;
@@ -1733,6 +1859,7 @@ impl P {
                 // Abstract declaration (interface): `Type a();` / `fun a(): T` with no body.
                 if !self.at_op("{") {
                     if self.at_op(";") { self.i += 1; }
+                    for (an, vals) in member_anns.clone() { self.ann_uses.push(crate::AnnUse { target: alloc::format!("method:{}.{}", name, mname), name: an, values: vals }); }
                     methods.push(Func { name: mname, tparams: Vec::new(), params, ret: if ret == Ty::Unit { mt } else { ret }, body: Vec::new(), is_static, is_export: false, defaults: Vec::new() });
                     continue;
                 }
@@ -1748,8 +1875,10 @@ impl P {
                 if self.syn.implicit_return && matches!(body.last(), Some(Stmt::ExprStmt(_))) {
                     if let Some(Stmt::ExprStmt(last)) = body.pop() { body.push(Stmt::Return(last)); }
                 }
+                for (an, vals) in member_anns { self.ann_uses.push(crate::AnnUse { target: alloc::format!("method:{}.{}", name, mname), name: an, values: vals }); }
                 methods.push(Func { name: mname, tparams: Vec::new(), params, ret: if ret == Ty::Unit { mt } else { ret }, body, is_static, is_export: false, defaults: Vec::new() });
             } else {
+                for (an, vals) in member_anns { self.ann_uses.push(crate::AnnUse { target: alloc::format!("field:{}.{}", name, mname), name: an, values: vals }); }
                 fields.push((mname.clone(), mt));
                 if is_static { self.static_fields.push((name.clone(), mname.clone())); }
                 if self.at_op("=") {
@@ -3637,6 +3766,12 @@ impl P {
                 let is_coloncolon = self.at_op("::");
                 self.i += 1;
                 let f = self.ident()?;
+                // Java class literal `P.class` / `String.class` -> a `Class` object for `P`.
+                if f == "class" && !self.at_op("(") && !self.syn.kotlin && !self.syn.dart {
+                    let base = match &e { Expr::Var(c) => Expr::Str(c.clone()), _ => Expr::Str(String::new()) };
+                    e = Expr::Call(alloc::string::String::from("__class_lit"), alloc::vec![base]);
+                    continue;
+                }
                 // Java method reference `P::sq` / `Integer::intValue` — a first-class function value.
                 if is_coloncolon && !self.at_op("(") {
                     if let Expr::Var(cls) = &e {

@@ -239,6 +239,37 @@ fn is_lib_class(n: &str) -> bool {
         | "JSON" | "Object" | "Array" | "Number" | "Date" | "RegExp" | "Promise" | "Task" | "Thread")
 }
 
+/// A constant value of an annotation member (`@Info("hi")`, `@Info(n = 3)`): literal form only
+/// in this subset; `Raw` captures an unparsed token text (`RetentionPolicy.RUNTIME`).
+#[derive(Clone, Debug)]
+pub enum AnnValue {
+    Int(i64),
+    Str(String),
+    Bool(bool),
+    Raw(String),
+}
+
+/// A Java `@interface` declaration: member methods with optional constant defaults.
+#[derive(Clone, Debug)]
+pub struct AnnDecl {
+    pub name: String,
+    /// `(member name, declared type text, default value)`; defaults are constant literals when
+    /// present.
+    pub members: Vec<(String, String, Option<AnnValue>)>,
+    /// True when the annotation type was declared `@Retention(RetentionPolicy.RUNTIME)`
+    /// (or is a known runtime-retained builtin like `Deprecated`).
+    pub runtime: bool,
+}
+
+/// An annotation application on a class, field or method: `target` is `"class:P"`,
+/// `"field:P.x"` or `"method:P.m"`; `values` are the explicit (member, value) arguments.
+#[derive(Clone, Debug)]
+pub struct AnnUse {
+    pub target: String,
+    pub name: String,
+    pub values: Vec<(String, AnnValue)>,
+}
+
 /// A whole demo program: functions (+ structs with methods) and the entry name (`main`).
 #[derive(Clone, Debug)]
 pub struct Ast {
@@ -279,10 +310,14 @@ pub struct Ast {
     /// Dart `async` functions (`Future<T> f() async`): body runs as an async task returning a
     /// Future; `await` suspends until the awaited future settles.
     pub async_funcs: Vec<String>,
+    /// Java annotation type declarations (`@interface Info { ... }`).
+    pub annotations: Vec<AnnDecl>,
+    /// Java annotation applications on classes, fields and methods.
+    pub annotation_uses: Vec<AnnUse>,
 }
 
 impl Default for Ast {
-    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono, externs: Vec::new(), static_init_classes: Vec::new(), extern_types: Vec::new(), extern_sigs: Vec::new(), host_jvm: false, host_clr: false, host_js: false, kotlin: false, dart: false, enums: Vec::new(), consts: Vec::new(), sealed_classes: Vec::new(), async_funcs: Vec::new() } }
+    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono, externs: Vec::new(), static_init_classes: Vec::new(), extern_types: Vec::new(), extern_sigs: Vec::new(), host_jvm: false, host_clr: false, host_js: false, kotlin: false, dart: false, enums: Vec::new(), consts: Vec::new(), sealed_classes: Vec::new(), async_funcs: Vec::new(), annotations: Vec::new(), annotation_uses: Vec::new() } }
 }
 
 impl Ast {
@@ -383,6 +418,31 @@ struct Emitter {
     var_prim: core::cell::RefCell<BTreeMap<String, String>>,
     /// Dart reified generics: whether the runtime-type helper was emitted.
     dart_type_used: core::cell::Cell<bool>,
+    /// Java (jamo) annotation types and uses captured at parse time: compile-time metadata for
+    /// `Class.getAnnotation` / `getAnnotations` / `isAnnotationPresent` and annotation instances.
+    ann_decls: Vec<AnnDecl>,
+    ann_uses: Vec<AnnUse>,
+    /// Annotation instance variable -> annotation type name (`Info i = P.class.getAnnotation(Info.class)`).
+    ann_var_type: core::cell::RefCell<BTreeMap<String, String>>,
+    /// Variables bound to a `Class` object: variable -> class name.
+    class_var: core::cell::RefCell<BTreeMap<String, String>>,
+    /// Variables bound to an annotation instance: variable -> (annotation name, members text).
+    ann_var_value: core::cell::RefCell<BTreeMap<String, (String, String)>>,
+    /// Variables bound to a reflected member (Method/Field mirror-like object): variable ->
+    /// `method:Class.name` / `field:Class.name`.
+    jamo_member_var: core::cell::RefCell<BTreeMap<String, String>>,
+    /// True when any `getClass()` with an unknown static class was emitted (materialize the
+    /// runtime class-name helper).
+    jamo_class_name_used: core::cell::Cell<bool>,
+    /// Jamo: the runtime class-name -> Class object helper source (registered after class ids are
+    /// assigned).
+    jamo_class_lit_by_name: core::cell::Cell<bool>,
+    /// Jamo: variables holding a Class object whose class is only known at runtime.
+    jamo_class_obj_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
+    /// Jamo: variables holding an annotation instance whose values are only known at runtime.
+    jamo_ann_obj_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
+    /// Jamo: materialize the runtime reflection dispatch helpers.
+    jamo_reflect_used: core::cell::Cell<bool>,
 }
 
 /// Compile an AST to the canonical `easy_lang_ir::Program`.
@@ -428,6 +488,17 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         var_type_args: core::cell::RefCell::new(BTreeMap::new()),
         var_prim: core::cell::RefCell::new(BTreeMap::new()),
         dart_type_used: core::cell::Cell::new(false),
+        ann_decls: ast.annotations.clone(),
+        ann_uses: ast.annotation_uses.clone(),
+        ann_var_type: core::cell::RefCell::new(BTreeMap::new()),
+        class_var: core::cell::RefCell::new(BTreeMap::new()),
+        ann_var_value: core::cell::RefCell::new(BTreeMap::new()),
+        jamo_member_var: core::cell::RefCell::new(BTreeMap::new()),
+        jamo_class_name_used: core::cell::Cell::new(false),
+        jamo_class_lit_by_name: core::cell::Cell::new(false),
+        jamo_class_obj_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
+        jamo_ann_obj_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
+        jamo_reflect_used: core::cell::Cell::new(false),
         enums: ast.enums.clone(),
         rec_fields: core::cell::RefCell::new(BTreeMap::new()),
         list_lits: core::cell::RefCell::new(BTreeMap::new()),
@@ -930,6 +1001,15 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     if ast.dart && (ast.funcs.iter().any(|f| stmts_use_mirror(&f.body)) || ast.structs.iter().any(|sd| sd.methods.iter().any(|m| stmts_use_mirror(&m.body)))) {
         em.mirror_used.set(true);
         for h in mirror_dispatch_funcs(&em) { ordered.push(h); }
+    }
+    if em.host_jvm && ordered.iter().any(|f| f.body.iter().any(jamo_stmt_uses_reflect)) {
+        em.jamo_reflect_used.set(true);
+    }
+    // Jamo: materialize the reflection helpers when used. They need class ids (assigned above).
+    if em.host_jvm && (em.jamo_class_name_used.get() || em.jamo_class_lit_by_name.get() || em.jamo_reflect_used.get()) {
+        if em.jamo_class_name_used.get() || em.jamo_reflect_used.get() { ordered.push(jamo_class_name_func(&em)); }
+        if em.jamo_class_lit_by_name.get() || em.jamo_reflect_used.get() { ordered.push(jamo_class_by_name_func(&em)); }
+        if em.jamo_reflect_used.get() { for h in jamo_reflect_funcs(&em) { ordered.push(h); } }
     }
     for (i, f) in ordered.iter().enumerate() { em.fns.insert(f.name.clone(), i as u16); }
     // Register `base##arity` aliases keyed by `base` + arity map: we store lookup in a side map.
@@ -1864,6 +1944,503 @@ fn resolve_method_owner(em: &Emitter, cls: &str, mname: &str) -> Option<String> 
 /// If `e` is a call on a receiver whose concrete class we can name, return (class, method).
 /// Recognises `recv.m(args)` / bare implicit `m(args)` compiled as `Call("m", [recv, ...])` where
 /// `recv` is a `Var` whose class we tracked. This drives virtual dispatch without a vtable.
+/// Does the function called by `name` return (in any return statement) an expression satisfying
+/// `pred`? Used for helper methods returning a Class or annotation object.
+fn jamo_fn_returns(em: &Emitter, name: &str, pred: &dyn Fn(&Expr) -> bool) -> bool {
+    let idx = match em.fns.get(name) { Some(&i) => i as usize, None => return false };
+    let f = match em.funcs.get(idx) { Some(f) => f, None => return false };
+    fn scan(body: &[Stmt], pred: &dyn Fn(&Expr) -> bool) -> bool {
+        for st in body {
+            match st {
+                Stmt::Return(e) => if pred(e) { return true; },
+                Stmt::If(_, t, e) => if scan(t, pred) || scan(e, pred) { return true; },
+                Stmt::While(_, b) | Stmt::Block(b) | Stmt::ForEach(_, _, b) => if scan(b, pred) { return true; },
+                _ => {}
+            }
+        }
+        false
+    }
+    scan(&f.body, pred)
+}
+/// Is `e` a Java Class object expression (statically or dynamically)?
+fn jamo_is_class_obj(em: &Emitter, e: &Expr) -> bool {
+    if jamo_class_of_expr(em, e).is_some() { return true; }
+    match e {
+        Expr::Method(_, m, _) if m == "getClass" || m == "annotationType" || m == "getDeclaringClass" => true,
+        Expr::Call(n, _) if n == "__class_lit" => true,
+        Expr::Call(n, _) => jamo_fn_returns(em, n, &|x| jamo_is_class_obj(em, x)),
+        Expr::Var(n) => em.jamo_class_obj_vars.borrow().contains(n),
+        _ => false,
+    }
+}
+/// Is `e` a Java annotation instance expression (statically or dynamically)?
+fn jamo_is_ann_obj(em: &Emitter, e: &Expr) -> bool {
+    if jamo_ann_of_expr(em, e).is_some() { return true; }
+    match e {
+        Expr::Method(_, m, _) if m == "getAnnotation" => true,
+        Expr::Call(n, _) => jamo_fn_returns(em, n, &|x| jamo_is_ann_obj(em, x)),
+        Expr::Var(n) => em.jamo_ann_obj_vars.borrow().contains(n),
+        _ => false,
+    }
+}
+fn jamo_expr_uses_reflect(e: &Expr) -> bool {
+    match e {
+        Expr::Call(n, a) => n == "__class_lit" || a.iter().any(jamo_expr_uses_reflect),
+        Expr::Method(r, m, a) => matches!(m.as_str(), "getClass" | "getSimpleName" | "getName" | "getCanonicalName" | "getAnnotation" | "getAnnotations" | "getDeclaredAnnotations" | "isAnnotationPresent" | "annotationType" | "getDeclaredMethod" | "getDeclaredField" | "getDeclaredMethods" | "getDeclaredFields" | "getDeclaringClass") || jamo_expr_uses_reflect(r) || a.iter().any(jamo_expr_uses_reflect),
+        Expr::Bin(_, a, b) => jamo_expr_uses_reflect(a) || jamo_expr_uses_reflect(b),
+        Expr::Neg(a) | Expr::Not(a) | Expr::Field(a, _) => jamo_expr_uses_reflect(a),
+        Expr::Index(a, b) => jamo_expr_uses_reflect(a) || jamo_expr_uses_reflect(b),
+        Expr::List(xs) => xs.iter().any(jamo_expr_uses_reflect),
+        Expr::Dict(kv) => kv.iter().any(|(k, v)| jamo_expr_uses_reflect(k) || jamo_expr_uses_reflect(v)),
+        Expr::Record(fs) => fs.iter().any(|(_, v)| jamo_expr_uses_reflect(v)),
+        Expr::Lambda(_, b) | Expr::NamedLambda(_, _, b) => b.iter().any(jamo_stmt_uses_reflect),
+        Expr::LambdaCases(cs) => cs.iter().any(|(_, b)| b.iter().any(jamo_stmt_uses_reflect)),
+        Expr::ClosureRef(..) | Expr::FnRef(_) => false,
+        _ => false,
+    }
+}
+fn jamo_stmt_uses_reflect(s: &Stmt) -> bool {
+    match s {
+        Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => jamo_expr_uses_reflect(e),
+        Stmt::IndexAssign(a, i, v) => jamo_expr_uses_reflect(a) || jamo_expr_uses_reflect(i) || jamo_expr_uses_reflect(v),
+        Stmt::FieldAssign(a, _, v) => jamo_expr_uses_reflect(a) || jamo_expr_uses_reflect(v),
+        Stmt::If(c, t, e) => jamo_expr_uses_reflect(c) || t.iter().any(jamo_stmt_uses_reflect) || e.iter().any(jamo_stmt_uses_reflect),
+        Stmt::While(c, b) => jamo_expr_uses_reflect(c) || b.iter().any(jamo_stmt_uses_reflect),
+        Stmt::Block(b) => b.iter().any(jamo_stmt_uses_reflect),
+        Stmt::ForEach(_, c, b) => jamo_expr_uses_reflect(c) || b.iter().any(jamo_stmt_uses_reflect),
+        Stmt::Try(t, _, _, h, fin) => t.iter().any(jamo_stmt_uses_reflect) || h.iter().any(jamo_stmt_uses_reflect) || fin.iter().any(jamo_stmt_uses_reflect),
+        _ => false,
+    }
+}
+/// Runtime reflection dispatch helpers for dynamically-typed Class/annotation objects. The class
+/// object is `[id, name, annRec, ...]` and an annotation instance `[annName, membersText]`; all
+/// annotation values are compile-time constants, so each helper is an if-chain over class ids /
+/// annotation names returning those constants.
+fn jamo_reflect_funcs(em: &Emitter) -> Vec<Func> {
+    use Expr as E;
+    let v = |n: &str| E::Var(String::from(n));
+    let iv = |n: i64| E::Int(n);
+    let s = |x: &str| E::Str(String::from(x));
+    let idx = |e: E, k: i64| E::Index(Box::new(e), Box::new(iv(k)));
+    let sidx = |e: E, k: i64| E::Call(String::from("__jamo_str_index"), alloc::vec![e, iv(k)]);
+    let eq = |a: E, b: E| E::Bin(BinOp::Eq, Box::new(a), Box::new(b));
+    let and = |a: E, b: E| E::Bin(BinOp::And, Box::new(a), Box::new(b));
+    let mkfn = |name: &str, params: Vec<(&str, Ty)>, body: Vec<Stmt>| Func {
+        name: String::from(name), tparams: Vec::new(),
+        params: params.into_iter().map(|(n, t)| (String::from(n), t)).collect(),
+        ret: Ty::I64, body, is_static: false, is_export: false, defaults: Vec::new(),
+    };
+    let mkfns = |name: &str, params: Vec<(&str, Ty)>, body: Vec<Stmt>| Func {
+        name: String::from(name), tparams: Vec::new(),
+        params: params.into_iter().map(|(n, t)| (String::from(n), t)).collect(),
+        ret: Ty::Str, body, is_static: false, is_export: false, defaults: Vec::new(),
+    };
+    let mut out: Vec<Func> = Vec::new();
+    // __jamo_str_index(list, i) -> list[i] as a string-typed value (list elements in the Class /
+    // annotation records are strings; typing the result Str makes `==` use string comparison).
+    out.push(mkfns("__jamo_str_index", alloc::vec![("l", Ty::I64), ("i", Ty::I64)], alloc::vec![
+        Stmt::Return(E::Index(Box::new(v("l")), Box::new(v("i")))),
+    ]));
+    // __jamo_class_simple_name(c) -> c[1]
+    out.push(mkfns("__jamo_class_simple_name", alloc::vec![("c", Ty::I64)], alloc::vec![
+        Stmt::Return(idx(v("c"), 1)),
+    ]));
+    // __jamo_ann_type(a) -> Class object of a[0]'s annotation type.
+    out.push(mkfn("__jamo_ann_type", alloc::vec![("a", Ty::I64)], alloc::vec![
+        Stmt::Let(String::from("nm"), None, sidx(v("a"), 0)),
+        Stmt::Return(E::Call(String::from("__jamo_class_by_name"), alloc::vec![v("nm")])),
+    ]));
+    // __jamo_class_is_annotation_present(c, annName) -> bool
+    let mut body: Vec<Stmt> = Vec::new();
+    let mut classes: Vec<(String, i64)> = em.class_ids.iter().map(|(n, id)| (n.clone(), *id)).collect();
+    classes.sort_by_key(|(_, id)| *id);
+    for (cls, id) in &classes {
+        let rec = ann_class_record(em, cls);
+        let names: Vec<&str> = rec.split('\u{1}').filter(|p| !p.is_empty()).map(|p| p.split('\u{3}').next().unwrap_or("")).collect();
+        for an in names {
+            body.push(Stmt::If(
+                and(eq(idx(v("c"), 0), iv(*id)), eq(v("annName"), s(an))),
+                alloc::vec![Stmt::Return(E::Bool(true))],
+                Vec::new(),
+            ));
+        }
+    }
+    body.push(Stmt::Return(E::Bool(false)));
+    out.push(mkfn("__jamo_class_is_annotation_present", alloc::vec![("c", Ty::I64), ("annName", Ty::Str)], body));
+    // __jamo_class_get_annotation(c, annName) -> [annName, members] or 0 (null)
+    let mut body: Vec<Stmt> = Vec::new();
+    for (cls, id) in &classes {
+        let rec = ann_class_record(em, cls);
+        for part in rec.split('\u{1}') {
+            if part.is_empty() { continue; }
+            let mut it = part.splitn(2, '\u{3}');
+            let nm = it.next().unwrap_or("");
+            let members = it.next().unwrap_or("");
+            body.push(Stmt::If(
+                and(eq(idx(v("c"), 0), iv(*id)), eq(v("annName"), s(nm))),
+                alloc::vec![Stmt::Return(E::Call(String::from("__jamo_mk_ann"), alloc::vec![s(nm), s(members)]))],
+                Vec::new(),
+            ));
+        }
+    }
+    body.push(Stmt::Return(iv(0)));
+    out.push(mkfn("__jamo_class_get_annotation", alloc::vec![("c", Ty::I64), ("annName", Ty::Str)], body));
+    out.push(Func {
+        name: String::from("__jamo_mk_ann"), tparams: Vec::new(),
+        params: alloc::vec![(String::from("nm"), Ty::Str), (String::from("m"), Ty::Str)], ret: Ty::I64,
+        body: alloc::vec![Stmt::Return(E::List(alloc::vec![v("nm"), v("m")]))],
+        is_static: false, is_export: false, defaults: Vec::new(),
+    });
+    // __jamo_ann_member(a, member) -> constant member value from compile-time metadata.
+    let mut body: Vec<Stmt> = Vec::new();
+    for d in &em.ann_decls {
+        if !d.runtime { continue; }
+        for (mn, _ty, def) in &d.members {
+            // Values may vary per use, so match by (annotation name, members text, member name):
+            // enumerate every use of this annotation and return its effective member value.
+            for u in &em.ann_uses {
+                if u.name != d.name { continue; }
+                let vals = ann_effective_values(em, &d.name, &u.values);
+                let members_txt: String = vals.iter().map(|(k, val)| alloc::format!("{}={}", k, val)).collect::<Vec<_>>().join("\u{3}");
+                let enc = vals.iter().find(|(k, _)| k == mn).map(|(_, val)| val.clone()).unwrap_or_default();
+                let val_expr = if let Some(r) = enc.strip_prefix("i:") {
+                    if let Ok(n) = r.parse::<i64>() { E::Int(n) } else { E::Int(0) }
+                } else if let Some(r) = enc.strip_prefix("b:") {
+                    E::Bool(r == "1")
+                } else if let Some(r) = enc.strip_prefix("s:") {
+                    E::Str(r.to_string())
+                } else if let Some(r) = enc.strip_prefix("r:") {
+                    E::Str(r.to_string())
+                } else { E::Int(0) };
+                body.push(Stmt::If(
+                    and(and(eq(sidx(v("a"), 0), s(&d.name)), eq(sidx(v("a"), 1), s(&members_txt))), eq(v("member"), s(mn))),
+                    alloc::vec![Stmt::Return(val_expr)],
+                    Vec::new(),
+                ));
+            }
+        }
+    }
+    body.push(Stmt::Return(iv(0)));
+    out.push(mkfn("__jamo_ann_member", alloc::vec![("a", Ty::I64), ("member", Ty::Str)], body));
+    // __jamo_ann_equals(a, b) -> bool
+    out.push(mkfn("__jamo_ann_equals", alloc::vec![("a", Ty::I64), ("b", Ty::I64)], alloc::vec![
+        Stmt::If(eq(idx(v("a"), 0), iv(0)), alloc::vec![Stmt::Return(E::Bool(false))], Vec::new()),
+        Stmt::If(eq(idx(v("b"), 0), iv(0)), alloc::vec![Stmt::Return(E::Bool(false))], Vec::new()),
+        Stmt::Return(and(eq(sidx(v("a"), 0), sidx(v("b"), 0)), eq(sidx(v("a"), 1), sidx(v("b"), 1)))),
+    ]));
+    // __jamo_class_annotations(c) -> list of [annName, members] for a runtime Class object.
+    let mut body: Vec<Stmt> = Vec::new();
+    for (cls, id) in &classes {
+        let rec = ann_class_record(em, cls);
+        let mut elems: Vec<E> = Vec::new();
+        for part in rec.split('\u{1}') {
+            if part.is_empty() { continue; }
+            let mut it = part.splitn(2, '\u{3}');
+            let nm = it.next().unwrap_or("");
+            let members = it.next().unwrap_or("");
+            elems.push(E::Call(String::from("__jamo_mk_ann"), alloc::vec![s(nm), s(members)]));
+        }
+        body.push(Stmt::If(eq(idx(v("c"), 0), iv(*id)), alloc::vec![Stmt::Return(E::List(elems))], Vec::new()));
+    }
+    body.push(Stmt::Return(E::List(Vec::new())));
+    out.push(mkfn("__jamo_class_annotations", alloc::vec![("c", Ty::I64)], body));
+    // __jamo_ann_to_string(a) -> "@Name(k=v, ...)" from compile-time member metadata.
+    let mut body: Vec<Stmt> = Vec::new();
+    let mut seen: alloc::collections::BTreeSet<String> = alloc::collections::BTreeSet::new();
+    for d in &em.ann_decls {
+        if !d.runtime { continue; }
+        for u in &em.ann_uses {
+            if u.name != d.name { continue; }
+            let vals = ann_effective_values(em, &d.name, &u.values);
+            let members_txt: String = vals.iter().map(|(k, val)| alloc::format!("{}={}", k, val)).collect::<Vec<_>>().join("\u{3}");
+            if !seen.insert(alloc::format!("{}|{}", d.name, members_txt)) { continue; }
+            let mut parts: Vec<(String, String, bool)> = vals.iter().map(|(k, val)| {
+                let disp = ann_value_display(val);
+                let is_str = val.starts_with("s:");
+                (k.clone(), disp, is_str)
+            }).collect();
+            parts.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut txt = alloc::format!("@{}(", d.name);
+            for (i, (k, val, is_str)) in parts.iter().enumerate() {
+                if i > 0 { txt.push_str(", "); }
+                txt.push_str(k); txt.push('=');
+                if *is_str { txt.push('"'); txt.push_str(val); txt.push('"'); } else { txt.push_str(val); }
+            }
+            txt.push(')');
+            body.push(Stmt::If(
+                and(eq(sidx(v("a"), 0), s(&d.name)), eq(sidx(v("a"), 1), s(&members_txt))),
+                alloc::vec![Stmt::Return(E::Str(txt))],
+                Vec::new(),
+            ));
+        }
+    }
+    body.push(Stmt::Return(E::Str(String::new())));
+    out.push(mkfns("__jamo_ann_to_string", alloc::vec![("a", Ty::I64)], body));
+    // __jamo_ann_member_str(a, member): string-typed member value (same table, returned as Str).
+    let mut body: Vec<Stmt> = Vec::new();
+    for d in &em.ann_decls {
+        if !d.runtime { continue; }
+        for (mn, ty, _def) in &d.members {
+            if ty != "String" { continue; }
+            for u in &em.ann_uses {
+                if u.name != d.name { continue; }
+                let vals = ann_effective_values(em, &d.name, &u.values);
+                let members_txt: String = vals.iter().map(|(k, val)| alloc::format!("{}={}", k, val)).collect::<Vec<_>>().join("\u{3}");
+                let enc = vals.iter().find(|(k, _)| k == mn).map(|(_, val)| val.clone()).unwrap_or_default();
+                let disp = ann_value_display(&enc);
+                body.push(Stmt::If(
+                    and(and(eq(sidx(v("a"), 0), s(&d.name)), eq(sidx(v("a"), 1), s(&members_txt))), eq(v("member"), s(mn))),
+                    alloc::vec![Stmt::Return(E::Str(disp))],
+                    Vec::new(),
+                ));
+            }
+        }
+    }
+    body.push(Stmt::Return(E::Str(String::new())));
+    out.push(mkfns("__jamo_ann_member_str", alloc::vec![("a", Ty::I64), ("member", Ty::Str)], body));
+    out
+}
+
+/// Java (jamo) reflection helpers over the compile-time annotation metadata./// Java (jamo) reflection helpers over the compile-time annotation metadata.
+/// Escape a string for embedding in a simple record encoding: fields separated by `\u{1}`.
+fn ann_escape(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c { '\u{1}' => out.push_str("\\u0001"), '\u{2}' => out.push_str("\\u0002"), '\n' => out.push_str("\\n"), _ => out.push(c) }
+    }
+    out
+}
+fn ann_value_text(v: &AnnValue) -> String {
+    match v {
+        AnnValue::Int(n) => alloc::format!("i:{}", n),
+        AnnValue::Str(s) => alloc::format!("s:{}", ann_escape(s)),
+        AnnValue::Bool(b) => alloc::format!("b:{}", if *b { 1 } else { 0 }),
+        AnnValue::Raw(r) => alloc::format!("r:{}", ann_escape(r)),
+    }
+}
+/// Effective member values of an annotation use: declared defaults, overridden by explicit args.
+/// Returns `(member, value_text)` pairs in declaration order (explicit-only members appended).
+fn ann_effective_values(em: &Emitter, use_name: &str, given: &[(String, AnnValue)]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    if let Some(decl) = em.ann_decls.iter().find(|d| d.name == use_name) {
+        for (mn, _ty, def) in &decl.members {
+            if let Some((_, v)) = given.iter().find(|(k, _)| k == mn) {
+                out.push((mn.clone(), ann_value_text(v)));
+            } else if let Some(d) = def {
+                out.push((mn.clone(), ann_value_text(d)));
+            } else {
+                out.push((mn.clone(), ann_value_text(&AnnValue::Int(0))));
+            }
+        }
+    }
+    for (k, v) in given {
+        if !out.iter().any(|(m, _)| m == k) { out.push((k.clone(), ann_value_text(v))); }
+    }
+    out
+}
+/// Is an annotation type runtime-retained? Declared `@Retention(RetentionPolicy.RUNTIME)` in
+/// this program, or a well-known runtime-retained JDK annotation.
+fn ann_is_runtime(em: &Emitter, name: &str) -> bool {
+    if let Some(d) = em.ann_decls.iter().find(|d| d.name == name) { return d.runtime; }
+    matches!(name, "Deprecated" | "FunctionalInterface" | "SafeVarargs" | "Retention" | "Target" | "Documented" | "Inherited" | "Repeatable")
+}
+/// Encode the runtime annotation list of a class/member target as a string:
+/// `name\u{2}usable-text` records separated by `\u{1}`, each record `name\u{1}k=v\u{1}...` uses `\u{3}`.
+fn ann_target_record(em: &Emitter, target: &str) -> String {
+    let mut recs: Vec<String> = Vec::new();
+    for u in &em.ann_uses {
+        if u.target != target { continue; }
+        if !ann_is_runtime(em, &u.name) { continue; }
+        let vals = ann_effective_values(em, &u.name, &u.values);
+        let mut rec = u.name.clone();
+        for (k, v) in vals {
+            rec.push('\u{3}'); rec.push_str(&k); rec.push('='); rec.push_str(&v);
+        }
+        recs.push(rec);
+    }
+    recs.join("\u{1}")
+}
+/// Collect the direct + inherited (base-chain) runtime annotations of a class (base first).
+fn ann_class_record(em: &Emitter, cls: &str) -> String {
+    let mut chain: Vec<String> = Vec::new();
+    let mut cur = Some(cls.to_string());
+    let mut guard = 0;
+    while let Some(c) = cur {
+        if guard > 48 { break; }
+        guard += 1;
+        chain.push(c.clone());
+        cur = em.structs.get(&c).and_then(|sd| sd.base.clone());
+    }
+    chain.reverse();
+    // `@Inherited` semantics: only annotations whose type is declared `@Inherited` are inherited.
+    let inherited_types: Vec<String> = em.ann_decls.iter().filter(|d| em.ann_uses.iter().any(|u| u.target == alloc::format!("class:{}", d.name) && u.name == "Inherited")).map(|d| d.name.clone()).collect();
+    let mut out: Vec<String> = Vec::new();
+    for (i, c) in chain.iter().enumerate() {
+        let own = ann_target_record(em, &alloc::format!("class:{}", c));
+        let keep_own = i + 1 == chain.len() || own.is_empty() || inherited_types.iter().any(|t| own.starts_with(t) || own.contains(&alloc::format!("\u{1}{}", t)));
+        let is_last = i + 1 == chain.len();
+        let parts: Vec<&str> = own.split('\u{1}').filter(|x| !x.is_empty()).collect();
+        for p in parts {
+            if is_last { out.push(p.to_string()); continue; }
+            let nm = p.split('\u{3}').next().unwrap_or(p);
+            if inherited_types.iter().any(|t| t == nm) { out.push(p.to_string()); }
+        }
+        let _ = keep_own;
+    }
+    out.join("\u{1}")
+}
+/// Parse a members text (`k=encV\u{3}k2=encV2`) into (member, encoded value) pairs.
+fn ann_parse_members(members: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if members.is_empty() { return out; }
+    for part in members.split('\u{3}') {
+        if let Some((k, v)) = part.split_once('=') { out.push((k.to_string(), v.to_string())); }
+    }
+    out
+}
+/// Decode an encoded annotation value (`i:5`, `s:hi`, `b:1`, `r:X`) into a scalar.
+fn ann_value_display(enc: &str) -> String {
+    if let Some(r) = enc.strip_prefix("s:") { return r.to_string(); }
+    if let Some(r) = enc.strip_prefix("i:") { return r.to_string(); }
+    if let Some(r) = enc.strip_prefix("b:") { return String::from(if r == "1" { "true" } else { "false" }); }
+    if let Some(r) = enc.strip_prefix("r:") { return r.to_string(); }
+    enc.to_string()
+}
+/// Java `Class` object a receiver expression denotes, when statically known: a class literal
+/// `P.class`, a variable bound to a Class, `x.getClass()` on a statically-typed object, or
+/// `ann.annotationType()`.
+fn jamo_class_of_expr(em: &Emitter, e: &Expr) -> Option<String> {
+    match e {
+        Expr::Call(n, a) if n == "__class_lit" => {
+            if let Some(Expr::Str(c)) = a.first() { if !c.is_empty() { return Some(c.clone()); } }
+            None
+        }
+        Expr::Var(n) => em.class_var.borrow().get(n).cloned(),
+        Expr::Method(r, m, _) if m == "getClass" => {
+            jamo_class_of_expr(em, r).or_else(|| receiver_class_of(em, r))
+        }
+        Expr::Method(r, m, _) if m == "annotationType" => jamo_ann_of_expr(em, r).map(|(n, _)| n),
+        Expr::Method(r, m, _) if m == "getDeclaringClass" => {
+            let target = jamo_member_of_expr(em, r)?;
+            target.split(':').nth(1).and_then(|x| x.split('.').next()).map(|s| s.to_string())
+        }
+        Expr::Method(r, m, _) if m == "getDeclaredMethod" || m == "getMethod" || m == "getDeclaredField" || m == "getField" => None,
+        _ => None,
+    }
+}
+/// Java annotation instance value of an expression, when statically known: `P.class.getAnnotation(A)`
+/// or a variable holding such an instance. Returns `(annotation name, members text)`.
+fn jamo_ann_of_expr(em: &Emitter, e: &Expr) -> Option<(String, String)> {
+    match e {
+        Expr::Var(n) => em.ann_var_value.borrow().get(n).cloned(),
+        Expr::Method(r, m, args) if m == "getAnnotation" && args.len() == 1 => {
+            let an = if let Expr::Call(n2, a2) = &args[0] {
+                if n2 == "__class_lit" { if let Some(Expr::Str(s)) = a2.first() { s.clone() } else { return None } } else { return None }
+            } else { return None };
+            if !ann_is_runtime(em, &an) { return None; }
+            let rec = if let Some(target) = jamo_member_of_expr(em, r) {
+                ann_target_record(em, &target)
+            } else if let Some(cls) = jamo_class_of_expr(em, r) {
+                ann_class_record(em, &cls)
+            } else { return None; };
+            for part in rec.split('\u{1}') {
+                if part.is_empty() { continue; }
+                let mut it = part.splitn(2, '\u{3}');
+                let nm = it.next().unwrap_or("");
+                if nm == an { return Some((an, it.next().unwrap_or("").to_string())); }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+/// Target string (`method:Class.name` / `field:Class.name`) a reflected member expression denotes.
+fn jamo_member_of_expr(em: &Emitter, e: &Expr) -> Option<String> {
+    match e {
+        Expr::Var(n) => em.jamo_member_var.borrow().get(n).cloned(),
+        Expr::Method(r, m, args) if (m == "getDeclaredMethod" || m == "getMethod" || m == "getDeclaredField" || m == "getField") && args.len() >= 1 => {
+            let cls = jamo_class_of_expr(em, r)?;
+            let nm = if let Expr::Str(s) = &args[0] { s.clone() } else { return None };
+            let kind = if m.contains("Method") { "method" } else { "field" };
+            Some(alloc::format!("{}:{}.{}", kind, cls, nm))
+        }
+        _ => None,
+    }
+}
+
+/// A class literal list: `[classId, className, annotationsRecord]`./// A class literal list: `[classId, className, annotationsRecord]`. For a builtin/unknown class
+/// (e.g. `String.class`) the id is 0 and annotations are empty.
+/// A Jamo `Class` object: `[id, name, classAnnotations, methodNames, methodAnnotations, fieldNames, fieldAnnotations]`.
+/// methodNames/fieldNames are `\u{1}`-joined names; the matching annotations string holds one
+/// `ann_target_record` per name joined by `\u{2}` (empty records allowed).
+fn emit_class_obj(em: &Emitter, b: &mut FnBuilder, cls: &str) -> u32 {
+    let id = em.class_ids.get(cls).copied().unwrap_or(0);
+    let mut mnames: Vec<String> = Vec::new();
+    let mut manns: Vec<String> = Vec::new();
+    let mut fnames: Vec<String> = Vec::new();
+    let mut fanns: Vec<String> = Vec::new();
+    if let Some(sd) = em.structs.get(cls) {
+        for (fnm, _) in &sd.fields {
+            if fnm.starts_with("__") { continue; }
+            fnames.push(fnm.clone());
+            fanns.push(ann_target_record(em, &alloc::format!("field:{}.{}", cls, fnm)));
+        }
+        for m in &sd.methods {
+            if m.name.starts_with("__") || m.is_static { continue; }
+            mnames.push(m.name.clone());
+            manns.push(ann_target_record(em, &alloc::format!("method:{}.{}", cls, m.name)));
+        }
+    }
+    let idr = b.const_i64(id);
+    let nm = b.const_str(cls);
+    let rec = b.const_str(&ann_class_record(em, cls));
+    let mn = b.const_str(&mnames.join("\u{1}"));
+    let ma = b.const_str(&manns.join("\u{2}"));
+    let fnm = b.const_str(&fnames.join("\u{1}"));
+    let fa = b.const_str(&fanns.join("\u{2}"));
+    b.coll_op(easy_lang_ir::CollOp::NewList, &[idr, nm, rec, mn, ma, fnm, fa])
+}
+
+/// The reflection metadata helper `__jamo_class_name(id)`: maps a runtime class id (hidden
+/// `__class` field) to the declared class name (or "Object"/"" for unknown ids).
+fn jamo_class_name_func(em: &Emitter) -> Func {
+    use Expr as E;
+    let v = |n: &str| E::Var(String::from(n));
+    let mut body: Vec<Stmt> = Vec::new();
+    for (name, id) in em.class_ids.iter() {
+        body.push(Stmt::If(
+            E::Bin(BinOp::Eq, Box::new(v("id")), Box::new(E::Int(*id))),
+            alloc::vec![Stmt::Return(E::Str(name.clone()))],
+            Vec::new(),
+        ));
+    }
+    body.push(Stmt::Return(E::Str(String::from("Object"))));
+    Func { name: String::from("__jamo_class_name"), tparams: Vec::new(), params: alloc::vec![(String::from("id"), Ty::I64)], ret: Ty::Str, body, is_static: false, is_export: false, defaults: Vec::new() }
+}
+
+/// The reflection helper `__jamo_class_by_name(name)`: the Class object for a runtime class name.
+fn jamo_class_by_name_func(em: &Emitter) -> Func {
+    use Expr as E;
+    let v = |n: &str| E::Var(String::from(n));
+    let mut body: Vec<Stmt> = Vec::new();
+    for (name, _id) in em.class_ids.iter() {
+        body.push(Stmt::If(
+            E::Bin(BinOp::Eq, Box::new(v("name")), Box::new(E::Str(name.clone()))),
+            alloc::vec![Stmt::Return(E::Call(String::from("__class_lit"), alloc::vec![E::Str(name.clone())]))],
+            Vec::new(),
+        ));
+    }
+    for d in &em.ann_decls {
+        body.push(Stmt::If(
+            E::Bin(BinOp::Eq, Box::new(v("name")), Box::new(E::Str(d.name.clone()))),
+            alloc::vec![Stmt::Return(E::Call(String::from("__class_lit"), alloc::vec![E::Str(d.name.clone())]))],
+            Vec::new(),
+        ));
+    }
+    body.push(Stmt::Return(E::Call(String::from("__class_lit"), alloc::vec![E::Str(String::from("Object"))])));
+    Func { name: String::from("__jamo_class_by_name"), tparams: Vec::new(), params: alloc::vec![(String::from("name"), Ty::Str)], ret: Ty::I64, body, is_static: false, is_export: false, defaults: Vec::new() }
+}
+
 fn receiver_class_of(em: &Emitter, recv: &Expr) -> Option<String> {
     match recv {
         Expr::Var(n) => em.var_types.borrow().get(n).cloned(),
@@ -3541,6 +4118,13 @@ fn emit_stmt_arc(em: &Emitter, b: &mut FnBuilder, s: &Stmt, owned: &mut Vec<Stri
             record_var_class(em, n, e);
             record_var_kind(em, n, dt, e);
             record_dart_type(em, n, e);
+            if em.host_jvm {
+                if let Some(cls) = jamo_class_of_expr(em, e) { em.class_var.borrow_mut().insert(n.clone(), cls); } else { em.class_var.borrow_mut().remove(n); }
+                if let Some(av) = jamo_ann_of_expr(em, e) { em.ann_var_value.borrow_mut().insert(n.clone(), av); } else { em.ann_var_value.borrow_mut().remove(n); }
+                if let Some(mv) = jamo_member_of_expr(em, e) { em.jamo_member_var.borrow_mut().insert(n.clone(), mv); } else { em.jamo_member_var.borrow_mut().remove(n); }
+                if jamo_class_of_expr(em, e).is_none() && jamo_is_class_obj(em, e) { em.jamo_class_obj_vars.borrow_mut().insert(n.clone()); } else { em.jamo_class_obj_vars.borrow_mut().remove(n); }
+                if jamo_ann_of_expr(em, e).is_none() && jamo_is_ann_obj(em, e) { em.jamo_ann_obj_vars.borrow_mut().insert(n.clone()); } else { em.jamo_ann_obj_vars.borrow_mut().remove(n); }
+            }
             // Own a reference only if the value is a freshly-allocated / borrowed OBJECT.
             if is_object_expr(e) || matches!(e, Expr::Var(src) if owned.iter().any(|x| x == src)) {
                 owned.push(n.clone());
@@ -3611,6 +4195,13 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
             record_var_class(em, n, e);
             record_var_kind(em, n, dt, e);
             record_dart_type(em, n, e);
+            if em.host_jvm {
+                if let Some(cls) = jamo_class_of_expr(em, e) { em.class_var.borrow_mut().insert(n.clone(), cls); } else { em.class_var.borrow_mut().remove(n); }
+                if let Some(av) = jamo_ann_of_expr(em, e) { em.ann_var_value.borrow_mut().insert(n.clone(), av); } else { em.ann_var_value.borrow_mut().remove(n); }
+                if let Some(mv) = jamo_member_of_expr(em, e) { em.jamo_member_var.borrow_mut().insert(n.clone(), mv); } else { em.jamo_member_var.borrow_mut().remove(n); }
+                if jamo_class_of_expr(em, e).is_none() && jamo_is_class_obj(em, e) { em.jamo_class_obj_vars.borrow_mut().insert(n.clone()); } else { em.jamo_class_obj_vars.borrow_mut().remove(n); }
+                if jamo_ann_of_expr(em, e).is_none() && jamo_is_ann_obj(em, e) { em.jamo_ann_obj_vars.borrow_mut().insert(n.clone()); } else { em.jamo_ann_obj_vars.borrow_mut().remove(n); }
+            }
             // `var p = s.Split(...)` / `s.split(...)` yields a list of strings.
             if let Expr::Method(_, m, _) = e {
                 if matches!(m.as_str(), "split" | "Split" | "splitlines") {
@@ -3666,6 +4257,13 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
             b.define(n, v); record_var_class(em, n, e); record_var_kind(em, n, &None, e);
             record_dart_type(em, n, e);
             track_mirror_var(em, n, e);
+            if em.host_jvm {
+                if let Some(cls) = jamo_class_of_expr(em, e) { em.class_var.borrow_mut().insert(n.clone(), cls); } else { em.class_var.borrow_mut().remove(n); }
+                if let Some(av) = jamo_ann_of_expr(em, e) { em.ann_var_value.borrow_mut().insert(n.clone(), av); } else { em.ann_var_value.borrow_mut().remove(n); }
+                if let Some(mv) = jamo_member_of_expr(em, e) { em.jamo_member_var.borrow_mut().insert(n.clone(), mv); } else { em.jamo_member_var.borrow_mut().remove(n); }
+                if jamo_class_of_expr(em, e).is_none() && jamo_is_class_obj(em, e) { em.jamo_class_obj_vars.borrow_mut().insert(n.clone()); } else { em.jamo_class_obj_vars.borrow_mut().remove(n); }
+                if jamo_ann_of_expr(em, e).is_none() && jamo_is_ann_obj(em, e) { em.jamo_ann_obj_vars.borrow_mut().insert(n.clone()); } else { em.jamo_ann_obj_vars.borrow_mut().remove(n); }
+            }
             if let Expr::Method(_, m, _) = e {
                 if matches!(m.as_str(), "split" | "Split" | "splitlines") {
                     em.list_elem.borrow_mut().insert(n.clone(), Ty::Str);
@@ -6283,6 +6881,11 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if name == "__null" {
                 return Ok(b.const_i64(0));
             }
+            // Java class literal `P.class` -> Class object `[id, name, annotationsRecord]`.
+            if name == "__class_lit" && args.len() == 1 {
+                let cls = if let Expr::Str(c) = &args[0] { c.clone() } else { String::new() };
+                return Ok(emit_class_obj(em, b, &cls));
+            }
             // `&x` address-of marker (cimo): value semantics — a pointer to a scalar is its value
             // in this demo subset; kept as an explicit node so template deduction can see `T*`.
             if name == "__addr_of" && args.len() == 1 {
@@ -8142,6 +8745,252 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
         }
         Expr::Method(recv, mname, margs) => {
+            // Java (jamo) reflection / annotation metadata. All annotation data is compile-time
+            // metadata attached to Class objects (`[id, name, classAnns, methodNames, methodAnns,
+            // fieldNames, fieldAnns]`) and annotation instances (`[annName, membersText]`).
+            if em.host_jvm {
+                // `x.getClass()` -> Class object for x's static class, or a runtime lookup by the
+                // hidden `__class` tag when only the dynamic class is known.
+                if mname == "getClass" && margs.is_empty() {
+                    if let Some(cls) = receiver_class_of(em, recv) {
+                        return Ok(emit_class_obj(em, b, &cls));
+                    }
+                    em.jamo_class_name_used.set(true);
+                    let rv = emit_expr(em, b, recv)?;
+                    let cid = b.obj_get(rv, CLASS_TAG_FIELD);
+                    let cname = b.call(helper_index(em, "__jamo_class_name"), &[cid], Ty::Str);
+                    return Ok(b.call(helper_index(em, "__jamo_class_by_name"), &[cname], Ty::I64));
+                }
+                // Methods on a Class object.
+                if let Some(cls) = jamo_class_of_expr(em, recv) {
+                    match mname.as_str() {
+                        "getSimpleName" | "getName" | "getCanonicalName" => {
+                            let simple = cls.rsplit('.').next().unwrap_or(&cls).to_string();
+                            return Ok(b.const_str(&simple));
+                        }
+                        "getAnnotation" if margs.len() == 1 => {
+                            // Compile-time: present + runtime-retained -> annotation instance;
+                            // otherwise Java `null` (which we represent as 0; `== null` compares to 0).
+                            if let Some((_an, members)) = jamo_ann_of_expr(em, &Expr::Method(recv.clone(), mname.clone(), margs.clone())) {
+                                let an = jamo_ann_of_expr(em, &Expr::Method(recv.clone(), mname.clone(), margs.clone())).map(|(n, _)| n).unwrap_or_default();
+                                let anr = b.const_str(&an);
+                                let mr = b.const_str(&members);
+                                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[anr, mr]));
+                            }
+                            return Ok(b.const_i64(0));
+                        }
+                        "isAnnotationPresent" if margs.len() == 1 => {
+                            let present = jamo_ann_of_expr(em, &Expr::Method(recv.clone(), String::from("getAnnotation"), margs.clone())).is_some();
+                            return Ok(b.const_bool(present));
+                        }
+                        "getAnnotations" | "getDeclaredAnnotations" => {
+                            let rec = ann_class_record(em, &cls);
+                            let mut regs = Vec::new();
+                            for part in rec.split('\u{1}') {
+                                if part.is_empty() { continue; }
+                                let mut it = part.splitn(2, '\u{3}');
+                                let nm = it.next().unwrap_or("");
+                                let mr = it.next().unwrap_or("");
+                                let a = b.const_str(nm);
+                                let m = b.const_str(mr);
+                                regs.push(b.coll_op(easy_lang_ir::CollOp::NewList, &[a, m]));
+                            }
+                            return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &regs));
+                        }
+                        "getDeclaredMethod" | "getMethod" if !margs.is_empty() => {
+                            let nm = if let Expr::Str(x) = &margs[0] { x.clone() } else { String::new() };
+                            let target = alloc::format!("method:{}.{}", cls, nm);
+                            let rec = ann_target_record(em, &target);
+                            let nr = b.const_str(&nm);
+                            let cr = b.const_str(&cls);
+                            let mr = b.const_str(&rec);
+                            return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[nr, cr, mr]));
+                        }
+                        "getDeclaredField" | "getField" if !margs.is_empty() => {
+                            let nm = if let Expr::Str(x) = &margs[0] { x.clone() } else { String::new() };
+                            let target = alloc::format!("field:{}.{}", cls, nm);
+                            let rec = ann_target_record(em, &target);
+                            let nr = b.const_str(&nm);
+                            let cr = b.const_str(&cls);
+                            let mr = b.const_str(&rec);
+                            return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[nr, cr, mr]));
+                        }
+                        "getDeclaredMethods" | "getMethods" => {
+                            let mut regs = Vec::new();
+                            if let Some(sd) = em.structs.get(&cls) {
+                                for m in &sd.methods {
+                                    if m.name.starts_with("__") || m.is_static { continue; }
+                                    let rec = ann_target_record(em, &alloc::format!("method:{}.{}", cls, m.name));
+                                    let nr = b.const_str(&m.name);
+                                    let cr = b.const_str(&cls);
+                                    let mr = b.const_str(&rec);
+                                    regs.push(b.coll_op(easy_lang_ir::CollOp::NewList, &[nr, cr, mr]));
+                                }
+                            }
+                            return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &regs));
+                        }
+                        "getDeclaredFields" | "getFields" => {
+                            let mut regs = Vec::new();
+                            if let Some(sd) = em.structs.get(&cls) {
+                                for (fnm, _) in &sd.fields {
+                                    if fnm.starts_with("__") { continue; }
+                                    let rec = ann_target_record(em, &alloc::format!("field:{}.{}", cls, fnm));
+                                    let nr = b.const_str(fnm);
+                                    let cr = b.const_str(&cls);
+                                    let mr = b.const_str(&rec);
+                                    regs.push(b.coll_op(easy_lang_ir::CollOp::NewList, &[nr, cr, mr]));
+                                }
+                            }
+                            return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &regs));
+                        }
+                        _ => {}
+                    }
+                }
+                // Methods on a reflected member (Method/Field object `[name, class, annRec]`).
+                if let Some(target) = jamo_member_of_expr(em, recv) {
+                    match mname.as_str() {
+                        "getName" => {
+                            let nm = target.rsplit('.').next().unwrap_or(&target).to_string();
+                            return Ok(b.const_str(&nm));
+                        }
+                        "getDeclaringClass" => {
+                            let cls = target.split(':').nth(1).and_then(|x| x.split('.').next()).unwrap_or("").to_string();
+                            return Ok(emit_class_obj(em, b, &cls));
+                        }
+                        "getAnnotation" if margs.len() == 1 => {
+                            let an = if let Expr::Call(n2, a2) = &margs[0] {
+                                if n2 == "__class_lit" { if let Some(Expr::Str(s)) = a2.first() { s.clone() } else { String::new() } } else { String::new() }
+                            } else { String::new() };
+                            if !ann_is_runtime(em, &an) { return Ok(b.const_i64(0)); }
+                            let rec = ann_target_record(em, &target);
+                            for part in rec.split('\u{1}') {
+                                if part.is_empty() { continue; }
+                                let mut it = part.splitn(2, '\u{3}');
+                                let nm = it.next().unwrap_or("");
+                                if nm == an {
+                                    let anr = b.const_str(&an);
+                                    let mr = b.const_str(it.next().unwrap_or(""));
+                                    return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[anr, mr]));
+                                }
+                            }
+                            return Ok(b.const_i64(0));
+                        }
+                        "isAnnotationPresent" if margs.len() == 1 => {
+                            let an = if let Expr::Call(n2, a2) = &margs[0] {
+                                if n2 == "__class_lit" { if let Some(Expr::Str(s)) = a2.first() { s.clone() } else { String::new() } } else { String::new() }
+                            } else { String::new() };
+                            let present = ann_is_runtime(em, &an) && ann_target_record(em, &target).split('\u{1}').any(|p| p.split('\u{3}').next() == Some(an.as_str()));
+                            return Ok(b.const_bool(present));
+                        }
+                        _ => {}
+                    }
+                }
+                // Methods on an annotation instance (`Info i = ...; i.value()`, `i.n()`, `i.annotationType()`,
+                // `i.toString()`, `i.equals(other)`).
+                if let Some((an, members)) = jamo_ann_of_expr(em, recv) {
+                    match mname.as_str() {
+                        "annotationType" => {
+                            let anr = b.const_str(&an);
+                            return Ok(b.call(helper_index(em, "__jamo_class_by_name"), &[anr], Ty::I64));
+                        }
+                        "toString" => {
+                            let vals = ann_parse_members(&members);
+                            let mut parts: Vec<(String, String)> = vals.iter().map(|(k, v)| (k.clone(), ann_value_display(v))).collect();
+                            parts.sort_by(|a, b| a.0.cmp(&b.0));
+                            let mut txt = alloc::format!("@{}(", an);
+                            for (i, (k, v)) in parts.iter().enumerate() {
+                                if i > 0 { txt.push_str(", "); }
+                                txt.push_str(k); txt.push('=');
+                                if members.contains(&alloc::format!("{}=s:", k)) { txt.push('"'); txt.push_str(v); txt.push('"'); } else { txt.push_str(v); }
+                            }
+                            txt.push(')');
+                            return Ok(b.const_str(&txt));
+                        }
+                        "equals" if margs.len() == 1 => {
+                            let other = jamo_ann_of_expr(em, &margs[0]);
+                            let eq = other.as_ref().map(|(o, m2)| *o == an && ann_parse_members(m2) == ann_parse_members(&members)).unwrap_or(false);
+                            return Ok(b.const_bool(eq));
+                        }
+                        _ => {
+                            // Annotation member accessor `i.value()` / `i.n()`: compile-time value.
+                            let vals = ann_parse_members(&members);
+                            if let Some((_, enc)) = vals.iter().find(|(k, _)| k == mname) {
+                                if let Some(r) = enc.strip_prefix("i:") {
+                                    if let Ok(n) = r.parse::<i64>() { return Ok(b.const_i64(n)); }
+                                }
+                                if let Some(r) = enc.strip_prefix("b:") {
+                                    return Ok(b.const_bool(r == "1"));
+                                }
+                                if let Some(r) = enc.strip_prefix("s:") { return Ok(b.const_str(r)); }
+                                if let Some(r) = enc.strip_prefix("r:") { return Ok(b.const_str(r)); }
+                            }
+                            return Ok(b.const_i64(0));
+                        }
+                    }
+                }
+                // Dynamic Class object (static class unknown at compile time, e.g. from a helper
+                // returning Object): dispatch on the runtime class id in the Class object.
+                if jamo_is_class_obj(em, recv) {
+                    match mname.as_str() {
+                        "getSimpleName" | "getName" | "getCanonicalName" => {
+                            em.jamo_reflect_used.set(true);
+                            let rv = emit_expr(em, b, recv)?;
+                            return Ok(b.call(helper_index(em, "__jamo_class_simple_name"), &[rv], Ty::Str));
+                        }
+                        "getAnnotation" if margs.len() == 1 => {
+                            let an = if let Expr::Call(n2, a2) = &margs[0] {
+                                if n2 == "__class_lit" { if let Some(Expr::Str(x)) = a2.first() { x.clone() } else { String::new() } } else { String::new() }
+                            } else { String::new() };
+                            if !ann_is_runtime(em, &an) { return Ok(b.const_i64(0)); }
+                            em.jamo_reflect_used.set(true);
+                            let rv = emit_expr(em, b, recv)?;
+                            let anr = b.const_str(&an);
+                            return Ok(b.call(helper_index(em, "__jamo_class_get_annotation"), &[rv, anr], Ty::I64));
+                        }
+                        "isAnnotationPresent" if margs.len() == 1 => {
+                            let an = if let Expr::Call(n2, a2) = &margs[0] {
+                                if n2 == "__class_lit" { if let Some(Expr::Str(x)) = a2.first() { x.clone() } else { String::new() } } else { String::new() }
+                            } else { String::new() };
+                            if !ann_is_runtime(em, &an) { return Ok(b.const_bool(false)); }
+                            em.jamo_reflect_used.set(true);
+                            let rv = emit_expr(em, b, recv)?;
+                            let anr = b.const_str(&an);
+                            return Ok(b.call(helper_index(em, "__jamo_class_is_annotation_present"), &[rv, anr], Ty::Bool));
+                        }
+                        "getAnnotations" | "getDeclaredAnnotations" => {
+                            em.jamo_reflect_used.set(true);
+                            let rv = emit_expr(em, b, recv)?;
+                            return Ok(b.call(helper_index(em, "__jamo_class_annotations"), &[rv], Ty::I64));
+                        }
+                        _ => {}
+                    }
+                }
+                // Dynamic annotation instance: member access / annotationType / equals / toString.
+                if jamo_is_ann_obj(em, recv) {
+                    em.jamo_reflect_used.set(true);
+                    let rv = emit_expr(em, b, recv)?;
+                    match mname.as_str() {
+                        "annotationType" => {
+                            return Ok(b.call(helper_index(em, "__jamo_ann_type"), &[rv], Ty::I64));
+                        }
+                        "equals" if margs.len() == 1 => {
+                            let ov = emit_expr(em, b, &margs[0])?;
+                            return Ok(b.call(helper_index(em, "__jamo_ann_equals"), &[rv, ov], Ty::Bool));
+                        }
+                        "toString" => {
+                            return Ok(b.call(helper_index(em, "__jamo_ann_to_string"), &[rv], Ty::Str));
+                        }
+                        _ => {
+                            let mr = b.const_str(mname);
+                            let is_str = em.ann_decls.iter().any(|d| d.members.iter().any(|(mn, ty, _)| mn == mname && ty == "String"));
+                            if is_str {
+                                return Ok(b.call(helper_index(em, "__jamo_ann_member_str"), &[rv, mr], Ty::Str));
+                            }
+                            return Ok(b.call(helper_index(em, "__jamo_ann_member"), &[rv, mr], Ty::I64));
+                        }
+                    }
+                }
+            }
             // Dart `dart:mirrors`: `MirrorSystem.getName(sym)`.
             if em.dart && mname == "getName" && matches!(&**recv, Expr::Var(v) if v == "MirrorSystem") && margs.len() == 1 {
                 let a = emit_expr(em, b, &margs[0])?;
@@ -8788,7 +9637,7 @@ mod generics_tests {
             body: vec![Stmt::Return(Expr::Bin(BinOp::Add, Box::new(Expr::Var("a".into())), Box::new(Expr::Var("a".into()))))], is_static: false, is_export: false, defaults: Vec::new() };
         let main = Func { name: "main".into(), tparams: vec![], params: vec![], ret: Ty::Unit,
             body: vec![Stmt::ExprStmt(Expr::Call("twice<i64>".into(), vec![Expr::Int(21)]))], is_static: false, is_export: false, defaults: Vec::new() };
-        Ast { funcs: vec![main, tmpl], structs: vec![], memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: g }
+        Ast { funcs: vec![main, tmpl], structs: vec![], memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: g, ..Ast::default() }
     }
     #[test]
     fn mono_produces_per_type_function() {

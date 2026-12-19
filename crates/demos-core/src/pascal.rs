@@ -650,5 +650,7 @@ pub fn parse(src: &str, print: &'static str) -> Result<Ast, String> {
         consts: Vec::new(),
         sealed_classes: Vec::new(),
         async_funcs: Vec::new(),
+        annotations: Vec::new(),
+        annotation_uses: Vec::new(),
     })
 }

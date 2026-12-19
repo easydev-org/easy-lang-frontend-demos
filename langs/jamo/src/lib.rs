@@ -1,5 +1,10 @@
 //! `jamo` — a **Java-like** demo frontend (mock). Core subset only; edge features and the
 //! standard library are intentionally dropped. Built on the shared configurable brace parser.
+//! Java annotations (`@interface`, `@Retention(RUNTIME)`, `@Inherited`, uses on classes/fields/
+//! methods) and a reflection subset (`P.class`, `getClass`, `getSimpleName`/`getName`,
+//! `getAnnotation`, `isAnnotationPresent`, `getAnnotations`, `getDeclaredMethod`/`getDeclaredField`,
+//! annotation instance members/`equals`/`toString`/`annotationType`) are resolved from compile-time
+//! metadata, with runtime class-id dispatch for receivers whose static class is unknown.
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
 use alloc::vec::Vec;

@@ -607,6 +607,8 @@ pub fn parse_dialect(src: &str, d: &'static MlDialect) -> Result<Ast, String> {
         consts: Vec::new(),
         sealed_classes: Vec::new(),
         async_funcs: Vec::new(),
+        annotations: Vec::new(),
+        annotation_uses: Vec::new(),
     })
 }
 
