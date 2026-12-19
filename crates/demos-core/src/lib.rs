@@ -1447,7 +1447,24 @@ fn expr_is_str(em: &Emitter, e: &Expr) -> bool {
         Expr::Str(_) => true,
         Expr::Var(n) => matches!(em.var_kinds.borrow().get(n), Some(RecvKind::Str)) || matches!(em.var_types.borrow().get(n).map(|s| s.as_str()), Some("String")),
         Expr::Bin(_, a, b) => expr_is_str(em, a) || expr_is_str(em, b),
-        Expr::Method(_, m, _) => matches!(m.as_str(), "toString" | "toUpperCase" | "toLowerCase" | "trim" | "substring" | "replace" | "charAt" | "format"),
+        Expr::Method(_, m, _) => matches!(m.as_str(), "toString" | "ToString" | "toUpperCase" | "toLowerCase" | "ToUpper" | "ToLower" | "trim" | "Trim" | "substring" | "Substring" | "replace" | "Replace" | "replaceAll" | "charAt" | "format" | "Format" | "join" | "joinToString" | "repeat" | "concat" | "padStart" | "padEnd" | "removePrefix" | "removeSuffix"),
+        Expr::Index(a, _) => {
+            // indexing a string, or a list whose elements are strings (e.g. `"a,b".Split(',')[0]`).
+            if matches!(recv_kind_of(em, a), RecvKind::Str) { return true; }
+            if let Expr::Var(v) = &**a {
+                if matches!(em.list_elem.borrow().get(v), Some(Ty::Str)) && !matches!(recv_kind_of(em, a), RecvKind::Dict) { return true; }
+            }
+            if let Expr::Method(_, m, _) = &**a {
+                if matches!(m.as_str(), "split" | "Split" | "splitlines") { return true; }
+            }
+            false
+        }
+        Expr::Field(base, f) => {
+            // `kv.Key` / `kv.Value` where kv is a [key, value] pair: Key is a string when the map's
+            // keys are strings (dictionary iteration).
+            matches!(f.as_str(), "Key" | "key") && matches!(recv_kind_of(em, base), RecvKind::List)
+        }
+        Expr::Call(n, _) => matches!(n.as_str(), "str" | "String.valueOf" | "String.join" | "chr"),
         _ => false,
     }
 }
@@ -1505,6 +1522,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             | "reversed" | "toList" | "toSet" | "where" | "every" | "any" | "count" | "fold" | "joinToString"
             | "first" | "last" | "take" | "drop" | "distinct" | "OrderBy" | "orderBy" | "sortedBy" | "OrderByDescending" | "orderByDescending"
             | "sortedDescending" | "takeLast" | "lastIndexOf" | "removeAt" | "filterNot" | "takeWhile" | "dropWhile"
+            | "split" | "Split" | "splitlines" | "toSet" | "toList" | "reversed" | "concat" | "slice"
             | "Where" | "Select" | "Sum" | "First" | "Last" | "Count" | "Any" | "All" => RecvKind::List,
             _ => RecvKind::Unknown,
         },
@@ -2862,6 +2880,12 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
             }
             record_var_class(em, n, e);
             record_var_kind(em, n, dt, e);
+            // `var p = s.Split(...)` / `s.split(...)` yields a list of strings.
+            if let Expr::Method(_, m, _) = e {
+                if matches!(m.as_str(), "split" | "Split" | "splitlines") {
+                    em.list_elem.borrow_mut().insert(n.clone(), Ty::Str);
+                }
+            }
             // Track literal list variables (for call spread `f(...xs)`).
             if let Expr::List(xs) = e {
                 em.list_lits.borrow_mut().insert(n.clone(), xs.clone());
@@ -2909,6 +2933,11 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
                 v = b.as_i32(v);
             }
             b.define(n, v); record_var_class(em, n, e); record_var_kind(em, n, &None, e);
+            if let Expr::Method(_, m, _) = e {
+                if matches!(m.as_str(), "split" | "Split" | "splitlines") {
+                    em.list_elem.borrow_mut().insert(n.clone(), Ty::Str);
+                }
+            }
             if let Expr::List(xs) = e {
                 let et = match xs.first() {
                     Some(Expr::Str(_)) => Some(Ty::Str),

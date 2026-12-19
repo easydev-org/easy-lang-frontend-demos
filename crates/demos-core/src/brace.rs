@@ -3550,8 +3550,9 @@ impl P {
                     let code: i64 = cp.parse().unwrap_or(0);
                     let is_static = matches!(self.syn.types, crate::TypeStrategy::StaticStrong | crate::TypeStrategy::StaticGeneric);
                     // Static languages: a 1-char 'x' is a char code point unless it holds a
-                    // multi-char string (which is a string literal).
-                    if is_static && txt.chars().count() <= 1 { Ok(Expr::Int(code)) } else { Ok(Expr::Str(txt.to_string())) }
+                    // multi-char string (which is a string literal). Dart uses single quotes
+                    // as ordinary string delimiters, so there it is always a string.
+                    if is_static && !self.syn.dart && txt.chars().count() <= 1 { Ok(Expr::Int(code)) } else { Ok(Expr::Str(txt.to_string())) }
                 }
                 else { Ok(Expr::Str(s)) }
             }
