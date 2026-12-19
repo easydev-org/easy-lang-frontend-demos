@@ -1,5 +1,8 @@
 //! `damo` — a **Dart-like** demo frontend (mock). Core subset only; edge features and the
 //! standard library are intentionally dropped. Built on the shared configurable brace parser.
+//! The `dart:mirrors` reflection subset (Symbols, `reflect`/`reflectClass`, InstanceMirror and
+//! ClassMirror field/method access, `instanceMembers`, `newInstance`) is lowered by the shared
+//! brace parser + emitter to compile-time class-graph dispatch helpers (target-agnostic IR).
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
 use alloc::vec::Vec;

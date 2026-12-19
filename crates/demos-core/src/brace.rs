@@ -93,6 +93,19 @@ fn tokenize_with(src: &str, interp: bool) -> Result<Vec<Tk>, String> {
     while i < b.len() {
         let c = b[i];
         if c == b'\n' || c == b'\r' || c == b' ' || c == b'\t' { i += 1; continue; }
+        // Dart symbol literal `#foo` / `#foo.bar` (identifier right after `#`).
+        if c == b'#' && i + 1 < b.len() && (b[i + 1].is_ascii_alphabetic() || b[i + 1] == b'_') {
+            let s0 = i + 1;
+            let mut j = s0;
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') { j += 1; }
+            let name = core::str::from_utf8(&b[s0..j]).map_err(|_| "utf8")?.to_string();
+            out.push(Tk::Id(String::from("__symbol_lit")));
+            out.push(Tk::Op("("));
+            out.push(Tk::Str(name));
+            out.push(Tk::Op(")"));
+            i = j;
+            continue;
+        }
         // line comments: // # -- ; block: /* */
         if (c == b'/' && i + 1 < b.len() && b[i + 1] == b'/') || c == b'#' {
             while i < b.len() && b[i] != b'\n' { i += 1; }
@@ -312,7 +325,7 @@ fn tokenize_with(src: &str, interp: bool) -> Result<Vec<Tk>, String> {
 /// Parse `src` with the given surface `Syntax` into a `demos_core::Ast`.
 pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
     let toks = tokenize_with(src, syn.kotlin || syn.dart)?;
-    let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false, no_brace_lit: false, cur_fields: Vec::new(), cur_locals: Vec::new(), enums: Vec::new(), cur_class: String::new(), static_fields: Vec::new(), const_names: Vec::new(), cur_defaults: Vec::new(), mixins: alloc::collections::BTreeMap::new(), pending_mixins: Vec::new(), fn_names: alloc::collections::BTreeSet::new(), proto_methods: Vec::new(), pending_structs: Vec::new(), sealed_names: Vec::new(), sealed_whens: Vec::new(), declared_var_types: alloc::collections::BTreeMap::new(), async_names: Vec::new() };
+    let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false, no_brace_lit: false, cur_fields: Vec::new(), cur_locals: Vec::new(), enums: Vec::new(), cur_class: String::new(), static_fields: Vec::new(), const_names: Vec::new(), cur_defaults: Vec::new(), mixins: alloc::collections::BTreeMap::new(), pending_mixins: Vec::new(), fn_names: alloc::collections::BTreeSet::new(), proto_methods: Vec::new(), pending_structs: Vec::new(), sealed_names: Vec::new(), sealed_whens: Vec::new(), declared_var_types: alloc::collections::BTreeMap::new(), async_names: Vec::new(), class_tparams: alloc::collections::BTreeMap::new(), cur_tparams: Vec::new() };
     let mut ast = Ast::new().with_memory(syn.memory).with_types(syn.types).with_generics(syn.generics);
     ast.host_jvm = syn.host_jvm;
     ast.host_clr = syn.host_clr;
@@ -657,7 +670,7 @@ fn expr_path(e: &Expr) -> alloc::string::String {
     }
 }
 
-struct P { t: Vec<Tk>, i: usize, syn: Syntax, in_method: bool, no_brace_lit: bool, cur_fields: Vec<String>, cur_locals: Vec<String>, enums: Vec<(String, Vec<String>)>, cur_class: String, static_fields: Vec<(String, String)>, const_names: Vec<String>, cur_defaults: Vec<Option<Expr>>, mixins: alloc::collections::BTreeMap<String, Vec<Func>>, pending_mixins: Vec<Func>, fn_names: alloc::collections::BTreeSet<String>, proto_methods: Vec<(String, String, Expr)>, pending_structs: Vec<StructDecl>, sealed_names: Vec<String>, sealed_whens: Vec<(String, Vec<String>)>, declared_var_types: alloc::collections::BTreeMap<String, String>, async_names: Vec<String> }
+struct P { t: Vec<Tk>, i: usize, syn: Syntax, in_method: bool, no_brace_lit: bool, cur_fields: Vec<String>, cur_locals: Vec<String>, enums: Vec<(String, Vec<String>)>, cur_class: String, static_fields: Vec<(String, String)>, const_names: Vec<String>, cur_defaults: Vec<Option<Expr>>, mixins: alloc::collections::BTreeMap<String, Vec<Func>>, pending_mixins: Vec<Func>, fn_names: alloc::collections::BTreeSet<String>, proto_methods: Vec<(String, String, Expr)>, pending_structs: Vec<StructDecl>, sealed_names: Vec<String>, sealed_whens: Vec<(String, Vec<String>)>, declared_var_types: alloc::collections::BTreeMap<String, String>, async_names: Vec<String>, class_tparams: alloc::collections::BTreeMap<String, Vec<String>>, cur_tparams: Vec<String> }
 
 impl P {
     fn peek(&self) -> &Tk { self.t.get(self.i).unwrap_or(&Tk::Eof) }

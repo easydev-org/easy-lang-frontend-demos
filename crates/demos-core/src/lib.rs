@@ -371,6 +371,10 @@ struct Emitter {
     kotlin: bool,
     /// Dart surface features enabled while emitting.
     dart: bool,
+    /// Dart: variables holding `dart:mirrors` mirror objects (result of reflect/reflectClass).
+    mirror_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
+    /// Dart: whether any mirror operation was emitted (controls helper generation).
+    mirror_used: core::cell::Cell<bool>,
 }
 
 /// Compile an AST to the canonical `easy_lang_ir::Program`.
@@ -410,6 +414,8 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         host_js: ast.host_js,
         kotlin: ast.kotlin,
         dart: ast.dart,
+        mirror_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
+        mirror_used: core::cell::Cell::new(false),
         enums: ast.enums.clone(),
         rec_fields: core::cell::RefCell::new(BTreeMap::new()),
         list_lits: core::cell::RefCell::new(BTreeMap::new()),
@@ -907,6 +913,11 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 ordered[i].name = renamed;
             }
         }
+    }
+    // Dart: materialize mirror dispatch helpers (compile-time class-graph driven).
+    if ast.dart && (ast.funcs.iter().any(|f| stmts_use_mirror(&f.body)) || ast.structs.iter().any(|sd| sd.methods.iter().any(|m| stmts_use_mirror(&m.body)))) {
+        em.mirror_used.set(true);
+        for h in mirror_dispatch_funcs(&em) { ordered.push(h); }
     }
     for (i, f) in ordered.iter().enumerate() { em.fns.insert(f.name.clone(), i as u16); }
     // Register `base##arity` aliases keyed by `base` + arity map: we store lookup in a side map.
@@ -1959,7 +1970,7 @@ fn expr_is_str(em: &Emitter, e: &Expr) -> bool {
             // keys are strings (dictionary iteration).
             matches!(f.as_str(), "Key" | "key") && matches!(recv_kind_of(em, base), RecvKind::List)
         }
-        Expr::Call(n, _) => matches!(n.as_str(), "str" | "String.valueOf" | "String.join" | "chr"),
+        Expr::Call(n, _) => matches!(n.as_str(), "str" | "String.valueOf" | "String.join" | "chr" | "Symbol" | "__symbol_lit" | "__mirror_get_name" | "__mirror_class_symbol"),
         _ => false,
     }
 }
@@ -2009,11 +2020,19 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
         Expr::Call(n, _) => match n.as_str() {
             "__zeros" | "__mdzeros" | "listOf" | "mutableListOf" | "arrayListOf" => RecvKind::List,
             "mapOf" | "mutableMapOf" | "hashMapOf" | "linkedMapOf" | "__new_Map" => RecvKind::Dict,
+            "__mirror_members" | "__mirror_instance_members" | "keys" | "Keys" => RecvKind::Dict,
+            "__mirror_class_symbol" | "__mirror_get_name" | "Symbol" | "__symbol_lit" => RecvKind::Str,
+            _ => RecvKind::Unknown,
+        },
+        Expr::Field(_, f) => match f.as_str() {
+            "instanceMembers" => RecvKind::Dict,
+            "keys" | "values" => RecvKind::List,
             _ => RecvKind::Unknown,
         },
         Expr::Method(_, m, _) => match m.as_str() {
             "toString" | "toUpperCase" | "toLowerCase" | "trim" | "substring" | "replace"
             | "charAt" | "upper" | "lower" | "strip" | "concat" | "uppercase" | "lowercase" | "replaceAll" => RecvKind::Str,
+            "keys" | "Keys" | "instanceMembers" => RecvKind::Dict,
             "stream" | "filter" | "map" | "mapToInt" | "mapToLong" | "mapToDouble" | "sorted"
             | "reversed" | "toList" | "toSet" | "where" | "every" | "any" | "count" | "fold" | "joinToString"
             | "first" | "last" | "take" | "drop" | "distinct" | "OrderBy" | "orderBy" | "sortedBy" | "OrderByDescending" | "orderByDescending"
@@ -3295,6 +3314,7 @@ fn emit_stmt_arc(em: &Emitter, b: &mut FnBuilder, s: &Stmt, owned: &mut Vec<Stri
                 }
             }
             let mut v = emit_expr(em, b, e)?;
+            track_mirror_var(em, n, e);
             // Copying from an owning variable into a new one needs +1 (two owners now).
             if let Expr::Var(src) = e {
                 if owned.iter().any(|x| x == src) { b.obj_retain(v); }
@@ -3360,6 +3380,7 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
                 }
             }
             let mut v = emit_expr(em, b, e)?;
+            track_mirror_var(em, n, e);
             // 32-bit `int`: type the register as I32 so backends do 32-bit arithmetic directly
             // (no separate TruncI32); the width is carried by the register type.
             if matches!(dt, Some(Ty::I32)) {
@@ -3429,6 +3450,7 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
                 v = b.as_i32(v);
             }
             b.define(n, v); record_var_class(em, n, e); record_var_kind(em, n, &None, e);
+            track_mirror_var(em, n, e);
             if let Expr::Method(_, m, _) = e {
                 if matches!(m.as_str(), "split" | "Split" | "splitlines") {
                     em.list_elem.borrow_mut().insert(n.clone(), Ty::Str);
@@ -4356,6 +4378,350 @@ fn split_await_nested(body: Vec<Stmt>, found: &mut bool) -> Vec<Stmt> {
 /// where state 0 = rejected, 1 = fulfilled, 2 = pending. Reactions are 0-arg closures queued and
 /// run as microtasks when a promise settles (FIFO), so chained `.then` callbacks schedule only
 /// after their source promise settles — matching the real JS event loop.
+/// Dart `dart:mirrors`: does this statement/expression use mirror constructs? Used to decide
+/// whether the `__mirror_get_name` helper is materialized (mirrors are compiled statically against
+/// the known class graph; no extra IR instructions are required).
+fn expr_uses_mirror(e: &Expr) -> bool {
+    match e {
+        Expr::Call(n, a) => matches!(n.as_str(), "reflect" | "reflectClass" | "Symbol" | "__symbol_lit") && !a.is_empty() || a.iter().any(expr_uses_mirror),
+        Expr::Method(r, m, a) => matches!(m.as_str(), "getField" | "setField" | "invoke" | "newInstance" | "getName") || expr_uses_mirror(r) || a.iter().any(expr_uses_mirror),
+        Expr::Field(r, f) => matches!(f.as_str(), "instanceMembers" | "simpleName" | "superclass" | "reflectee" | "runtimeType") || expr_uses_mirror(r),
+        Expr::Bin(_, a, b) => expr_uses_mirror(a) || expr_uses_mirror(b),
+        Expr::Neg(a) | Expr::Not(a) => expr_uses_mirror(a),
+        Expr::Index(a, b) => expr_uses_mirror(a) || expr_uses_mirror(b),
+        Expr::List(xs) => xs.iter().any(expr_uses_mirror),
+        Expr::Dict(kv) => kv.iter().any(|(k, v)| expr_uses_mirror(k) || expr_uses_mirror(v)),
+        Expr::Record(fs) => fs.iter().any(|(_, v)| expr_uses_mirror(v)),
+        Expr::Lambda(_, b) | Expr::NamedLambda(_, _, b) => stmts_use_mirror(b),
+        Expr::LambdaCases(cs) => cs.iter().any(|(_, b)| stmts_use_mirror(b)),
+        Expr::TryWith(b, arms) => expr_uses_mirror(b) || arms.iter().any(|(_, _, h)| expr_uses_mirror(h)),
+        _ => false,
+    }
+}
+fn stmts_use_mirror(body: &[Stmt]) -> bool { body.iter().any(stmt_uses_mirror) }
+fn stmt_uses_mirror(s: &Stmt) -> bool {
+    match s {
+        Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => expr_uses_mirror(e),
+        Stmt::IndexAssign(a, i, v) => expr_uses_mirror(a) || expr_uses_mirror(i) || expr_uses_mirror(v),
+        Stmt::FieldAssign(a, _, v) => expr_uses_mirror(a) || expr_uses_mirror(v),
+        Stmt::If(c, t, e) => expr_uses_mirror(c) || stmts_use_mirror(t) || stmts_use_mirror(e),
+        Stmt::While(c, b) => expr_uses_mirror(c) || stmts_use_mirror(b),
+        Stmt::Block(b) => stmts_use_mirror(b),
+        Stmt::Labeled(_, inner) => stmt_uses_mirror(inner),
+        Stmt::Try(t, _, _, h, fin) => stmts_use_mirror(t) || stmts_use_mirror(h) || stmts_use_mirror(fin),
+        Stmt::ForEach(_, c, b) => expr_uses_mirror(c) || stmts_use_mirror(b),
+        _ => false,
+    }
+}
+
+/// `dart:mirrors` helper functions materialized only when a program uses reflection.
+/// Symbols are represented as the string `Symbol("name")` (matching Dart's printed form and
+/// equality semantics). A mirror value is a 2-or-3 element list:
+///   * InstanceMirror: `[1, obj, class_id]`
+///   * ClassMirror:    `[2, class_id]`   (class_id 0 = `Object`)
+/// Class ids come from the hidden `__class` tag that every class instance already carries.
+fn mirror_dispatch_funcs(em: &Emitter) -> Vec<Func> {
+    use Expr as E;
+    let v = |n: &str| E::Var(String::from(n));
+    let iv = |n: i64| E::Int(n);
+    let s = |x: &str| E::Str(String::from(x));
+    let call = |n: &str, a: Vec<E>| E::Call(String::from(n), a);
+    let bin = |op: BinOp, a: E, b: E| E::Bin(op, Box::new(a), Box::new(b));
+    let idx = |e: E, k: i64| E::Index(Box::new(e), Box::new(iv(k)));
+    let len = |e: E| call("len", alloc::vec![e]);
+    let sym_wrap = |inner: E| bin(BinOp::Add, bin(BinOp::Add, s("Symbol(\""), inner), s("\")"));
+    let mkfn = |name: &str, params: Vec<(&str, Ty)>, body: Vec<Stmt>| Func {
+        name: String::from(name), tparams: Vec::new(),
+        params: params.into_iter().map(|(n, t)| (String::from(n), t)).collect(),
+        ret: Ty::I64, body, is_static: false, is_export: false, defaults: Vec::new(),
+    };
+    let mut out: Vec<Func> = Vec::new();
+    let _ = sym_wrap;
+
+    // __mirror_get_name(sym): MirrorSystem.getName — unwrap `Symbol("name")` to `name`.
+    out.push(mkfn("__mirror_get_name", alloc::vec![("sym", Ty::Str)], alloc::vec![
+        Stmt::If(
+            E::Method(Box::new(v("sym")), String::from("startsWith"), alloc::vec![s("Symbol(\"")]),
+            alloc::vec![Stmt::Return(E::Method(Box::new(v("sym")), String::from("substring"), alloc::vec![
+                iv(8), bin(BinOp::Sub, len(v("sym")), iv(2)),
+            ]))],
+            alloc::vec![Stmt::Return(v("sym"))],
+        ),
+    ]));
+
+    // id -> declared class name (0 = Object).
+    let mut id_name: Vec<(i64, String)> = em.class_ids.iter().map(|(n, id)| (*id, n.clone())).collect();
+    id_name.sort_by_key(|(id, _)| *id);
+    let mut name_body: Vec<Stmt> = Vec::new();
+    for (id, name) in &id_name {
+        name_body.push(Stmt::If(
+            bin(BinOp::Eq, v("id"), iv(*id)),
+            alloc::vec![Stmt::Return(s(name))],
+            Vec::new(),
+        ));
+    }
+    // `__mirror_class_symbol` etc. handle id 0 as Object; nothing to add here.
+    out.push(mkfn("__mirror_class_name", alloc::vec![("id", Ty::I64)], name_body));
+
+    // id -> superclass id (0 for Object / classes without a base).
+    let mut super_body: Vec<Stmt> = Vec::new();
+    for (id, name) in &id_name {
+        // `Object` (class id 0) has no superclass (-1 = null); every other class's superclass is
+        // its declared base, or `Object` (0) when it has none.
+        let sup = if *id == 0 { -1 } else {
+            em.structs.get(name).and_then(|sd| sd.base.clone())
+                .and_then(|b| em.class_ids.get(&b).copied()).unwrap_or(0)
+        };
+        super_body.push(Stmt::If(
+            bin(BinOp::Eq, v("id"), iv(*id)),
+            alloc::vec![Stmt::Return(iv(sup))],
+            Vec::new(),
+        ));
+    }
+    super_body.push(Stmt::Return(iv(-1)));
+    out.push(mkfn("__mirror_super", alloc::vec![("id", Ty::I64)], super_body));
+
+    // Merge constructor visibility: `em.ctors` is keyed by (class, arity incl. this).
+    let ctor_arities = |cls: &str| -> Vec<usize> {
+        let mut v: Vec<usize> = em.structs.get(cls).map(|sd| sd.methods.iter().filter(|m| m.name == "__ctor").map(|m| m.params.len()).collect()).unwrap_or_default();
+        v.sort(); v.dedup(); v
+    };
+
+    // Members per class id, in Dart's order: Object-era names, then root-first class fields
+    // (`f`, `f=`) and methods.
+    const BASE_MEMBERS: &[&str] = &["==", "hashCode", "toString", "noSuchMethod", "runtimeType"];
+    let members_of = |cls: &str| -> Vec<String> {
+        let mut chain: Vec<String> = Vec::new();
+        let mut cur = Some(cls.to_string());
+        while let Some(c) = cur {
+            chain.push(c.clone());
+            cur = em.structs.get(&c).and_then(|sd| sd.base.clone());
+        }
+        chain.reverse();
+        let mut names: Vec<String> = BASE_MEMBERS.iter().map(|x| String::from(*x)).collect();
+        let mut push = |n: String, names: &mut Vec<String>| { if !names.contains(&n) { names.push(n); } };
+        for c in &chain {
+            if let Some(sd) = em.structs.get(c) {
+                for (f, _) in &sd.fields {
+                    if f == CLASS_TAG_FIELD { continue; }
+                    push(f.clone(), &mut names);
+                    push(alloc::format!("{}=", f), &mut names);
+                }
+                for m in &sd.methods {
+                    if matches!(m.name.as_str(), "__ctor" | "__fieldinit" | "__static_init" | "__copy" | "__dtor" | "__init") { continue; }
+                    if m.name.starts_with("__get_") || m.name.starts_with("__set_") { continue; }
+                    push(m.name.clone(), &mut names);
+                }
+            }
+        }
+        names
+    };
+
+    // __mirror_members(id) -> dict { Symbol(name): Symbol(name) } (instanceMembers is a map).
+    let mut mem_body: Vec<Stmt> = Vec::new();
+    for (name, id) in em.class_ids.iter().map(|(n, id)| (n.clone(), *id)).collect::<Vec<_>>() {
+        let names = members_of(&name);
+        let mut pairs: Vec<(E, E)> = Vec::new();
+        for n in &names { let sym = s(&alloc::format!("Symbol(\"{}\")", n)); pairs.push((sym.clone(), sym)); }
+        mem_body.push(Stmt::If(
+            bin(BinOp::Eq, v("id"), iv(id)),
+            alloc::vec![Stmt::Return(E::Dict(pairs))],
+            Vec::new(),
+        ));
+    }
+    mem_body.push(Stmt::Return(E::Dict(Vec::new())));
+    out.push(mkfn("__mirror_members", alloc::vec![("id", Ty::I64)], mem_body));
+
+    // __mirror_get_field(m, name): m = [1, obj, cid]; returns the field value (0 if absent).
+    let mut gf_body: Vec<Stmt> = alloc::vec![
+        Stmt::Let(String::from("__cid"), None, idx(v("m"), 2)),
+        Stmt::Let(String::from("__obj"), None, idx(v("m"), 1)),
+        Stmt::Let(String::from("__nm"), None, call("__mirror_get_name", alloc::vec![v("name")])),
+    ];
+    for (name, id) in em.class_ids.iter().map(|(n, id)| (n.clone(), *id)).collect::<Vec<_>>() {
+        // All fields visible on this class (flattened base fields are stored on every instance).
+        let mut flds: Vec<String> = Vec::new();
+        let mut cur = Some(name.clone());
+        while let Some(c) = cur {
+            if let Some(sd) = em.structs.get(&c) {
+                for (f, _) in &sd.fields { if f != CLASS_TAG_FIELD && !flds.contains(f) { flds.push(f.clone()); } }
+            }
+            cur = em.structs.get(&c).and_then(|sd| sd.base.clone());
+        }
+        let mut cond: Option<E> = None;
+        for f in &flds {
+            let c = bin(BinOp::Eq, v("__nm"), s(f));
+            cond = Some(match cond { None => c, Some(p) => bin(BinOp::Or, p, c) });
+        }
+        if let Some(cond) = cond {
+            // Dispatch by name to a statically-named field read on the receiver value.
+            let mut name_chain: Vec<Stmt> = Vec::new();
+            let mut inner: Option<E> = None;
+            for f in flds.iter().rev() {
+                let body = alloc::vec![Stmt::Return(E::Field(Box::new(v("__obj")), f.clone()))];
+                inner = Some(E::Call(String::from("__mirror_dummy"), Vec::new()));
+                let st = Stmt::If(bin(BinOp::Eq, v("__nm"), s(f)), body, Vec::new());
+                name_chain.insert(0, st);
+            }
+            let _ = inner;
+            let mut blk = name_chain;
+            blk.push(Stmt::Return(iv(0)));
+            gf_body.push(Stmt::If(
+                bin(BinOp::And, bin(BinOp::Eq, v("__cid"), iv(id)), cond),
+                blk,
+                Vec::new(),
+            ));
+        }
+    }
+    gf_body.push(Stmt::Return(iv(0)));
+    out.push(mkfn("__mirror_get_field", alloc::vec![("m", Ty::I64), ("name", Ty::I64)], gf_body));
+
+    // __mirror_set_field(m, name, val): assign and return val.
+    let mut sf_body: Vec<Stmt> = alloc::vec![
+        Stmt::Let(String::from("__cid"), None, idx(v("m"), 2)),
+        Stmt::Let(String::from("__obj"), None, idx(v("m"), 1)),
+        Stmt::Let(String::from("__nm"), None, call("__mirror_get_name", alloc::vec![v("name")])),
+    ];
+    for (name, id) in em.class_ids.iter().map(|(n, id)| (n.clone(), *id)).collect::<Vec<_>>() {
+        let mut flds: Vec<String> = Vec::new();
+        let mut cur = Some(name.clone());
+        while let Some(c) = cur {
+            if let Some(sd) = em.structs.get(&c) {
+                for (f, _) in &sd.fields { if f != CLASS_TAG_FIELD && !flds.contains(f) { flds.push(f.clone()); } }
+            }
+            cur = em.structs.get(&c).and_then(|sd| sd.base.clone());
+        }
+        let mut cond: Option<E> = None;
+        for f in &flds {
+            let c = bin(BinOp::Eq, v("__nm"), s(f));
+            cond = Some(match cond { None => c, Some(p) => bin(BinOp::Or, p, c) });
+        }
+        if let Some(cond) = cond {
+            let mut name_chain: Vec<Stmt> = Vec::new();
+            for f in flds.iter().rev() {
+                let body = alloc::vec![
+                    Stmt::FieldAssign(v("__obj"), f.clone(), v("val")),
+                    Stmt::Return(v("val")),
+                ];
+                name_chain.insert(0, Stmt::If(bin(BinOp::Eq, v("__nm"), s(f)), body, Vec::new()));
+            }
+            name_chain.push(Stmt::Return(v("val")));
+            sf_body.push(Stmt::If(
+                bin(BinOp::And, bin(BinOp::Eq, v("__cid"), iv(id)), cond),
+                name_chain,
+                Vec::new(),
+            ));
+        }
+    }
+    sf_body.push(Stmt::Return(v("val")));
+    out.push(mkfn("__mirror_set_field", alloc::vec![("m", Ty::I64), ("name", Ty::I64), ("val", Ty::I64)], sf_body));
+
+    // __mirror_invoke(m, name, args): dispatch to Class__method(obj, args...) for arities 0..4.
+    let max_arity = 4usize;
+    let mut inv_body: Vec<Stmt> = alloc::vec![
+        Stmt::Let(String::from("__cid"), None, idx(v("m"), 2)),
+        Stmt::Let(String::from("__obj"), None, idx(v("m"), 1)),
+        Stmt::Let(String::from("__nm"), None, call("__mirror_get_name", alloc::vec![v("name")])),
+        Stmt::Let(String::from("__na"), None, len(v("args"))),
+    ];
+    let mut inv_cases: Vec<Stmt> = Vec::new();
+    for (cname, id) in em.class_ids.iter().map(|(n, id)| (n.clone(), *id)).collect::<Vec<_>>() {
+        // Walk the receiver class chain (most-derived declaration wins).
+        let mut cur = Some(cname.clone());
+        while let Some(c) = cur {
+            if let Some(sd) = em.structs.get(&c) {
+                for m in &sd.methods {
+                    if m.is_static || m.name == "__ctor" || m.name == "__fieldinit" || m.name == "__static_init" || m.name == "__copy" || m.name == "__dtor" || m.name == "__init" { continue; }
+                    let arity = m.params.len();
+                    if arity > max_arity { continue; }
+                    let fname = alloc::format!("{}__{}", c, m.name);
+                    let mut call_args: Vec<E> = alloc::vec![v("__obj")];
+                    for k in 0..arity { call_args.push(idx(v("args"), k as i64)); }
+                    let cond = bin(BinOp::And,
+                        bin(BinOp::And, bin(BinOp::Eq, v("__cid"), iv(id)), bin(BinOp::Eq, v("__nm"), s(&m.name))),
+                        bin(BinOp::Eq, v("__na"), iv(arity as i64)));
+                    inv_cases.push(Stmt::If(cond, alloc::vec![Stmt::Return(call(&fname, call_args))], Vec::new()));
+                }
+            }
+            cur = em.structs.get(&c).and_then(|sd| sd.base.clone());
+        }
+    }
+    inv_body.extend(inv_cases);
+    inv_body.push(Stmt::Return(iv(0)));
+    out.push(mkfn("__mirror_invoke", alloc::vec![("m", Ty::I64), ("name", Ty::I64), ("args", Ty::I64)], inv_body));
+
+    // __mirror_new_instance(cid, args) -> InstanceMirror [1, new obj, cid].
+    let mut ni_body: Vec<Stmt> = alloc::vec![
+        Stmt::Let(String::from("__cid"), None, v("cid")),
+        Stmt::Let(String::from("__na"), None, len(v("args"))),
+    ];
+    for (cname, id) in em.class_ids.iter().map(|(n, id)| (n.clone(), *id)).collect::<Vec<_>>() {
+        let mut arities = ctor_arities(&cname);
+        if arities.is_empty() { arities.push(0); }
+        for a in arities {
+            let mut cargs: Vec<E> = Vec::new();
+            for k in 0..a { cargs.push(idx(v("args"), k as i64)); }
+            let ctor = E::Call(alloc::format!("__new_{}", cname), cargs);
+            ni_body.push(Stmt::If(
+                bin(BinOp::And, bin(BinOp::Eq, v("__cid"), iv(id)), bin(BinOp::Eq, v("__na"), iv(a as i64))),
+                alloc::vec![
+                    Stmt::Let(String::from("__o"), None, ctor),
+                    Stmt::Return(E::List(alloc::vec![iv(1), v("__o"), iv(id)])),
+                ],
+                Vec::new(),
+            ));
+        }
+    }
+    ni_body.push(Stmt::Return(iv(0)));
+    out.push(mkfn("__mirror_new_instance", alloc::vec![("cid", Ty::I64), ("args", Ty::I64)], ni_body));
+
+    // __mirror_class_symbol(id) -> `Symbol("ClassName")`.
+    let mut sym_body: Vec<Stmt> = Vec::new();
+    for (id, name) in &id_name {
+        sym_body.push(Stmt::If(
+            bin(BinOp::Eq, v("id"), iv(*id)),
+            alloc::vec![Stmt::Return(s(&alloc::format!("Symbol(\"{}\")", name)))],
+            Vec::new(),
+        ));
+    }
+    sym_body.push(Stmt::Return(s("Symbol(\"Object\")")));
+    out.push(mkfn("__mirror_class_symbol", alloc::vec![("id", Ty::I64)], sym_body));
+
+    // __mirror_read_tag(obj): the hidden runtime class tag of an object (0 if not an object).
+    out.push(mkfn("__mirror_read_tag", alloc::vec![("obj", Ty::I64)], alloc::vec![
+        Stmt::Return(E::Field(Box::new(v("obj")), String::from(CLASS_TAG_FIELD))),
+    ]));
+    // __mirror_cid(m): the class id of a ClassMirror [2,cid] or InstanceMirror [1,obj,cid].
+    out.push(mkfn("__mirror_cid", alloc::vec![("m", Ty::I64)], alloc::vec![
+        Stmt::If(bin(BinOp::Eq, idx(v("m"), 0), iv(2)), alloc::vec![Stmt::Return(idx(v("m"), 1))], Vec::new()),
+        Stmt::Return(idx(v("m"), 2)),
+    ]));
+    // __mirror_type(m): the receiver's ClassMirror [2, cid].
+    out.push(mkfn("__mirror_type", alloc::vec![("m", Ty::I64)], alloc::vec![
+        Stmt::If(bin(BinOp::Eq, idx(v("m"), 0), iv(2)), alloc::vec![Stmt::Return(v("m"))], Vec::new()),
+        Stmt::Return(E::List(alloc::vec![iv(2), idx(v("m"), 2)])),
+    ]));
+    // __mirror_super_mirror(m): ClassMirror for the superclass, or 0 (null) for Object.
+    out.push(mkfn("__mirror_super_mirror", alloc::vec![("m", Ty::I64)], alloc::vec![
+        Stmt::Let(String::from("__cid"), None, E::Call(String::from("__mirror_cid"), alloc::vec![v("m")])),
+        Stmt::Let(String::from("__s"), None, E::Call(String::from("__mirror_super"), alloc::vec![v("__cid")])),
+        Stmt::If(bin(BinOp::Eq, v("__s"), iv(-1)), alloc::vec![Stmt::Return(iv(0))], Vec::new()),
+        Stmt::Return(E::List(alloc::vec![iv(2), v("__s")])),
+    ]));
+    // __mirror_instance_members(m): the instanceMembers map for the receiver's class.
+    out.push(mkfn("__mirror_instance_members", alloc::vec![("m", Ty::I64)], alloc::vec![
+        Stmt::Return(E::Call(String::from("__mirror_members"), alloc::vec![E::Call(String::from("__mirror_cid"), alloc::vec![v("m")])])),
+    ]));
+
+    // __mirror_reflect(obj) -> InstanceMirror [1, obj, class_tag(obj)].
+    out.push(mkfn("__mirror_reflect", alloc::vec![("obj", Ty::I64)], alloc::vec![
+        Stmt::Let(String::from("__c"), None, E::Call(String::from("__mirror_read_tag"), alloc::vec![v("obj")])),
+        Stmt::Return(E::List(alloc::vec![iv(1), v("obj"), v("__c")])),
+    ]));
+
+    out
+}
+
 fn promise_helper_funcs() -> Vec<Func> {
     let int = |n: i64| Expr::Int(n);
     let v = |n: &str| Expr::Var(String::from(n));
@@ -4796,6 +5162,44 @@ fn helper_index(em: &Emitter, name: &str) -> u16 {
     em.fns.get(name).copied().unwrap_or_else(|| em.funcs.iter().position(|f| f.name == name).map(|i| i as u16).unwrap_or(0))
 }
 
+/// Extract a class name from the expression given to `reflectClass(...)`: a bare identifier
+/// (`P`), optionally dotted/qualified, or a type-literal call.
+/// Track variables bound to mirror values (`reflect`/`reflectClass` results) so later
+/// `.getField`/`.type`/... dispatch recognizes them.
+fn track_mirror_var(em: &Emitter, var: &str, rhs: &Expr) {
+    if !em.dart { return; }
+    let is_mirror = match rhs {
+        Expr::Call(n, _) if matches!(n.as_str(), "reflect" | "reflectClass") || n.starts_with("__mirror") => true,
+        Expr::Method(_, m, _) if m == "getField" || m == "setField" || m == "invoke" || m == "newInstance" || m == "type" || m == "superclass" => true,
+        Expr::Field(a, f) if f == "type" || f == "superclass" => track_mirror_expr(em, a),
+        Expr::Var(src) => em.mirror_vars.borrow().contains(src),
+        _ => false,
+    };
+    if is_mirror { em.mirror_vars.borrow_mut().insert(String::from(var)); }
+}
+fn track_mirror_expr(em: &Emitter, e: &Expr) -> bool {
+    match e {
+        Expr::Call(n, _) if matches!(n.as_str(), "reflect" | "reflectClass") || n.starts_with("__mirror") => true,
+        Expr::Method(_, m, _) if m == "type" || m == "superclass" || m == "getField" || m == "setField" || m == "invoke" => true,
+        Expr::Var(src) => em.mirror_vars.borrow().contains(src),
+        _ => false,
+    }
+}
+
+fn class_name_from_expr(em: &Emitter, e: &Expr) -> Option<String> {
+    match e {
+        Expr::Var(n) => {
+            if em.structs.contains_key(n) || em.class_ids.contains_key(n) { Some(n.clone()) } else { None }
+        }
+        Expr::Field(_, f) => {
+            let _ = f;
+            if let Expr::Var(n) = e { Some(n.clone()) } else { None }
+        }
+        Expr::Call(n, a) if a.is_empty() && (em.structs.contains_key(n) || em.class_ids.contains_key(n)) => Some(n.clone()),
+        _ => None,
+    }
+}
+
 fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
     Ok(match e {
         Expr::Int(n) => b.const_i64(*n),
@@ -4818,7 +5222,15 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                             b.make_closure(fi, &[])
                         }
                     }
-                    None => return Err(alloc::format!("demo: undefined var `{}`", n)),
+                    None => {
+                        // Dart `dart:mirrors`: the `MirrorSystem` class name is a static namespace,
+                        // and a bare class name passed to `reflectClass(C)` is resolved there.
+                        if em.dart && n == "MirrorSystem" {
+                            b.const_i64(0)
+                        } else {
+                            return Err(alloc::format!("demo: undefined var `{}`", n))
+                        }
+                    },
                 },
             }
         }
@@ -4888,6 +5300,44 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             b.load(&res_name).map_err(|e| alloc::format!("{}", e))?
         }
         Expr::Call(name, args) => {
+            // Dart `dart:mirrors` reflection: `reflect(obj)` -> InstanceMirror; `reflectClass(C)`
+            // and `reflectType(...)` -> ClassMirror; `Symbol("x")` / `#x` -> symbol string.
+            if em.dart {
+                if name == "Symbol" && args.len() == 1 {
+                    let a = emit_expr(em, b, &args[0])?;
+                    let pre = b.const_str("Symbol(\"");
+                    let post = b.const_str("\")");
+                    let p1 = b.bin(BinOp::Add, pre, a);
+                    return Ok(b.bin(BinOp::Add, p1, post));
+                }
+                if name == "__symbol_lit" && args.len() == 1 {
+                    let a = emit_expr(em, b, &args[0])?;
+                    let pre = b.const_str("Symbol(\"");
+                    let post = b.const_str("\")");
+                    let p1 = b.bin(BinOp::Add, pre, a);
+                    return Ok(b.bin(BinOp::Add, p1, post));
+                }
+                if name == "reflect" && args.len() == 1 {
+                    let a = emit_expr(em, b, &args[0])?;
+                    return Ok(b.call(helper_index(em, "__mirror_reflect"), &[a], Ty::I64));
+                }
+                if name == "reflectClass" && args.len() == 1 {
+                    if let Some(cls) = class_name_from_expr(em, &args[0]) {
+                        let id = em.class_ids.get(&cls).copied().unwrap_or(0);
+                        let cid = b.const_i64(id);
+                        let one = b.const_i64(2);
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[one, cid]));
+                    }
+                    // A class-name argument that isn't in `class_ids`: Object mirror.
+                    let cid = b.const_i64(0);
+                    let one = b.const_i64(2);
+                    return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[one, cid]));
+                }
+                if (name == "MirrorSystem.getName" || name == "__mirror_get_name") && args.len() == 1 {
+                    let a = emit_expr(em, b, &args[0])?;
+                    return Ok(b.call(helper_index(em, "__mirror_get_name"), &[a], Ty::Str));
+                }
+            }
             // Dart named arguments `f(b: 40)` / `f(a: 1, b: 2)`: bind by parameter name for
             // user functions, filling omitted trailing parameters from their defaults.
             if args.iter().any(|a| matches!(a, Expr::Call(n2, a2) if n2 == "__named" && a2.len() == 2)) {
@@ -6022,11 +6472,23 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         _ if ref_objects(em.memory) => { let ns = obj_fields_with_tag(sd); let o = b.new_obj(&ns); for (n,_) in &sd.fields { b.obj_set(o, n, zero); } tag_object(em, b, o, tyname) }
                         _ => b.new_rec(&field_refs),
                     };
-                    // Field initializers (`class P { x = 1; }`) run first, then the constructor.
-                    let init_name = alloc::format!("{}____fieldinit", tyname);
-                    if let Some(&fi) = em.fns.get(&init_name) {
-                        let rt = ret_ty_of(em, fi);
-                        b.call(fi, &[obj], rt);
+                    // Field initializers (`class P { x = 1; }`) run first (base-class initializers
+                    // first, root-most first, as Dart does), then the constructor.
+                    {
+                        let mut chain: Vec<String> = Vec::new();
+                        let mut cur = Some(tyname.to_string());
+                        while let Some(c) = cur {
+                            chain.push(c.clone());
+                            cur = em.structs.get(&c).and_then(|sd| sd.base.clone());
+                        }
+                        chain.reverse();
+                        for c in &chain {
+                            let init_name = alloc::format!("{}____fieldinit", c);
+                            if let Some(&fi) = em.fns.get(&init_name) {
+                                let rt = ret_ty_of(em, fi);
+                                b.call(fi, &[obj], rt);
+                            }
+                        }
                     }
                     // Kotlin `init { ... }` instance initializer runs after field initializers.
                     let init_block = alloc::format!("{}____init", tyname);
@@ -6942,10 +7404,21 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     _ if ref_objects(em.memory) => { let ns = obj_fields_with_tag(&sd); let o = b.new_obj(&ns); for n in &fnames { let z = b.const_i64(0); b.obj_set(o, n, z); } tag_object(em, b, o, sd.name.as_str()) }
                     _ => b.new_rec(&struct_fields),
                 };
-                let init_name = alloc::format!("{}____fieldinit", target);
-                if let Some(&fi) = em.fns.get(&init_name) {
-                    let rt = ret_ty_of(em, fi);
-                    b.call(fi, &[rec], rt);
+                {
+                    let mut chain: Vec<String> = Vec::new();
+                    let mut cur = Some(target.clone());
+                    while let Some(c) = cur {
+                        chain.push(c.clone());
+                        cur = em.structs.get(&c).and_then(|sd| sd.base.clone());
+                    }
+                    chain.reverse();
+                    for c in &chain {
+                        let init_name = alloc::format!("{}____fieldinit", c);
+                        if let Some(&fi) = em.fns.get(&init_name) {
+                            let rt = ret_ty_of(em, fi);
+                            b.call(fi, &[rec], rt);
+                        }
+                    }
                 }
                 let ctor_name = alloc::format!("{}____ctor", target);
                 let ctor_fi = em.ctors.get(&(target.clone(), args.len() + 1)).copied()
@@ -7006,6 +7479,49 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
         }
         Expr::Method(recv, mname, margs) => {
+            // Dart `dart:mirrors`: `MirrorSystem.getName(sym)`.
+            if em.dart && mname == "getName" && matches!(&**recv, Expr::Var(v) if v == "MirrorSystem") && margs.len() == 1 {
+                let a = emit_expr(em, b, &margs[0])?;
+                return Ok(b.call(helper_index(em, "__mirror_get_name"), &[a], Ty::Str));
+            }
+            // Dart `dart:mirrors` instance/class mirror operations.
+            if em.dart {
+                let recv_is_mirror = matches!(&**recv, Expr::Call(n, _) if matches!(n.as_str(), "reflect" | "reflectClass") || n.starts_with("__mirror"))
+                    || matches!(&**recv, Expr::Method(_, m, _) if m == "type" || m == "superclass")
+                    || matches!(&**recv, Expr::Field(_, f) if f == "type" || f == "superclass")
+                    || matches!(&**recv, Expr::Var(v) if em.mirror_vars.borrow().contains(v));
+                if recv_is_mirror {
+                    if mname == "getField" && margs.len() == 1 {
+                        let m = emit_expr(em, b, recv)?;
+                        let n = emit_expr(em, b, &margs[0])?;
+                        let r = b.call(helper_index(em, "__mirror_get_field"), &[m, n], Ty::I64);
+                        let kind = b.const_i64(3);
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[kind, r]));
+                    }
+                    if mname == "setField" && margs.len() == 2 {
+                        let m = emit_expr(em, b, recv)?;
+                        let n = emit_expr(em, b, &margs[0])?;
+                        let val = emit_expr(em, b, &margs[1])?;
+                        let r = b.call(helper_index(em, "__mirror_set_field"), &[m, n, val], Ty::I64);
+                        let kind = b.const_i64(3);
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[kind, r]));
+                    }
+                    if mname == "invoke" && margs.len() == 2 {
+                        let m = emit_expr(em, b, recv)?;
+                        let n = emit_expr(em, b, &margs[0])?;
+                        let argsv = emit_expr(em, b, &margs[1])?;
+                        let r = b.call(helper_index(em, "__mirror_invoke"), &[m, n, argsv], Ty::I64);
+                        let kind = b.const_i64(3);
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[kind, r]));
+                    }
+                    if mname == "newInstance" && margs.len() == 2 {
+                        let m = emit_expr(em, b, recv)?;
+                        let cid = b.call(helper_index(em, "__mirror_cid"), &[m], Ty::I64);
+                        let argsv = emit_expr(em, b, &margs[1])?;
+                        return Ok(b.call(helper_index(em, "__mirror_new_instance"), &[cid, argsv], Ty::I64));
+                    }
+                }
+            }
             // C# `task.Wait()` blocking wait on a promise box.
             if em.host_clr && mname == "Wait" && margs.is_empty() {
                 let v = emit_expr(em, b, recv)?;
@@ -7324,6 +7840,79 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
         }
         Expr::Field(a, fname) => {
+            // Dart `dart:mirrors`: `MirrorSystem.getName` used as a function value.
+            if em.dart && fname == "getName" && matches!(&**a, Expr::Var(v) if v == "MirrorSystem") {
+                return match em.fns.get("__mirror_get_name") {
+                    Some(&fi) => Ok(b.make_closure(fi, &[])),
+                    None => Ok(b.const_i64(0)),
+                };
+            }
+            // Dart `dart:mirrors`: `.type`, `.simpleName`, `.superclass`, `.instanceMembers`,
+            // `.reflectee`, and `.runtimeType`.
+            if em.dart {
+                let a_is_mirror = matches!(&**a, Expr::Call(n, _) if matches!(n.as_str(), "reflect" | "reflectClass") || n.starts_with("__mirror"))
+                    || matches!(&**a, Expr::Method(_, m, _) if m == "type" || m == "superclass" || m == "getField" || m == "setField" || m == "invoke" || m == "newInstance")
+                    || matches!(&**a, Expr::Field(_, f) if f == "type" || f == "superclass")
+                    || matches!(&**a, Expr::Var(v) if em.mirror_vars.borrow().contains(v));
+                if a_is_mirror {
+                    if fname == "type" {
+                        let m = emit_expr(em, b, a)?;
+                        return Ok(b.call(helper_index(em, "__mirror_type"), &[m], Ty::I64));
+                    }
+                    if fname == "simpleName" {
+                        let m = emit_expr(em, b, a)?;
+                        let cid = b.call(helper_index(em, "__mirror_cid"), &[m], Ty::I64);
+                        return Ok(b.call(helper_index(em, "__mirror_class_symbol"), &[cid], Ty::Str));
+                    }
+                    if fname == "superclass" {
+                        let m = emit_expr(em, b, a)?;
+                        return Ok(b.call(helper_index(em, "__mirror_super_mirror"), &[m], Ty::I64));
+                    }
+                    if fname == "instanceMembers" {
+                        let m = emit_expr(em, b, a)?;
+                        return Ok(b.call(helper_index(em, "__mirror_instance_members"), &[m], Ty::I64));
+                    }
+                    if fname == "reflectee" {
+                        // InstanceMirror/FieldMirror wrappers we produced are [2, value, 0], so the
+                        // reflectee is slot 1; an unwrapped value passes through.
+                        let m = emit_expr(em, b, a)?;
+                        let one = b.const_i64(1);
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[m, one]));
+                    }
+                    if fname == "hasReflectee" {
+                        return Ok(b.const_bool(true));
+                    }
+                }
+                if fname == "runtimeType" {
+                    let v = emit_expr(em, b, a)?;
+                    // For class instances use the hidden class tag; for primitives derive from the
+                    // static kind/expression.
+                    if let Some(cls) = receiver_class_of(em, a) {
+                        if let Some(&id) = em.class_ids.get(&cls) {
+                            let cid = b.const_i64(id);
+                            let two = b.const_i64(2);
+                            return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[two, cid]));
+                        }
+                    }
+                    if matches!(recv_kind_of(em, a), RecvKind::List) {
+                        return Ok(b.const_str("List<dynamic>"));
+                    }
+                    if matches!(recv_kind_of(em, a), RecvKind::Dict) {
+                        return Ok(b.const_str("Map<dynamic, dynamic>"));
+                    }
+                    let ty = match a.as_ref() {
+                        Expr::Int(_) => "int",
+                        Expr::Float(_) => "double",
+                        Expr::Bool(_) => "bool",
+                        Expr::Str(_) => "String",
+                        _ => {
+                            if expr_is_str(em, a) { "String" } else { "int" }
+                        }
+                    };
+                    let _ = v;
+                    return Ok(b.const_str(ty));
+                }
+            }
             // Kotlin custom property getter `val x get() = ...`: call `__get_x` on the receiver.
             if em.kotlin {
                 if let Some(cls) = receiver_class_of(em, a) {
@@ -7377,7 +7966,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
             // Dict properties for every target: `m.keys`, `m.values`, `m.size` / `m.count`, `m.isEmpty`.
             if matches!(recv_kind_of(em, a), RecvKind::Dict)
-                && matches!(fname.as_str(), "keys" | "Keys" | "values" | "Values" | "size" | "Size" | "count" | "Count" | "isEmpty") {
+                && matches!(fname.as_str(), "keys" | "Keys" | "values" | "Values" | "size" | "Size" | "count" | "Count" | "length" | "Length" | "isEmpty") {
                 let base = emit_expr(em, b, a)?;
                 match fname.as_str() {
                     "keys" | "Keys" => return Ok(b.builtin(easy_lang_ir::B::Keys, &[base], Ty::Unit)),
