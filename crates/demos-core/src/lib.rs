@@ -418,6 +418,11 @@ struct Emitter {
     var_prim: core::cell::RefCell<BTreeMap<String, String>>,
     /// Dart reified generics: whether the runtime-type helper was emitted.
     dart_type_used: core::cell::Cell<bool>,
+    /// Dart helper functions needed (stream controller / random / void closure adapters).
+    dart_lib_used: core::cell::Cell<bool>,
+    /// Dart variables whose static type is a dart: library object (StreamController, Completer,
+    /// Random, Duration, DateTime, Uri, RegExp, StringBuffer).
+    dart_obj_vars: core::cell::RefCell<BTreeMap<String, String>>,
     /// Java (jamo) annotation types and uses captured at parse time: compile-time metadata for
     /// `Class.getAnnotation` / `getAnnotations` / `isAnnotationPresent` and annotation instances.
     ann_decls: Vec<AnnDecl>,
@@ -451,6 +456,38 @@ struct Emitter {
 /// a template by argument type in this mock), we clone the template body with its params bound and
 /// register a concrete function `f__T1_T2`. This is **compile-time monomorphization** — the same
 /// technique Kael uses for generics, and exactly what C++ template instantiation is, semantically.
+/// Does a Dart AST contain calls that need the dart: library helper functions (Random PRNG)?
+fn expr_uses_dart_lib(e: &Expr) -> bool {
+    match e {
+        Expr::Call(n, a) => matches!(n.as_str(), "Random" | "Timer" | "StreamController" | "__new_StreamController") || a.iter().any(expr_uses_dart_lib),
+        Expr::Method(r, _, a) => expr_uses_dart_lib(r) || a.iter().any(expr_uses_dart_lib),
+        Expr::Bin(_, a, b) => expr_uses_dart_lib(a) || expr_uses_dart_lib(b),
+        Expr::Neg(a) | Expr::Not(a) => expr_uses_dart_lib(a),
+        Expr::Index(a, b) => expr_uses_dart_lib(a) || expr_uses_dart_lib(b),
+        Expr::Field(a, _) => expr_uses_dart_lib(a),
+        Expr::List(xs) => xs.iter().any(expr_uses_dart_lib),
+        Expr::Dict(kv) => kv.iter().any(|(k, v)| expr_uses_dart_lib(k) || expr_uses_dart_lib(v)),
+        Expr::Record(fs) => fs.iter().any(|(_, v)| expr_uses_dart_lib(v)),
+        Expr::Lambda(_, b) | Expr::NamedLambda(_, _, b) => b.iter().any(stmt_uses_dart_lib),
+        Expr::LambdaCases(cs) => cs.iter().any(|(_, b)| b.iter().any(stmt_uses_dart_lib)),
+        Expr::TryWith(b, arms) => stmt_uses_dart_lib(&Stmt::ExprStmt((**b).clone())) || arms.iter().any(|(_, _, h)| expr_uses_dart_lib(h)),
+        _ => false,
+    }
+}
+fn stmt_uses_dart_lib(s: &Stmt) -> bool {
+    match s {
+        Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => expr_uses_dart_lib(e),
+        Stmt::IndexAssign(a, i, v) => expr_uses_dart_lib(a) || expr_uses_dart_lib(i) || expr_uses_dart_lib(v),
+        Stmt::FieldAssign(a, _, v) => expr_uses_dart_lib(a) || expr_uses_dart_lib(v),
+        Stmt::If(c, t, e) => expr_uses_dart_lib(c) || t.iter().any(stmt_uses_dart_lib) || e.iter().any(stmt_uses_dart_lib),
+        Stmt::While(c, b) | Stmt::ForEach(_, c, b) => expr_uses_dart_lib(c) || b.iter().any(stmt_uses_dart_lib),
+        Stmt::Block(b) => b.iter().any(stmt_uses_dart_lib),
+        Stmt::Try(t, _, _, h, fin) => t.iter().any(stmt_uses_dart_lib) || h.iter().any(stmt_uses_dart_lib) || fin.iter().any(stmt_uses_dart_lib),
+        Stmt::Labeled(_, inner) => stmt_uses_dart_lib(inner),
+        _ => false,
+    }
+}
+
 pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     // Static-type check first (no-op for dynamic/weak languages). e.g. `int x = true` is rejected
     // by a statically-typed demo, accepted by a dynamic one.
@@ -488,6 +525,8 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         var_type_args: core::cell::RefCell::new(BTreeMap::new()),
         var_prim: core::cell::RefCell::new(BTreeMap::new()),
         dart_type_used: core::cell::Cell::new(false),
+        dart_lib_used: core::cell::Cell::new(false),
+        dart_obj_vars: core::cell::RefCell::new(BTreeMap::new()),
         ann_decls: ast.annotations.clone(),
         ann_uses: ast.annotation_uses.clone(),
         ann_var_type: core::cell::RefCell::new(BTreeMap::new()),
@@ -737,6 +776,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     // need the shared promise boxes + microtask queue too.
     if ast.kotlin && ordered.iter().any(|f| ["__coro_driver", "__coro_launch", "__coro_scope", "__coro_timeout", "__coro_suspend", "__coro_settle", "__delay", "__await", "__promise_make", "__promise_settle", "__promise_coerce"]
         .iter().any(|n| body_has_call(&f.body, n))) { has_promise_cb = true; }
+    if ast.dart && ordered.iter().any(|f| body_has_call(&f.body, "__promise_settle")) { has_promise_cb = true; }
     if has_promise_cb {
         for h in promise_helper_funcs() { ordered.push(h); }
         // ---- Kotlin coroutine scheduler helpers (virtual time + FIFO tie-break) ----
@@ -1120,6 +1160,13 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     if ast.dart && (ast.funcs.iter().any(|f| stmts_use_mirror(&f.body)) || ast.structs.iter().any(|sd| sd.methods.iter().any(|m| stmts_use_mirror(&m.body)))) {
         em.mirror_used.set(true);
         for h in mirror_dispatch_funcs(&em) { ordered.push(h); }
+    }
+    // Dart `dart:` library helpers: Random (Dart VM mix64 + MWC PRNG state).
+    let dart_uses_lib = ast.dart && (ast.funcs.iter().any(|f| f.body.iter().any(stmt_uses_dart_lib))
+        || ast.structs.iter().any(|sd| sd.methods.iter().any(|m| m.body.iter().any(stmt_uses_dart_lib))));
+    if dart_uses_lib {
+        em.dart_lib_used.set(true);
+        for h in dart_lib_funcs() { ordered.push(h); }
     }
     if em.host_jvm && ordered.iter().any(|f| f.body.iter().any(jamo_stmt_uses_reflect)) {
         em.jamo_reflect_used.set(true);
@@ -2648,6 +2695,30 @@ fn emit_user_method(
 /// runtime checks and `runtimeType`.
 fn record_dart_type(em: &Emitter, var: &str, rhs: &Expr) {
     if !em.dart { return; }
+    // dart: library receiver objects (StreamController/Completer/Random/Duration/DateTime/Uri/
+    // RegExp/StringBuffer) — tracked by class name for method dispatch.
+    let lib_cls = match rhs {
+        Expr::Call(n, _) => match n.as_str() {
+            "StreamController" | "__new_StreamController" => Some("StreamController"),
+            "Completer" | "__new_Completer" => Some("Completer"),
+            "Random" => Some("Random"),
+            "StringBuffer" | "__new_StringBuffer" => Some("StringBuffer"),
+            "RegExp" => Some("RegExp"),
+            "Uri.parse" => Some("Uri"),
+            "DateTime.utc" | "DateTime" => Some("DateTime"),
+            "Duration" => Some("Duration"),
+            "Timer" => Some("Timer"),
+            "__new_HashSet" => Some("HashSet"),
+            "__new_Queue" => Some("Queue"),
+            _ => None,
+        },
+        Expr::List(_) => None,
+        _ => None,
+    };
+    if let Some(c) = lib_cls {
+        em.dart_obj_vars.borrow_mut().insert(String::from(var), String::from(c));
+        return;
+    }
     if let Some(t) = dart_expr_type(em, rhs) {
         let (base, args) = dart_split_generic(&t);
         if args.is_empty() {
@@ -2911,7 +2982,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
                 match c {
                     "StringBuilder" | "StringBuffer" => return RecvKind::StrBuilder,
                     "HashMap" | "TreeMap" | "LinkedHashMap" | "Map" | "Dict" | "Dictionary" => return RecvKind::Dict,
-                    "ArrayList" | "LinkedList" | "List" | "Vector" => return RecvKind::List,
+                    "ArrayList" | "LinkedList" | "List" | "Vector" | "Queue" | "HashSet" => return RecvKind::List,
                     _ => {}
                 }
             }
@@ -2934,7 +3005,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             let ty = raw.split('<').next().unwrap_or(raw).rsplit('.').next().unwrap_or("").trim_end_matches("<>");
             match ty {
                 "StringBuilder" | "StringBuffer" => RecvKind::StrBuilder,
-                "ArrayList" | "LinkedList" | "List" | "Vector" | "Array" => RecvKind::List,
+                "ArrayList" | "LinkedList" | "List" | "Vector" | "Array" | "Queue" | "HashSet" => RecvKind::List,
                 "HashMap" | "TreeMap" | "LinkedHashMap" | "Map" | "Dict" | "Dictionary" => RecvKind::Dict,
                 _ => RecvKind::Unknown,
             }
@@ -3338,7 +3409,32 @@ fn emit_builtin_method(
                     let stripped = b.coll_op(CollOp::Slice, &[recv, start, end]);
                     return Ok(Some(b.if_else_value(has, |_| Ok(stripped), |_| Ok(recv)).map_err(|e| alloc::format!("{}", e))?));
                 }
+                "padLeft" | "padRight" => {
+                    // Dart: default pad is a single space.
+                    if av.is_empty() || av.len() > 2 { return Ok(None); }
+                    let target = av[0];
+                    let pad = if av.len() == 2 { av[1] } else { b.const_str(" ") };
+                    let cur_n = b.coll_op(CollOp::Len, &[recv]);
+                    let need = b.bin(BO::Sub, target, cur_n);
+                    let zc = b.const_i64(0);
+                    let at_least = b.bin(BO::Gt, need, zc);
+                    let fill = b.bin(BO::Mul, pad, need);
+                    let out = if name == "padLeft" { b.bin(BO::Add, fill, recv) } else { b.bin(BO::Add, recv, fill) };
+                    return Ok(Some(b.if_else_value(at_least, |_| Ok(out), |_| Ok(recv)).map_err(|e| alloc::format!("{}", e))?));
+                }
                 "padStart" | "padEnd" => {
+                    if av.len() == 1 {
+                        // Kotlin/Dart padStart(len) defaults to spaces.
+                        let pad = b.const_str(" ");
+                        let target = av[0];
+                        let cur_n = b.coll_op(CollOp::Len, &[recv]);
+                        let need = b.bin(BO::Sub, target, cur_n);
+                        let zc = b.const_i64(0);
+                        let at_least = b.bin(BO::Gt, need, zc);
+                        let fill = b.bin(BO::Mul, pad, need);
+                        let out = if name == "padStart" { b.bin(BO::Add, fill, recv) } else { b.bin(BO::Add, recv, fill) };
+                        return Ok(Some(b.if_else_value(at_least, |_| Ok(out), |_| Ok(recv)).map_err(|e| alloc::format!("{}", e))?));
+                    }
                     if av.len() != 2 { return Ok(None); }
                     // `s.padStart(len, pad)`: repeat pad char/string until width reached, then
                     // take the tail (padStart) or keep the head (padEnd).
@@ -3369,6 +3465,67 @@ fn emit_builtin_method(
                 "add" | "push" | "append" | "Add" | "push_back" | "pushBack" | "AddLast" | "addLast" => {
                     if av.len() != 1 { return Ok(None); }
                     return Ok(Some(b.builtin(B::Append, &[recv, av[0]], Ty::Unit)));
+                }
+                // Dart Queue: removeFirst / removeLast (return element and mutate the list var).
+                "removeFirst" | "removeLast" => {
+                    if !av.is_empty() { return Ok(None); }
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let one = b.const_i64(1);
+                    let zero = b.const_i64(0);
+                    let m = b.bin(BO::Sub, n, one);
+                    let idx = if name == "removeFirst" { zero } else { m };
+                    let elem = b.coll_op(CollOp::ListGet, &[recv, idx]);
+                    if name == "removeFirst" {
+                        let rest = b.coll_op(CollOp::Slice, &[recv, one, n]);
+                        if let Expr::Var(v) = recv_expr { b.define(v, rest); }
+                    } else {
+                        let out = b.coll_op(CollOp::NewList, &[]);
+                        b.define("__ql_out", out);
+                        b.define("__ql_i", zero);
+                        b.while_loop(
+                            |bb| { let i = bb.load("__ql_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, m)) },
+                            |bb| {
+                                let i = bb.load("__ql_i").map_err(|e| alloc::format!("{}", e))?;
+                                let x = bb.coll_op(CollOp::ListGet, &[recv, i]);
+                                let cur = bb.load("__ql_out").map_err(|e| alloc::format!("{}", e))?;
+                                let nxt = bb.builtin(B::Append, &[cur, x], Ty::Unit);
+                                bb.define("__ql_out", nxt);
+                                let i2 = bb.bin(BO::Add, i, one);
+                                bb.define("__ql_i", i2);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        let res = b.load("__ql_out").map_err(|e| alloc::format!("{}", e))?;
+                        if let Expr::Var(v) = recv_expr { b.define(v, res); }
+                    }
+                    return Ok(Some(elem));
+                }
+                "addFirst" => {
+                    if av.len() != 1 { return Ok(None); }
+                    let rest = b.coll_op(CollOp::NewList, &[av[0]]);
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let zero = b.const_i64(0);
+                    let mut out = rest;
+                    // prepend existing elements
+                    b.define("__af_out", out);
+                    b.define("__af_i", zero);
+                    b.while_loop(
+                        |bb| { let i = bb.load("__af_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__af_i").map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[recv, i]);
+                            let cur = bb.load("__af_out").map_err(|e| alloc::format!("{}", e))?;
+                            let nxt = bb.builtin(B::Append, &[cur, x], Ty::Unit);
+                            bb.define("__af_out", nxt);
+                            let one = bb.const_i64(1);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__af_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    out = b.load("__af_out").map_err(|e| alloc::format!("{}", e))?;
+                    if let Expr::Var(v) = recv_expr { b.define(v, out); }
+                    return Ok(Some(out));
                 }
                 "remove" | "Remove" => {
                     if av.len() != 1 { return Ok(None); }
@@ -3448,6 +3605,11 @@ fn emit_builtin_method(
                 }
                 "size" | "Size" | "count" | "Count" | "len" | "length" | "Length" => {
                     return Ok(Some(b.coll_op(CollOp::Len, &[recv])));
+                }
+                "toList" | "ToList" => {
+                    // Fresh list copy (empty-list concat is lowered on every backend).
+                    let empty = b.coll_op(CollOp::NewList, &[]);
+                    return Ok(Some(b.coll_op(CollOp::Concat, &[empty, recv])));
                 }
                 "sum" | "Sum" => return Ok(Some(b.builtin(B::Sum, &[recv], Ty::I64))),
                 "join" => {
@@ -3811,6 +3973,30 @@ fn emit_builtin_method(
                     return Ok(Some(b.coll_op(CollOp::Len, &[recv])));
                 }
                 "reduce" => {
+                    if av.len() == 1 {
+                        // Dart reduce(fn): fold starting from the first element.
+                        let f = av[0];
+                        let n = b.coll_op(CollOp::Len, &[recv]);
+                        let zero = b.const_i64(0);
+                        let one = b.const_i64(1);
+                        let first = b.coll_op(CollOp::ListGet, &[recv, zero]);
+                        b.define("__fold_acc", first);
+                        b.define("__fold_i", one);
+                        b.while_loop(
+                            |bb| { let i = bb.load("__fold_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                            |bb| {
+                                let i = bb.load("__fold_i").map_err(|e| alloc::format!("{}", e))?;
+                                let x = bb.coll_op(CollOp::ListGet, &[recv, i]);
+                                let acc = bb.load("__fold_acc").map_err(|e| alloc::format!("{}", e))?;
+                                let r = bb.call_ind2(f, acc, x);
+                                bb.define("__fold_acc", r);
+                                let i2 = bb.bin(BO::Add, i, one);
+                                bb.define("__fold_i", i2);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(Some(b.load("__fold_acc").map_err(|e| alloc::format!("{}", e))?));
+                    }
                     if av.len() == 2 {
                         // JS `xs.reduce((a, b) => a + b, init)` — (fn, init), unlike Kotlin fold.
                         let f = av[0];
@@ -5802,6 +5988,123 @@ fn mirror_dispatch_funcs(em: &Emitter) -> Vec<Func> {
     out
 }
 
+/// Dart `dart:math` `Random(seed)` helpers (Dart VM algorithm: Thomas Wang mix64 seed, 64-bit
+/// multiply-with-carry state `state = 0xffffda61 * lo + hi`; four warm-up steps in the ctor).
+/// The state is a 2-element list `[lo, hi]` mutated in place.
+fn dart_lib_funcs() -> Vec<Func> {
+    use Expr as E;
+    let v = |n: &str| E::Var(String::from(n));
+    let iv = |n: i64| E::Int(n);
+    let idx = |e: E, i: i64| E::Index(Box::new(e), Box::new(E::Int(i)));
+    let set_idx = |n: &str, i: i64, val: E| Stmt::IndexAssign(v(n), E::Int(i), val);
+    // unsigned logical right shift `x >>> k` on an i64: (x >> k) & ((1 << (64 - k)) - 1).
+    let lsr = |x: E, k: u32| -> E {
+        let mask: i64 = if k == 0 { -1 } else { ((1u64 << (64 - k)) - 1) as i64 };
+        E::Bin(BinOp::BitAnd,
+            Box::new(E::Bin(BinOp::Shr, Box::new(x), Box::new(iv(k as i64)))),
+            Box::new(iv(mask)))
+    };
+    let mut out: Vec<Func> = Vec::new();
+
+    // __dart_random_new(seed) -> [lo, hi]: Thomas Wang mix64(seed), split into 32-bit halves,
+    // then four warm-up MWC steps.
+    let mut body: Vec<Stmt> = Vec::new();
+    body.push(Stmt::Let(String::from("__h"), None, v("seed")));
+    let step = |body: &mut Vec<Stmt>, name: &str, e: E| {
+        body.push(Stmt::Assign(String::from(name), e));
+    };
+    // __h = ~__h + (__h << 21)
+    let not1 = E::Bin(BinOp::Sub, Box::new(E::Neg(Box::new(v("__h")))), Box::new(iv(1)));
+    let sh1 = E::Bin(BinOp::Shl, Box::new(v("__h")), Box::new(iv(21)));
+    step(&mut body, "__h", E::Bin(BinOp::Add, Box::new(not1), Box::new(sh1)));
+    // __h = __h ^ (__h >>> 24)
+    let x1 = E::Bin(BinOp::BitXor, Box::new(v("__h")), Box::new(lsr(v("__h"), 24)));
+    step(&mut body, "__h", x1);
+    step(&mut body, "__h", E::Bin(BinOp::Mul, Box::new(v("__h")), Box::new(iv(265))));
+    let x2 = E::Bin(BinOp::BitXor, Box::new(v("__h")), Box::new(lsr(v("__h"), 14)));
+    step(&mut body, "__h", x2);
+    step(&mut body, "__h", E::Bin(BinOp::Mul, Box::new(v("__h")), Box::new(iv(21))));
+    let x3 = E::Bin(BinOp::BitXor, Box::new(v("__h")), Box::new(lsr(v("__h"), 28)));
+    step(&mut body, "__h", x3);
+    let sh3 = E::Bin(BinOp::Shl, Box::new(v("__h")), Box::new(iv(31)));
+    let add3 = E::Bin(BinOp::Add, Box::new(v("__h")), Box::new(sh3));
+    step(&mut body, "__h", add3);
+    let lo = E::Bin(BinOp::BitAnd, Box::new(v("__h")), Box::new(iv(0xffff_ffffi64)));
+    let hi = lsr(v("__h"), 32);
+    body.push(Stmt::Let(String::from("__st"), None, E::List(alloc::vec![lo, hi])));
+    for _ in 0..4 {
+        body.push(Stmt::ExprStmt(E::Call(String::from("__dart_random_step"), alloc::vec![v("__st")])));
+    }
+    body.push(Stmt::Return(v("__st")));
+    out.push(Func { name: String::from("__dart_random_new"), tparams: Vec::new(), params: alloc::vec![(String::from("seed"), Ty::I64)], ret: Ty::I64, body, is_static: false, is_export: false, defaults: Vec::new() });
+
+    // __dart_random_step(st): state = 0xffffda61 * lo + hi; lo = state & 0xffffffff; hi = state >>> 32.
+    let a = iv(0xffff_da61i64);
+    let st_e = E::Bin(BinOp::Add,
+        Box::new(E::Bin(BinOp::Mul, Box::new(a), Box::new(idx(v("st"), 0)))),
+        Box::new(idx(v("st"), 1)));
+    let step_body = alloc::vec![
+        Stmt::Let(String::from("__s"), None, st_e),
+        set_idx("st", 0, E::Bin(BinOp::BitAnd, Box::new(v("__s")), Box::new(iv(0xffff_ffffi64)))),
+        set_idx("st", 1, lsr(v("__s"), 32)),
+        Stmt::Return(v("__s")),
+    ];
+    out.push(Func { name: String::from("__dart_random_step"), tparams: Vec::new(), params: alloc::vec![(String::from("st"), Ty::I64)], ret: Ty::I64, body: step_body, is_static: false, is_export: false, defaults: Vec::new() });
+
+    // __dart_random_nextint(st, max): power-of-two fast path, else rejection loop.
+    let loop_body = alloc::vec![
+        Stmt::Let(String::from("__rnd"), None, E::Call(String::from("__dart_random_step"), alloc::vec![v("st")])),
+        Stmt::Let(String::from("__lo"), None, E::Bin(BinOp::BitAnd, Box::new(v("__rnd")), Box::new(iv(0xffff_ffffi64)))),
+        Stmt::Let(String::from("__res"), None, E::Bin(BinOp::Mod, Box::new(v("__lo")), Box::new(v("max")))),
+        Stmt::If(
+            E::Bin(BinOp::Le,
+                Box::new(E::Bin(BinOp::Add,
+                    Box::new(E::Bin(BinOp::Sub, Box::new(v("__lo")), Box::new(v("__res")))),
+                    Box::new(v("max")))),
+                Box::new(iv(4294967296))),
+            alloc::vec![Stmt::Return(v("__res"))],
+            Vec::new(),
+        ),
+    ];
+    let mut nextint_body: Vec<Stmt> = Vec::new();
+    let negmax = E::Neg(Box::new(v("max")));
+    let pow2 = E::Bin(BinOp::Eq, Box::new(E::Bin(BinOp::BitAnd, Box::new(v("max")), Box::new(negmax))), Box::new(v("max")));
+    nextint_body.push(Stmt::If(pow2, alloc::vec![
+        Stmt::Let(String::from("__rnd"), None, E::Call(String::from("__dart_random_step"), alloc::vec![v("st")])),
+        Stmt::Return(E::Bin(BinOp::BitAnd,
+            Box::new(E::Bin(BinOp::BitAnd, Box::new(v("__rnd")), Box::new(iv(0xffff_ffffi64)))),
+            Box::new(E::Bin(BinOp::Sub, Box::new(v("max")), Box::new(iv(1)))))),
+    ], Vec::new()));
+    nextint_body.push(Stmt::If(E::Bin(BinOp::Eq, Box::new(v("max")), Box::new(iv(1))), alloc::vec![Stmt::Return(iv(0))], Vec::new()));
+    nextint_body.push(Stmt::While(E::Bool(true), loop_body));
+    out.push(Func { name: String::from("__dart_random_nextint"), tparams: Vec::new(), params: alloc::vec![(String::from("st"), Ty::I64), (String::from("max"), Ty::I64)], ret: Ty::I64, body: nextint_body, is_static: false, is_export: false, defaults: Vec::new() });
+    // __dart_timer_fire(cb): invoke a zero-arg timer callback.
+    out.push(Func {
+        name: String::from("__dart_timer_fire"), tparams: Vec::new(),
+        params: alloc::vec![(String::from("cb"), Ty::I64)], ret: Ty::I64,
+        body: alloc::vec![Stmt::ExprStmt(E::Call(String::from("__apply"), alloc::vec![v("cb")])), Stmt::Return(iv(0))],
+        is_static: false, is_export: false, defaults: Vec::new(),
+    });
+    // __dart_stream_fire(listener, value): invoke a stream listener with one event value.
+    out.push(Func {
+        name: String::from("__dart_stream_fire"), tparams: Vec::new(),
+        params: alloc::vec![(String::from("l"), Ty::I64), (String::from("v"), Ty::I64)], ret: Ty::I64,
+        body: alloc::vec![Stmt::ExprStmt(E::Call(String::from("__apply"), alloc::vec![v("l"), v("v")])), Stmt::Return(iv(0))],
+        is_static: false, is_export: false, defaults: Vec::new(),
+    });
+    // __dart_timer_enq(cb): schedule a microtask that fires `cb`.
+    out.push(Func {
+        name: String::from("__dart_timer_enq"), tparams: Vec::new(),
+        params: alloc::vec![(String::from("cb"), Ty::I64)], ret: Ty::I64,
+        body: alloc::vec![
+            Stmt::ExprStmt(E::Call(String::from("__schedule"), alloc::vec![E::ClosureRef(String::from("__dart_timer_fire"), alloc::vec![String::from("cb")])])),
+            Stmt::Return(iv(0)),
+        ],
+        is_static: false, is_export: false, defaults: Vec::new(),
+    });
+    out
+}
+
 fn promise_helper_funcs() -> Vec<Func> {
     let int = |n: i64| Expr::Int(n);
     let v = |n: &str| Expr::Var(String::from(n));
@@ -6532,6 +6835,636 @@ fn class_name_from_expr(em: &Emitter, e: &Expr) -> Option<String> {
     }
 }
 
+/// Parse Dart named arguments (`Duration(minutes: 2)`) / positional arguments into a map from
+/// parameter name to emitted register.
+fn emit_dart_named_args(em: &Emitter, b: &mut FnBuilder, args: &[Expr], names: &[&str], dflts: &[i64]) -> Result<Vec<u32>, String> {
+    let mut out: Vec<u32> = Vec::new();
+    for (i, _) in names.iter().enumerate() {
+        let mut found: Option<u32> = None;
+        for a in args {
+            if let Expr::Call(n2, a2) = a {
+                if n2 == "__named" && a2.len() == 2 {
+                    if let Expr::Str(k) = &a2[0] {
+                        if k == names[i] { found = Some(emit_expr(em, b, &a2[1])?); break; }
+                    }
+                }
+            }
+        }
+        out.push(found.unwrap_or_else(|| b.const_i64(*dflts.get(i).unwrap_or(&0))));
+    }
+    Ok(out)
+}
+
+/// Emit a call to a zero-argument-or-one-argument lambda/closure expression: if the expression is
+/// a block-bodied `() { ... }` or `(x) { ... }` lambda with statements, run it inline; otherwise
+/// call the closure value.
+fn emit_dart_void_callback(em: &Emitter, b: &mut FnBuilder, cb: &Expr) -> Result<(), String> {
+    let body_opt: Option<(Vec<String>, Vec<Stmt>)> = match cb {
+        Expr::Lambda(ps, body) => Some((ps.clone(), body.clone())),
+        Expr::ClosureRef(fname, _) => em.funcs.iter().find(|f| &f.name == fname).map(|f| (f.params.iter().map(|(n, _)| n.clone()).collect(), f.body.clone())),
+        _ => None,
+    };
+    if let Some((_ps, body)) = body_opt {
+        // Strip a trailing `Return(e)` into an expression statement so it does not return from
+        // the enclosing function.
+        fn strip(body: &[Stmt]) -> Vec<Stmt> {
+            body.iter().map(|st| match st {
+                Stmt::Return(e) => Stmt::ExprStmt(e.clone()),
+                Stmt::If(c, t, e) => Stmt::If(c.clone(), strip(t), strip(e)),
+                Stmt::While(c, bl) => Stmt::While(c.clone(), strip(bl)),
+                Stmt::Block(bl) => Stmt::Block(strip(bl)),
+                other => other.clone(),
+            }).collect()
+        }
+        let sts = strip(&body);
+        emit_block(em, b, &sts)?;
+        return Ok(());
+    }
+    let fv = emit_expr(em, b, cb)?;
+    let _ = b.apply(fv, &[]);
+    Ok(())
+}
+
+/// Emit the Dart `StreamController` listener registration: `c.stream.listen(cb)` records the
+/// callback in the controller's listener slot (list: `[controller_obj]` where the object field
+/// `__listener` holds the closure). `c.add(v)` invokes the listener; `c.close()` invokes
+/// `onDone` if present.
+fn dart_call_field(em: &Emitter, b: &mut FnBuilder, obj: u32, field: &str, emit: impl FnOnce(&mut FnBuilder, u32) -> u32) -> u32 {
+    let cur = b.obj_get(obj, field);
+    let v = emit(b, cur);
+    b.obj_set(obj, field, v);
+    let _ = em;
+    v
+}
+
+/// Compile-time JSON encoding of a Dart literal expression; `null` (`__null`) maps to JSON
+/// `null` instead of the runtime integer 0. Returns None for non-literal expressions.
+fn dart_json_literal(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Int(n) => Some(alloc::format!("{}", n)),
+        Expr::Float(f) => Some(alloc::format!("{}", f)),
+        Expr::Bool(v) => Some(String::from(if *v { "true" } else { "false" })),
+        Expr::Str(s) => {
+            let mut out = String::from("\"");
+            for c in s.chars() {
+                match c {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    c => out.push(c),
+                }
+            }
+            out.push('"');
+            Some(out)
+        }
+        Expr::Call(n, a) if n == "__null" && a.is_empty() => Some(String::from("null")),
+        Expr::Call(n, a) if (n == "__new_Map" || n == "__new_LinkedHashMap" || n == "__new_HashMap") && a.len() == 1 => {
+            // Map literal lowered to `__new_Map([k, v, k, v, ...])`.
+            if let Expr::List(kv) = &a[0] {
+                if kv.len() % 2 != 0 { return None; }
+                let mut parts: Vec<String> = Vec::new();
+                let mut i = 0usize;
+                while i + 1 < kv.len() {
+                    let k = match &kv[i] { Expr::Str(s) => s.clone(), _ => return None };
+                    let mut ek = String::from("\"");
+                    for c in k.chars() {
+                        match c { '"' => ek.push_str("\\\""), '\\' => ek.push_str("\\\\"), c => ek.push(c) }
+                    }
+                    ek.push('"');
+                    let v = dart_json_literal(&kv[i + 1])?;
+                    parts.push(alloc::format!("{}:{}", ek, v));
+                    i += 2;
+                }
+                return Some(alloc::format!("{{{}}}", parts.join(",")));
+            }
+            None
+        }
+        Expr::Call(n, a) if (n == "__typed_map" || n == "__typed_set" || n == "__typed_list") && a.len() == 2 => {
+            match (n.as_str(), &a[1]) {
+                ("__typed_map", Expr::List(pairs)) => dart_json_literal(&Expr::Dict(pairs.chunks(2).filter(|c| c.len() == 2).map(|c| (c[0].clone(), c[1].clone())).collect())),
+                ("__typed_set", Expr::List(xs)) | ("__typed_list", Expr::List(xs)) => dart_json_literal(&Expr::List(xs.clone())),
+                _ => None,
+            }
+        }
+        Expr::List(xs) => {
+            let mut parts: Vec<String> = Vec::new();
+            for x in xs { parts.push(dart_json_literal(x)?); }
+            Some(alloc::format!("[{}]", parts.join(",")))
+        }
+        Expr::Dict(kv) => {
+            if kv.len() % 2 != 0 { return None; }
+            let mut parts: Vec<String> = Vec::new();
+            let mut i = 0usize;
+            while i + 1 < kv.len() {
+                let k = match &kv[i].0 { Expr::Str(s) => s.clone(), _ => return None };
+                let mut ek = String::from("\"");
+                for c in k.chars() {
+                    match c { '"' => ek.push_str("\\\""), '\\' => ek.push_str("\\\\"), c => ek.push(c) }
+                }
+                ek.push('"');
+                let v = dart_json_literal(&kv[i].1)?;
+                parts.push(alloc::format!("{}:{}", ek, v));
+                i += 2;
+            }
+            Some(alloc::format!("{{{}}}", parts.join(",")))
+        }
+        _ => None,
+    }
+}
+
+/// Emit a Dart `dart:` library call (`sqrt`, `jsonEncode`, `Duration(...)`, `DateTime.utc(...)`,
+/// `RegExp(...)`, `Uri.parse(...)`, `Timer(...)`, `StreamController(...)`, `Completer(...)`,
+/// `Random(seed)`, `StringBuffer()`, `Queue()`, `HashSet()`, `List.unmodifiable(...)`, ...).
+/// Returns None when the call is not a Dart library call.
+fn emit_dart_call(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Expr]) -> Result<Option<u32>, String> {
+    use easy_lang_ir::{B, BinOp as BO, CollOp};
+    // ---- dart:math ----
+    if name == "pi" && args.is_empty() {
+        return Ok(Some(b.const_f64(3.141592653589793)));
+    }
+    if name == "e" && args.is_empty() {
+        return Ok(Some(b.const_f64(2.718281828459045)));
+    }
+    if name == "sqrt" && args.len() == 1 {
+        let x = match &args[0] { Expr::Str(s) if s == "pi" => b.const_f64(3.141592653589793), _ => {
+            let v = emit_expr(em, b, &args[0])?;
+            // Numeric argument: ints/floats are passed as raw values to the runtime helper,
+            // which coerces them to f64.
+            v
+        } };
+        return Ok(Some(b.builtin(B::FloatSqrt, &[x], Ty::F64)));
+    }
+    if matches!(name, "exp" | "log" | "sin" | "cos") && args.len() == 1 {
+        let v = emit_expr(em, b, &args[0])?;
+        let op = match name { "exp" => B::FloatExp, "log" => B::FloatLog, "sin" => B::FloatSin, _ => B::FloatCos };
+        return Ok(Some(b.builtin(op, &[v], Ty::F64)));
+    }
+    if name == "pow" && args.len() == 2 {
+        let a = emit_expr(em, b, &args[0])?;
+        let bv = emit_expr(em, b, &args[1])?;
+        return Ok(Some(b.builtin(B::DartPow, &[a, bv], Ty::I64)));
+    }
+    if name == "max" && args.len() == 2 {
+        // Dart num max: compare numerically (works for ints and floats); return the chosen
+        // argument unchanged.
+        let a = emit_expr(em, b, &args[0])?;
+        let bv = emit_expr(em, b, &args[1])?;
+        let cmp = b.bin(BO::Gt, a, bv);
+        let r = b.if_else_value(cmp, |_| Ok(a), |_| Ok(bv)).map_err(|e| alloc::format!("{}", e))?;
+        return Ok(Some(r));
+    }
+    if name == "min" && args.len() == 2 {
+        let a = emit_expr(em, b, &args[0])?;
+        let bv = emit_expr(em, b, &args[1])?;
+        let cmp = b.bin(BO::Lt, a, bv);
+        let r = b.if_else_value(cmp, |_| Ok(a), |_| Ok(bv)).map_err(|e| alloc::format!("{}", e))?;
+        return Ok(Some(r));
+    }
+    if name == "Random" {
+        // Random([seed]) -> state holder `[seed, initialized]`; nextInt/nextBool update the state.
+        em.dart_lib_used.set(true);
+        let seed = match args.first() {
+            Some(Expr::Call(n2, a2)) if n2 == "__named" && a2.len() == 2 => emit_expr(em, b, &a2[1])?,
+            Some(e) => emit_expr(em, b, e)?,
+            None => b.const_i64(0),
+        };
+        let r = b.call(helper_index(em, "__dart_random_new"), &[seed], Ty::I64);
+        return Ok(Some(r));
+    }
+    // ---- dart:convert ----
+    if name == "jsonEncode" && args.len() == 1 {
+        // Literal JSON structures encoded at compile time so Dart `null` (represented numerically
+        // at runtime) becomes JSON `null` rather than `0`.
+        if let Some(txt) = dart_json_literal(&args[0]) {
+            return Ok(Some(b.const_str(&txt)));
+        }
+        let v = emit_expr(em, b, &args[0])?;
+        return Ok(Some(b.builtin(B::JsonEncode, &[v], Ty::Str)));
+    }
+    if name == "jsonDecode" && args.len() == 1 {
+        let v = emit_expr(em, b, &args[0])?;
+        let val = b.builtin(B::JsonDecode, &[v], Ty::Unit);
+        // `jsonDecode(...)['k']` is the common access pattern; the runtime returns a Dict value.
+        return Ok(Some(val));
+    }
+    if name == "base64.encode" && args.len() == 1 {
+        let v = emit_expr(em, b, &args[0])?;
+        return Ok(Some(b.builtin(B::Base64Encode, &[v], Ty::Str)));
+    }
+    if name == "base64.decode" && args.len() == 1 {
+        let v = emit_expr(em, b, &args[0])?;
+        return Ok(Some(b.builtin(B::Base64Decode, &[v], Ty::Unit)));
+    }
+    // ---- time / duration / date ----
+    if name == "Duration" {
+        // Duration({days, hours, minutes, seconds, milliseconds, microseconds}) -> seconds*1e6 + ms*1000 + us... store in seconds and ms in a 2-slot list:
+        // `[inMicroseconds]` (all units converted).
+        let names = ["days", "hours", "minutes", "seconds", "milliseconds", "microseconds"];
+        let dflts = [0i64, 0, 0, 0, 0, 0];
+        let v = emit_dart_named_args(em, b, args, &names, &dflts)?;
+        let mut total = b.const_i64(0);
+        let mults = [86_400_000_000i64, 3_600_000_000, 60_000_000, 1_000_000, 1_000, 1];
+        for (k, m) in mults.iter().enumerate() {
+            let mk = b.const_i64(*m);
+            let term = b.bin(BO::Mul, v[k], mk);
+            total = b.bin(BO::Add, total, term);
+        }
+        // `[microseconds]` so `.inHours/.inMinutes/.inSeconds/...` (property access) can derive.
+        let r = b.coll_op(CollOp::NewList, &[total]);
+        return Ok(Some(r));
+    }
+    if name == "DateTime.utc" || name == "DateTime" || name.starts_with("__new_DateTime.utc") || name.starts_with("__new_DateTime") {
+        // Store `[year, month, day, hour, minute, second]`.
+        let names = ["year", "month", "day", "hour", "minute", "second"];
+        let dflts = [1970i64, 1, 1, 0, 0, 0];
+        let mut vals: Vec<u32> = Vec::new();
+        if name == "DateTime.utc" || name.starts_with("__new_DateTime.utc") {
+            let named = emit_dart_named_args(em, b, args, &names, &dflts)?;
+            vals = named;
+            // Positional args override named: collect positional args in order.
+            let mut pi = 0usize;
+            for a in args {
+                if matches!(a, Expr::Call(n2, a2) if n2 == "__named" && a2.len() == 2) { continue; }
+                if pi < vals.len() { vals[pi] = emit_expr(em, b, a)?; pi += 1; }
+            }
+        } else {
+            vals = emit_dart_named_args(em, b, args, &names, &dflts)?;
+            let mut pi = 0usize;
+            for a in args {
+                if matches!(a, Expr::Call(n2, a2) if n2 == "__named" && a2.len() == 2) { continue; }
+                if pi < vals.len() { vals[pi] = emit_expr(em, b, a)?; pi += 1; }
+            }
+        }
+        // stored as list [y, mo, d, h, mi, s, isoString]
+        let iso = b.builtin(B::DateIso8601, &vals, Ty::Str);
+        let mut items = vals;
+        items.push(iso);
+        return Ok(Some(b.coll_op(CollOp::NewList, &items)));
+    }
+    // ---- Uri / RegExp / StringBuffer / Queue / HashSet ----
+    if name == "Uri.parse" && args.len() == 1 {
+        let v = emit_expr(em, b, &args[0])?;
+        return Ok(Some(b.builtin(B::UriParse, &[v], Ty::Unit)));
+    }
+    if (name == "RegExp" || name.starts_with("__new_RegExp")) && args.len() == 1 {
+        // RegExp(pattern) -> list [pattern] (matched by the RegExp.* helpers).
+        let p = emit_expr(em, b, &args[0])?;
+        return Ok(Some(b.coll_op(CollOp::NewList, &[p])));
+    }
+    if name == "StringBuffer" || name.starts_with("__new_StringBuffer") {
+        return Ok(Some(b.const_str("")));
+    }
+    if matches!(name, "Queue" | "HashSet") || name.starts_with("__new_Queue") || name.starts_with("__new_HashSet") {
+        return Ok(Some(b.coll_op(CollOp::NewList, &[])));
+    }
+    if name == "List.unmodifiable" && args.len() == 1 {
+        let v = emit_expr(em, b, &args[0])?;
+        let empty = b.coll_op(CollOp::NewList, &[]);
+        return Ok(Some(b.coll_op(CollOp::Concat, &[empty, v])));
+    }
+    if name == "List.generate" && args.len() == 2 {
+        let n = emit_expr(em, b, &args[0])?;
+        let f = emit_expr(em, b, &args[1])?;
+        let out = b.coll_op(CollOp::NewList, &[]);
+        let zero = b.const_i64(0);
+        let one = b.const_i64(1);
+        b.define("__lg_i", zero);
+        b.define("__lg_out", out);
+        b.while_loop(
+            |bb| { let i = bb.load("__lg_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+            |bb| {
+                let i = bb.load("__lg_i").map_err(|e| alloc::format!("{}", e))?;
+                let v = bb.call_ind(f, i);
+                let cur = bb.load("__lg_out").map_err(|e| alloc::format!("{}", e))?;
+                let nxt = bb.builtin(B::Append, &[cur, v], Ty::Unit);
+                bb.define("__lg_out", nxt);
+                let i2 = bb.bin(BO::Add, i, one);
+                bb.define("__lg_i", i2);
+                Ok(())
+            },
+        ).map_err(|e| alloc::format!("{}", e))?;
+        return Ok(Some(b.load("__lg_out").map_err(|e| alloc::format!("{}", e))?));
+    }
+    // ---- dart:async ----
+    if name == "Timer" && args.len() == 2 {
+        // Timer(Duration(ms), callback): schedule the callback (microtask-like async callback);
+        // a `Timer.run(cb)` variant also handled via __named fallback below.
+        let cb = &args[1];
+        em.dart_lib_used.set(true);
+        // The callback runs asynchronously after the synchronous code (microtask).
+        let lam = match cb {
+            Expr::Lambda(_, _) => cb.clone(),
+            other => other.clone(),
+        };
+        let cbv = emit_expr(em, b, &lam)?;
+        // Dart timers are event-queue tasks: they run after all microtasks scheduled in the same
+        // synchronous block. Enqueue a microtask that enqueues the timer callback (two microtask
+        // hops), so `scheduleMicrotask` calls made after `Timer(...)` still run first.
+        let enq = b.make_closure(helper_index(em, "__dart_timer_enq"), &[cbv]);
+        b.schedule(enq);
+        let one = b.const_i64(1);
+        let z = b.const_i64(0);
+        return Ok(Some(b.coll_op(CollOp::NewList, &[one, z])));
+    }
+    if name == "StreamController" || name.starts_with("__new_StreamController") {
+        // StreamController<T>() -> object with `__listener` (closure) and `__done` (closure).
+        em.dart_lib_used.set(true);
+        let z = b.const_i64(0);
+        let obj = b.new_obj(&["__listener", "__done", "__closed"]);
+        b.obj_set(obj, "__listener", z);
+        b.obj_set(obj, "__done", z);
+        b.obj_set(obj, "__closed", z);
+        return Ok(Some(obj));
+    }
+    if name == "Completer" || name.starts_with("__new_Completer") {
+        // Completer<T>() -> promise box [state=2, value=0, reactions=[]]; `.complete(v)` settles.
+        em.dart_lib_used.set(true);
+        let two = b.const_i64(2);
+        let z = b.const_i64(0);
+        let rs = b.coll_op(CollOp::NewList, &[]);
+        return Ok(Some(b.coll_op(CollOp::NewList, &[two, z, rs])));
+    }
+    if name == "Stopwatch" && args.is_empty() {
+        let z = b.const_i64(0);
+        let obj = b.new_obj(&["__running"]);
+        b.obj_set(obj, "__running", z);
+        return Ok(Some(obj));
+    }
+    // ---- StringBuffer / convert static aliases (utf8/base64) ----
+    if name == "utf8.encode" && args.len() == 1 {
+        let v = emit_expr(em, b, &args[0])?;
+        return Ok(Some(b.builtin(B::Utf8Encode, &[v], Ty::Unit)));
+    }
+    if name == "utf8.decode" && args.len() == 1 {
+        let v = emit_expr(em, b, &args[0])?;
+        return Ok(Some(b.builtin(B::Utf8Decode, &[v], Ty::Str)));
+    }
+    Ok(None)
+}
+
+/// Emit a Dart `dart:` library method / property access on a known library receiver object.
+/// Returns None when the method is not a Dart library helper.
+fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, margs: &[Expr]) -> Result<Option<u32>, String> {
+    use easy_lang_ir::{B, BinOp as BO, CollOp};
+    // dart:convert singletons parsed as method receivers (`utf8.encode(...)`, `base64.encode(...)`).
+    if let Expr::Var(v) = recv {
+        if v == "utf8" && margs.len() == 1 {
+            let a = emit_expr(em, b, &margs[0])?;
+            return Ok(Some(match mname {
+                "encode" => b.builtin(B::Utf8Encode, &[a], Ty::Unit),
+                "decode" => b.builtin(B::Utf8Decode, &[a], Ty::Str),
+                _ => return Ok(None),
+            }));
+        }
+        if v == "base64" && margs.len() == 1 {
+            let a = emit_expr(em, b, &margs[0])?;
+            return Ok(Some(match mname {
+                "encode" => b.builtin(B::Base64Encode, &[a], Ty::Str),
+                "decode" => b.builtin(B::Base64Decode, &[a], Ty::Unit),
+                _ => return Ok(None),
+            }));
+        }
+    }
+    // HashSet (list-backed, unique elements): add dedups; length/contains work via List.
+    if let Expr::Var(v) = recv {
+        if em.dart_obj_vars.borrow().get(v).map(|c| c == "HashSet").unwrap_or(false) {
+            if mname == "add" && margs.len() == 1 {
+                let rv = emit_expr(em, b, recv)?;
+                let vv = emit_expr(em, b, &margs[0])?;
+                let has = b.builtin(B::Contains, &[rv, vv], Ty::Bool);
+                let out = b.if_else_value(has, |_| Ok(rv), |bb2| Ok(bb2.builtin(B::Append, &[rv, vv], Ty::Unit))).map_err(|e| alloc::format!("{}", e))?;
+                if let Expr::Var(vn) = recv { b.define(vn, out); }
+                return Ok(Some(out));
+            }
+            if mname == "contains" && margs.len() == 1 {
+                let rv = emit_expr(em, b, recv)?;
+                let vv = emit_expr(em, b, &margs[0])?;
+                return Ok(Some(b.builtin(B::Contains, &[rv, vv], Ty::Bool)));
+            }
+        }
+    }
+    // Receiver that is a variable with a known dart: library static type.
+    let recv_cls: Option<String> = match recv {
+        Expr::Var(v) => em.dart_obj_vars.borrow().get(v).cloned(),
+        Expr::Call(n, _) if n.starts_with("__new_") => Some(n["__new_".len()..].split('<').next().unwrap_or("").to_string()),
+        Expr::Call(n, _) if n == "Completer" || n == "StreamController" || n == "Random" || n == "StringBuffer" || n == "RegExp" || n == "Uri.parse" || n == "DateTime.utc" || n == "Duration" => {
+            Some(match n.as_str() {
+                "Completer" => "Completer", "StreamController" => "StreamController", "Random" => "Random",
+                "StringBuffer" => "StringBuffer", "RegExp" => "RegExp", "Uri.parse" => "Uri",
+                "DateTime.utc" => "DateTime", _ => "Duration",
+            }.to_string())
+        }
+        Expr::Field(a, f) if f == "stream" => {
+            // `c.stream.listen(...)` — receiver stream has the controller as its base.
+            if matches!(recv_cls_kind(em, a).as_deref(), Some("StreamController")) { Some(String::from("Stream")) } else { None }
+        }
+        Expr::Method(r, m, _) if m == "stream" => {
+            if matches!(recv_cls_kind(em, r).as_deref(), Some("StreamController")) { Some(String::from("Stream")) } else { None }
+        }
+        _ => None,
+    };
+    let cls = match recv_cls.as_deref() {
+        Some(c) => c.to_string(),
+        None => return Ok(None),
+    };
+    match cls.as_str() {
+        "Duration" => {
+            // Duration object is a list `[inMicroseconds]`.
+            if margs.is_empty() && matches!(mname, "inDays" | "inHours" | "inMinutes" | "inSeconds" | "inMilliseconds" | "inMicroseconds") {
+                let rv = emit_expr(em, b, recv)?;
+                let z = b.const_i64(0);
+                let us = b.coll_op(CollOp::ListGet, &[rv, z]);
+                let div = match mname {
+                    "inDays" => Some(86_400_000_000i64), "inHours" => Some(3_600_000_000), "inMinutes" => Some(60_000_000),
+                    "inSeconds" => Some(1_000_000), "inMilliseconds" => Some(1_000), _ => None,
+                };
+                return Ok(Some(match div { Some(d) => { let dv = b.const_i64(d); b.bin(BO::Div, us, dv) } None => us }));
+            }
+            return Ok(None);
+        }
+        "DateTime" => {
+            // [y, mo, d, h, mi, s, iso]
+            if margs.is_empty() {
+                let idx = match mname { "year" => Some(0i64), "month" => Some(1), "day" => Some(2), "hour" => Some(3), "minute" => Some(4), "second" => Some(5), "iso" => Some(6), _ => None };
+                if let Some(i) = idx {
+                    let rv = emit_expr(em, b, recv)?;
+                    if i == 6 { let k6 = b.const_i64(6); return Ok(Some(b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, k6]))); }
+                    let k = b.const_i64(i);
+                    return Ok(Some(b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, k])));
+                }
+            }
+            if mname == "toIso8601String" && margs.is_empty() {
+                let rv = emit_expr(em, b, recv)?;
+                let k = b.const_i64(6);
+                return Ok(Some(b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, k])));
+            }
+            return Ok(None);
+        }
+        "Uri" => {
+            // [scheme, host, port, path, queryParameters]
+            if margs.is_empty() {
+                let idx = match mname { "scheme" => Some(0i64), "host" => Some(1), "port" => Some(2), "path" => Some(3), "queryParameters" => Some(4), _ => None };
+                if let Some(i) = idx {
+                    let rv = emit_expr(em, b, recv)?;
+                    let k = b.const_i64(i);
+                    return Ok(Some(b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, k])));
+                }
+            }
+            return Ok(None);
+        }
+        "RegExp" => {
+            // RegExp value is `[pattern]`.
+            if margs.len() == 1 && matches!(mname, "hasMatch" | "firstMatch" | "allMatches") {
+                let rv = emit_expr(em, b, recv)?;
+                let z = b.const_i64(0);
+                let pat = b.coll_op(CollOp::ListGet, &[rv, z]);
+                let text = emit_expr(em, b, &margs[0])?;
+                return Ok(Some(match mname {
+                    "hasMatch" => b.builtin(B::RegexHasMatch, &[text, pat], Ty::Bool),
+                    "firstMatch" => {
+                        let m = b.builtin(B::RegexFirstMatch, &[text, pat], Ty::Unit);
+                        // A match object is a list `[group0]` (group(0) returns element 0).
+                        m
+                    }
+                    _ => b.builtin(B::RegexAllMatches, &[text, pat], Ty::Unit),
+                }));
+            }
+            if margs.len() == 1 && mname == "group" {
+                let rv = emit_expr(em, b, recv)?;
+                let z = b.const_i64(0);
+                return Ok(Some(b.coll_op(CollOp::ListGet, &[rv, z])));
+            }
+            return Ok(None);
+        }
+        "Random" => {
+            // state holder [s_lo, s_hi]
+            if margs.len() == 1 && mname == "nextInt" {
+                let rv = emit_expr(em, b, recv)?;
+                let mx = emit_expr(em, b, &margs[0])?;
+                em.dart_lib_used.set(true);
+                return Ok(Some(b.call(helper_index(em, "__dart_random_nextint"), &[rv, mx], Ty::I64)));
+            }
+            if margs.is_empty() && mname == "nextBool" {
+                let rv = emit_expr(em, b, recv)?;
+                em.dart_lib_used.set(true);
+                let two = b.const_i64(2);
+                let r = b.call(helper_index(em, "__dart_random_nextint"), &[rv, two], Ty::I64);
+                let z = b.const_i64(0);
+                return Ok(Some(b.bin(BO::Eq, r, z)));
+            }
+            return Ok(None);
+        }
+        "StringBuffer" => {
+            // Builder value is a string; write/writeln update the variable in place.
+            if matches!(mname, "write" | "writeAll" | "writeln") {
+                if let Expr::Var(v) = recv {
+                    let rv = b.load(v).map_err(|e| alloc::format!("{}", e))?;
+                    let mut expr = rv;
+                    for a in margs {
+                        let av = emit_expr(em, b, a)?;
+                        let sv = b.builtin(B::Str, &[av], Ty::Str);
+                        expr = b.bin(BO::Add, expr, sv);
+                    }
+                    if mname == "writeln" {
+                        let nl = b.const_str("\n");
+                        expr = b.bin(BO::Add, expr, nl);
+                    }
+                    b.define(v, expr);
+                    return Ok(Some(expr));
+                }
+                return Ok(None);
+            }
+            if mname == "toString" && margs.is_empty() {
+                return Ok(Some(emit_expr(em, b, recv)?));
+            }
+            return Ok(None);
+        }
+        "Completer" | "Future" => {
+            if mname == "complete" && margs.len() == 1 {
+                let rv = emit_expr(em, b, recv)?;
+                let v = emit_expr(em, b, &margs[0])?;
+                let st = b.const_i64(1);
+                let _ = b.call(helper_index(em, "__promise_settle"), &[rv, st, v], Ty::I64);
+                return Ok(Some(b.const_i64(0)));
+            }
+            if mname == "future" && margs.is_empty() {
+                return Ok(Some(emit_expr(em, b, recv)?));
+            }
+            if mname == "done" && margs.is_empty() {
+                return Ok(Some(emit_expr(em, b, recv)?));
+            }
+            return Ok(None);
+        }
+        "StreamController" => {
+            if mname == "add" && margs.len() == 1 {
+                // Dart's default StreamController delivers events asynchronously: enqueue a
+                // microtask that invokes the listener with the event value.
+                let rv = emit_expr(em, b, recv)?;
+                let v = emit_expr(em, b, &margs[0])?;
+                let l = b.obj_get(rv, "__listener");
+                let z = b.const_i64(0);
+                let not_null = b.bin(BO::Ne, l, z);
+                b.if_else(not_null, |bb| {
+                    let fv = bb.make_closure(helper_index(em, "__dart_stream_fire"), &[l, v]);
+                    bb.schedule(fv);
+                    Ok(())
+                }, |_| Ok(())).map_err(|e| alloc::format!("{}", e))?;
+                return Ok(Some(b.const_i64(0)));
+            }
+            if mname == "close" && margs.is_empty() {
+                let rv = emit_expr(em, b, recv)?;
+                let d = b.obj_get(rv, "__done");
+                let z = b.const_i64(0);
+                let not_null = b.bin(BO::Ne, d, z);
+                b.if_else(not_null, |bb| { let _ = bb.apply(d, &[]); Ok(()) }, |_| Ok(())).map_err(|e| alloc::format!("{}", e))?;
+                let one = b.const_i64(1);
+                b.obj_set(rv, "__closed", one);
+                return Ok(Some(b.const_i64(0)));
+            }
+            if mname == "stream" && margs.is_empty() {
+                return Ok(Some(emit_expr(em, b, recv)?));
+            }
+            return Ok(None);
+        }
+        "Stream" => {
+            if mname == "listen" && margs.len() == 1 {
+                // `c.stream.listen(cb)` — store the callback as `__listener` on the controller.
+                // The listener is always invoked with one argument; a zero-parameter block
+                // lambda `() { ... }` is wrapped in `(x) -> { ... }`.
+                let ctrl = match recv {
+                    Expr::Field(a, _) => (**a).clone(),
+                    Expr::Method(r, _, _) => (**r).clone(),
+                    other => other.clone(),
+                };
+                let cv = emit_expr(em, b, &ctrl)?;
+                let cb_expr = match &margs[0] {
+                    Expr::Lambda(ps, body) if ps.is_empty() => Expr::Lambda(alloc::vec![String::from("__ev")], body.clone()),
+                    other => other.clone(),
+                };
+                let cb = emit_expr(em, b, &cb_expr)?;
+                b.obj_set(cv, "__listener", cb);
+                // If the block callback's body contains an `await`-driven async op, it still runs
+                // synchronously here (demo subset).
+                let z = b.const_i64(0);
+                return Ok(Some(b.coll_op(CollOp::NewList, &[z])));
+            }
+            return Ok(None);
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Best-effort static dart: library type of an expression variable (used for method dispatch on
+/// `c.stream` etc.).
+fn recv_cls_kind(em: &Emitter, e: &Expr) -> Option<String> {
+    match e {
+        Expr::Var(v) => em.dart_obj_vars.borrow().get(v).cloned(),
+        _ => None,
+    }
+}
+
 fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
     Ok(match e {
         Expr::Int(n) => b.const_i64(*n),
@@ -6539,6 +7472,9 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
         Expr::Bool(v) => b.const_bool(*v),
         Expr::Str(s) => b.const_str(s),
         Expr::Var(n) => {
+            // Dart `dart:math` constants.
+            if em.dart && n == "pi" { return Ok(b.const_f64(3.141592653589793)); }
+            if em.dart && n == "e" && !em.fns.contains_key("e") { return Ok(b.const_f64(2.718281828459045)); }
             // Dart reified generics: inside a method of `class Box<T>` a reference to the class
             // type parameter (`"$T"`) reads the instance's runtime type-argument slot.
             if em.dart {
@@ -6605,6 +7541,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 if ls && !rs { rv = b.builtin(easy_lang_ir::B::Str, &[rv], Ty::Str); }
                 else if rs && !ls { lv = b.builtin(easy_lang_ir::B::Str, &[lv], Ty::Str); }
             }
+            // Dart `/` is always floating-point division (int / int -> double).
+            if em.dart && *op == BinOp::Div && !em.fns.contains_key("__dart_float_div") {
+                let lf = if b.ty_of(lv).is_float() { lv } else { b.builtin(easy_lang_ir::B::ToDouble, &[lv], Ty::F64) };
+                let rf = if b.ty_of(rv).is_float() { rv } else { b.builtin(easy_lang_ir::B::ToDouble, &[rv], Ty::F64) };
+                return Ok(b.bin(BinOp::Div, lf, rf));
+            }
             let res = b.bin(*op, lv, rv);
             // 32-bit `int` arithmetic: keep the result typed I32 (the backends narrow the op), so
             // overflow wraps at 32 bits without an extra TruncI32 instruction.
@@ -6646,6 +7588,18 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             b.load(&res_name).map_err(|e| alloc::format!("{}", e))?
         }
         Expr::Call(name, args) => {
+            // Dart truncating integer division `a ~/ b`.
+            if name == "__dart_int_div" && args.len() == 2 {
+                let a = emit_expr(em, b, &args[0])?;
+                let bb = emit_expr(em, b, &args[1])?;
+                return Ok(b.bin(BinOp::Div, a, bb));
+            }
+            // Dart `dart:` libraries: `dart:math`, `dart:convert`, `dart:collection`, time/date/
+            // duration/string-buffer/uri/regexp, async Timer/StreamController/Completer, plus
+            // String/List library helpers (`padLeft`, `reduce`, `fold`, `toStringAsFixed`, ...).
+            if em.dart {
+                if let Some(v) = emit_dart_call(em, b, name, args)? { return Ok(v); }
+            }
             // Dart `dart:mirrors` reflection: `reflect(obj)` -> InstanceMirror; `reflectClass(C)`
             // and `reflectType(...)` -> ClassMirror; `Symbol("x")` / `#x` -> symbol string.
             if em.dart {
@@ -9704,10 +10658,19 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[st, v, rs]));
                 }
                 if mname == "delayed" {
-                    let st = b.const_i64(1);
+                    // Pending box settled from a scheduled microtask (matching Future.delayed's
+                    // asynchronous completion).
+                    let st = b.const_i64(2);
                     let z = b.const_i64(0);
                     let rs = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
-                    return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[st, z, rs]));
+                    let bx = b.coll_op(easy_lang_ir::CollOp::NewList, &[st, z, rs]);
+                    b.define("__fd_box", bx);
+                    let settle = Expr::Lambda(Vec::new(), alloc::vec![
+                        Stmt::ExprStmt(Expr::Call(String::from("__promise_settle"), alloc::vec![Expr::Var(String::from("__fd_box")), Expr::Int(1), Expr::Int(0)])),
+                    ]);
+                    let fv = emit_expr(em, b, &settle)?;
+                    b.schedule(fv);
+                    return Ok(bx);
                 }
                 if mname == "wait" && margs.len() == 1 {
                     return Ok(b.const_i64(0));
@@ -9721,6 +10684,38 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 if is_lib_class(last) && b.load(cls).is_err() && em.var_types.borrow().get(cls).is_none() {
                     return emit_expr(em, b, &Expr::Call(alloc::format!("{}.{}", cls, mname), margs.to_vec()));
                 }
+            }
+            // Dart num/RegExp helpers that apply to arbitrary receiver expressions.
+            if em.dart {
+                match mname.as_str() {
+                    "toStringAsFixed" if margs.len() == 1 => {
+                        let rv = emit_expr(em, b, recv)?;
+                        let d = emit_expr(em, b, &margs[0])?;
+                        return Ok(b.builtin(easy_lang_ir::B::NumToStringAsFixed, &[rv, d], Ty::Str));
+                    }
+                    "round" | "floor" | "ceil" if margs.is_empty() => {
+                        let rv = emit_expr(em, b, recv)?;
+                        let op = match mname.as_str() { "floor" => easy_lang_ir::B::NumFloor, "ceil" => easy_lang_ir::B::NumCeil, _ => easy_lang_ir::B::NumRound };
+                        return Ok(b.builtin(op, &[rv], Ty::I64));
+                    }
+                    "toDouble" if margs.is_empty() => {
+                        let rv = emit_expr(em, b, recv)?;
+                        return Ok(b.builtin(easy_lang_ir::B::ToDouble, &[rv], Ty::F64));
+                    }
+                    "group" if margs.len() == 1 => {
+                        // Dart match object is `[group0]`.
+                        let rv = emit_expr(em, b, recv)?;
+                        let k = emit_expr(em, b, &margs[0])?;
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, k]));
+                    }
+                    _ => {}
+                }
+            }
+            // Dart `dart:` library methods (dart:math Random, dart:convert encoders, DateTime,
+            // Duration, StringBuffer, Uri, RegExp, StreamController/Stream/Subscription,
+            // Completer/Future, List/Map/Set helpers, Queue, HashSet, Iterable HOFs).
+            if em.dart {
+                if let Some(v) = emit_dart_method(em, b, recv, mname, margs)? { return Ok(v); }
             }
             // User class receiver: resolve methods on the class chain FIRST (a user method may
             // legitimately share a name with a container builtin, e.g. `class X { int get() }`).
@@ -10101,6 +11096,89 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 return emit_expr(em, b, a);
             }
             let av = emit_expr(em, b, a)?;
+            // Dart `Completer.future` (promise box is the completer itself).
+            if em.dart && fname == "future" {
+                if let Expr::Var(v) = &**a {
+                    if em.dart_obj_vars.borrow().get(v).map(|c| c == "Completer").unwrap_or(false) {
+                        return emit_expr(em, b, a);
+                    }
+                }
+            }
+            // Dart `Duration`/`DateTime`/`Uri`/`Stopwatch` properties on direct constructor calls.
+            if em.dart {
+                let direct = match &**a {
+                    Expr::Call(n, _) if n == "Duration" || n == "DateTime.utc" || n == "DateTime" || n == "Uri.parse" || n == "Stopwatch" => Some(n.as_str()),
+                    _ => None,
+                };
+                if let Some(n) = direct {
+                    if n == "Duration" {
+                        if let Some(div) = match fname.as_str() {
+                            "inDays" => Some(86_400_000_000i64), "inHours" => Some(3_600_000_000), "inMinutes" => Some(60_000_000),
+                            "inSeconds" => Some(1_000_000), "inMilliseconds" => Some(1_000), "inMicroseconds" => Some(1), _ => None,
+                        } {
+                            let base = emit_expr(em, b, a)?;
+                            let z = b.const_i64(0);
+                            let us = b.coll_op(easy_lang_ir::CollOp::ListGet, &[base, z]);
+                            let dv = b.const_i64(div);
+                            return Ok(b.bin(BinOp::Div, us, dv));
+                        }
+                    }
+                    if n.starts_with("DateTime") {
+                        if let Some(i) = match fname.as_str() { "year" => Some(0i64), "month" => Some(1), "day" => Some(2), "hour" => Some(3), "minute" => Some(4), "second" => Some(5), _ => None } {
+                            let base = emit_expr(em, b, a)?;
+                            let k = b.const_i64(i);
+                            return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[base, k]));
+                        }
+                    }
+                    if n == "Uri.parse" {
+                        if let Some(i) = match fname.as_str() { "scheme" => Some(0i64), "host" => Some(1), "port" => Some(2), "path" => Some(3), "queryParameters" => Some(4), _ => None } {
+                            let base = emit_expr(em, b, a)?;
+                            let k = b.const_i64(i);
+                            return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[base, k]));
+                        }
+                    }
+                }
+                if let Expr::Var(v) = &**a {
+                    if em.dart_obj_vars.borrow().get(v).map(|c| c == "Duration").unwrap_or(false) {
+                        if let Some(div) = match fname.as_str() {
+                            "inDays" => Some(86_400_000_000i64), "inHours" => Some(3_600_000_000), "inMinutes" => Some(60_000_000),
+                            "inSeconds" => Some(1_000_000), "inMilliseconds" => Some(1_000), "inMicroseconds" => Some(1), _ => None,
+                        } {
+                            let base = emit_expr(em, b, a)?;
+                            let z = b.const_i64(0);
+                            let us = b.coll_op(easy_lang_ir::CollOp::ListGet, &[base, z]);
+                            let dv = b.const_i64(div);
+                            return Ok(b.bin(BinOp::Div, us, dv));
+                        }
+                    }
+                    if em.dart_obj_vars.borrow().get(v).map(|c| c == "DateTime").unwrap_or(false) {
+                        if let Some(i) = match fname.as_str() { "year" => Some(0i64), "month" => Some(1), "day" => Some(2), "hour" => Some(3), "minute" => Some(4), "second" => Some(5), _ => None } {
+                            let base = emit_expr(em, b, a)?;
+                            let k = b.const_i64(i);
+                            return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[base, k]));
+                        }
+                    }
+                    if em.dart_obj_vars.borrow().get(v).map(|c| c == "Uri").unwrap_or(false) {
+                        if let Some(i) = match fname.as_str() { "scheme" => Some(0i64), "host" => Some(1), "port" => Some(2), "path" => Some(3), "queryParameters" => Some(4), _ => None } {
+                            let base = emit_expr(em, b, a)?;
+                            let k = b.const_i64(i);
+                            return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[base, k]));
+                        }
+                    }
+                    if em.dart_obj_vars.borrow().get(v).map(|c| c == "Stopwatch").unwrap_or(false) && fname == "isRunning" {
+                        let base = emit_expr(em, b, a)?;
+                        return Ok(b.obj_get(base, "__running"));
+                    }
+                }
+            }
+            // Dart `int.isEven` / `isOdd` properties.
+            if em.dart && matches!(fname.as_str(), "isEven" | "isOdd") {
+                let two = b.const_i64(2);
+                let r = b.bin(BinOp::Mod, av, two);
+                let z = b.const_i64(0);
+                let is_even = b.bin(BinOp::Eq, r, z);
+                return Ok(if fname == "isEven" { is_even } else { b.not(is_even) });
+            }
             // Collection length as a property: `xs.Count` / `xs.Length` / `xs.size` -> Len.
             if matches!(fname.as_str(), "Count" | "count" | "Length" | "length" | "size") {
                 return Ok(b.coll_op(easy_lang_ir::CollOp::Len, &[av]));

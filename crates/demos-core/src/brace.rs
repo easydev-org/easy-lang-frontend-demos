@@ -155,6 +155,19 @@ fn tokenize_with(src: &str, interp: bool) -> Result<Vec<Tk>, String> {
             out.extend(parts);
             continue;
         }
+        // Dart raw strings `r'...'` / `r"..."`: no escape processing.
+        if c == b'r' && i + 1 < b.len() && (b[i + 1] == b'\'' || b[i + 1] == b'"') {
+            let quote = b[i + 1];
+            i += 2;
+            let mut st = String::new();
+            while i < b.len() && b[i] != quote {
+                st.push(b[i] as char);
+                i += 1;
+            }
+            i += 1;
+            out.push(Tk::Str(st));
+            continue;
+        }
         if c.is_ascii_alphabetic() || c == b'_' || c == b'$' {
             let s = i;
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$') { i += 1; }
@@ -304,6 +317,7 @@ fn tokenize_with(src: &str, interp: bool) -> Result<Vec<Tk>, String> {
                 b"++" => Some("++"), b"--" => Some("--"), b"*=" => Some("*="), b"/=" => Some("/="),
                 b"->" => Some("->"), b"=>" => Some("=>"), b"<-" => Some("<-"), b"::" => Some("::"), b".." => Some(".."),
                 b":=" => Some(":="), b"?." => Some("?."), b"?:" => Some("?:"), b"??" => Some("??"), b"!!" => Some("!!"),
+                b"~/" => Some("~/"),
                 _ => None,
             }
         } else { None };
@@ -3569,9 +3583,14 @@ impl P {
     fn mul(&mut self) -> Result<Expr, String> {
         let mut l = self.unary()?;
         loop {
-            let op = if self.at_op("*") { BinOp::Mul } else if self.at_op("/") { BinOp::Div }
+            let is_int_div = self.at_op("~/");
+            let op = if self.at_op("*") { BinOp::Mul } else if self.at_op("/") || self.at_op("~/") { BinOp::Div }
                 else if self.at_op("%") { BinOp::Mod } else { break };
-            self.i += 1; let r = self.unary()?; l = Expr::Bin(op, Box::new(l), Box::new(r));
+            self.i += 1; let r = self.unary()?;
+            l = if is_int_div {
+                // Dart truncating integer division `~/`.
+                Expr::Call(alloc::string::String::from("__dart_int_div"), alloc::vec![l, r])
+            } else { Expr::Bin(op, Box::new(l), Box::new(r)) };
         }
         Ok(l)
     }
@@ -3621,6 +3640,11 @@ impl P {
         loop {
             if self.at_op("!!") && self.syn.kotlin {
                 // Kotlin non-null assertion `s!!` — no-op in the demo subset.
+                self.i += 1;
+                continue;
+            }
+            if self.at_op("!") && self.syn.dart {
+                // Dart non-null assertion `expr!` — identity in the demo subset.
                 self.i += 1;
                 continue;
             }
@@ -3817,6 +3841,22 @@ impl P {
                     e = Expr::Method(Box::new(e), f, alloc::vec![lam]);
                     continue;
                 }
+                // Dart generic method call `xs.fold<int>(init, f)`: skip the `<...>` type args.
+                if self.syn.dart && !self.at_op("(") && self.at_op("<") {
+                    let save_t = self.i;
+                    let mut depth = 0i32;
+                    let mut j = self.i;
+                    while j < self.t.len() {
+                        match &self.t[j] {
+                            Tk::Op("<") => depth += 1,
+                            Tk::Op(">") => { depth -= 1; if depth == 0 { j += 1; break; } }
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    if depth == 0 && matches!(self.t.get(j), Some(Tk::Op(o)) if *o == "(") { self.i = j; }
+                    else { self.i = save_t; }
+                }
                 if self.at_op("(") {
                     // A dotted print builtin, e.g. `console.log` or `System.out.println`: the
                     // receiver path joined with this method name matches the syntax's print name.
@@ -3843,7 +3883,7 @@ impl P {
                         let lam = self.primary()?;
                         args.push(lam);
                     }
-                    let is_lib = matches!(recv_path.as_str(), "Math" | "System.Math" | "Integer" | "Long" | "Int32" | "Console" | "String"
+                    let is_lib = (self.syn.dart && matches!(recv_path.as_str(), "DateTime" | "Uri" | "RegExp" | "List")) || matches!(recv_path.as_str(), "Math" | "System.Math" | "Integer" | "Long" | "Int32" | "Console" | "String"
                         | "Arrays" | "Collections" | "Objects" | "Character" | "Boolean" | "Double" | "Float" | "Short" | "Byte" | "System"
                         | "int" | "long" | "double" | "float" | "bool" | "string" | "char" | "decimal"
                         | "JSON" | "Object" | "Array" | "Number" | "Date" | "RegExp" | "Promise" | "Task" | "Thread");
@@ -4311,6 +4351,9 @@ impl P {
                         // `Ty<...>()` — empty generic construction
                         if matches!(w.as_str(), "ArrayList"|"List"|"LinkedList"|"Vector"|"MutableList"|"Array") {
                             return Ok(Expr::List(Vec::new()));
+                        }
+                        if self.syn.dart && matches!(w.as_str(), "Queue" | "HashSet") {
+                            return Ok(Expr::Call(alloc::format!("__new_{}", w), Vec::new()));
                         }
                         return Ok(Expr::Call(alloc::format!("__new_{}", w), Vec::new()));
                     }

@@ -6,6 +6,11 @@
 //! Dart reified generics (`class Box<T>`, `T id<T>(T x)`, `x is Box<int>`, `runtimeType` with
 //! type arguments, `$T` interpolation) are monomorphized per type argument with the concrete type
 //! arguments stored on instances as runtime metadata.
+//! `dart:` library coverage: `dart:math` (`sqrt`/`exp`/`log`/`sin`/`cos`/`pow`/`max`/`min`/`pi`/`e`,
+//! seeded `Random` matching the Dart VM PRNG), `dart:convert` (`jsonEncode`/`jsonDecode`,
+//! `utf8.encode`/`decode`, `base64.encode`/`decode`), `dart:collection` (`Queue`, `HashSet`,
+//! `List.unmodifiable`), `Duration`, `DateTime.utc`, `StringBuffer`, `Uri.parse`, `RegExp`, and
+//! `dart:async` (`Timer`, `StreamController`, `Completer`).
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
 use alloc::vec::Vec;
