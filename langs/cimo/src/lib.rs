@@ -10,11 +10,17 @@
 //!     comparison, `print(x)`, `return`.
 //!   - C++: `struct`/`class` with fields + methods; `template<typename T> T f(T a) {...}` and
 //!     explicit instantiation calls `f<i64>(...)` (mangled + emitted by demos-core).
+//!   - C++ compile-time template metaprogramming (cimo-local pre-pass, no shared-IR change):
+//!     value template parameters (`template<int N>` / `template<bool B>`), recursive class and
+//!     function template instantiation with `static const` members, `if constexpr`, `sizeof`,
+//!     `static_assert`, `constexpr` functions, and SFINAE overload selection via
+//!     `enable_if<...>::type` return types with trait partial specializations.
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use alloc::collections::BTreeMap;
 use demos_core::{Ast, Expr, Func, MemoryModel, Stmt, StructDecl};
 use easy_lang_ir::{BinOp, Ty};
 use easy_lang_sdk::{easy_lang_plugin, Plugin};
@@ -175,7 +181,15 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
         }).collect::<Vec<_>>().join("\n")
     };
     let toks = tokenize(&cleaned)?;
-    let mut p = P { t: toks, i: 0, cur_fields: Vec::new(), cur_locals: Vec::new(), enums: Vec::new() };
+    let mut p = P { t: toks, i: 0, cur_fields: Vec::new(), cur_locals: Vec::new(), enums: Vec::new(),
+        class_params: alloc::collections::BTreeMap::new(), func_params: alloc::collections::BTreeMap::new(),
+        meta_classes: Vec::new(), meta_funcs: Vec::new(), meta_func_specs: Vec::new(), meta_consts: alloc::collections::BTreeMap::new(),
+        meta_cache: alloc::collections::BTreeMap::new(), generated_structs: Vec::new(), generated_funcs: Vec::new(),
+        concrete_funcs: alloc::collections::BTreeSet::new(), decl_params: Vec::new(), cur_consts: Vec::new(),
+        last_was_meta: false, in_template: false, inst_depth: 0, last_pattern: None, known_templates: Vec::new(), last_func_spec: None,
+        generated_consts: alloc::collections::BTreeMap::new(), generated_aliases: alloc::collections::BTreeMap::new(),
+        meta_env_cache: alloc::collections::BTreeMap::new(), instantiating: alloc::collections::BTreeSet::new(),
+        const_funcs: alloc::collections::BTreeMap::new(), cur_aliases: Vec::new(), meta_type_args: alloc::collections::BTreeMap::new(), meta_func_headers: alloc::collections::BTreeMap::new(), last_error: None, local_var_types: BTreeMap::new() };
     let mut ast = Ast::new().with_memory(MemoryModel::Arc); // C++ objects => ARC
     while !matches!(p.peek(), Tk::Eof) {
         // `using namespace std;` / `using std::cout;`
@@ -215,51 +229,152 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
             if p.at_op(";") { p.i += 1; }
             continue;
         }
-        // Class full specialization `template<> class Box<int> { ... }`: parse the generic body
-        // and register it under the generic name (methods are dispatchable by static receiver
-        // type; first-declared concrete class of a name wins). Partial class specialization in
-        // this subset is handled by the generic class body when type args are erased.
-        if p.at_kw("template") && matches!(p.peek_n(1), Tk::Op("<")) && matches!(p.peek_n(2), Tk::Op(">")) {
-            let mut j = p.i + 3;
-            if matches!(p.t.get(j), Some(Tk::Id(w)) if w == "class" || w == "struct") {
-                p.i = j;
-                let sd = p.parse_struct()?;
-                ast.structs.push(sd);
-                continue;
-            }
-        }
-        if p.at_kw("struct") || p.at_kw("class") { ast.structs.push(p.parse_struct()?); }
-        else if p.at_kw("template") {
-            // `template<typename T> class Box { ... }` vs `template<typename T> T f(T a)`.
-            let mut j = p.i + 1;
-            let mut depth = 0i32;
-            while j < p.t.len() {
-                match &p.t[j] {
-                    Tk::Op("<") => depth += 1,
-                    Tk::Op(">") => { depth -= 1; if depth == 0 { j += 1; break; } }
-                    _ => {}
+        // `const int N = expr;` / `constexpr int N = expr;` — compile-time constants used by
+        // template arguments and `if constexpr`.
+        if p.at_kw("const") || p.at_kw("constexpr") {
+            let save = p.i;
+            p.i += 1;
+            if matches!(p.peek(), Tk::Id(w) if matches!(w.as_str(), "int" | "long" | "size_t" | "bool" | "const" | "constexpr" | "unsigned")) {
+                while matches!(p.peek(), Tk::Id(w) if matches!(w.as_str(), "int" | "long" | "size_t" | "bool" | "const" | "constexpr" | "unsigned")) { p.i += 1; }
+                if let Ok(name) = p.ident() {
+                    if p.at_op("=") {
+                        p.i += 1;
+                        let start = p.i;
+                        // collect tokens up to the terminating ';' at depth 0
+                        let mut depth = 0i32;
+                        while !matches!(p.peek(), Tk::Eof) {
+                            if p.at_op("(") || p.at_op("{") || p.at_op("[") { depth += 1; }
+                            else if p.at_op(")") || p.at_op("}") || p.at_op("]") { depth -= 1; }
+                            else if p.at_op(";") && depth == 0 { break; }
+                            p.i += 1;
+                        }
+                        let expr_toks: Vec<Tk> = p.t[start..p.i].to_vec();
+                        p.eat_op(";")?;
+                        let v = p.eval_meta_const_expr(&expr_toks, &MetaEnv::new()).unwrap_or(0);
+                        p.meta_consts.insert(name.clone(), alloc::vec![(String::from("__lit"), expr_toks.clone())]);
+                        p.cur_consts.push((name.clone(), expr_toks));
+                        let _ = v;
+                        continue;
+                    }
                 }
-                j += 1;
             }
-            // Collect template parameter names before parsing the class.
-            let mut tps: Vec<String> = Vec::new();
-            if p.at_op("<") {
-                let mut k = p.i + 1;
-                while k < j.saturating_sub(1) {
-                    if let Tk::Id(w) = &p.t[k] {
-                        if matches!(w.as_str(), "typename" | "class" | "int" | "size_t" | "long" | "bool") {
-                            if let Some(Tk::Id(n)) = p.t.get(k + 1) { tps.push(n.clone()); k += 2; continue; }
+            p.i = save;
+        }
+        if p.at_kw("template") {
+            let tstart = p.i;
+            p.i += 1;
+            let is_spec = p.at_op("<") && matches!(p.peek_n(1), Tk::Op(">"));
+            let params: Vec<TParam> = if is_spec { p.i += 2; Vec::new() } else { p.parse_tparam_list()? };
+            let is_meta = params.iter().any(|t| t.kind != TPKind::Type);
+            // Class template (generic, partial, or explicit specialization) vs function template.
+            let j = p.i;
+            let is_class = matches!(p.t.get(j), Some(Tk::Id(w)) if w == "class" || w == "struct");
+            if is_class {
+                p.cur_consts.clear();
+                p.cur_aliases.clear();
+                let prev_decl = core::mem::replace(&mut p.decl_params, params.clone());
+                let sd = p.parse_struct()?;
+                p.decl_params = prev_decl;
+                // Recover the declared template arguments/pattern stored by parse_struct.
+                let (base, pattern) = p.take_struct_pattern(&sd);
+                // Every class template is recorded in the compile-time table (so traits like
+                // `is_same<T,int>` resolve in constant/SFINAE contexts); type-only ones also keep
+                // the legacy demos-core monomorphization path (unless they are specializations of
+                // a value-parameter template such as `enable_if<true, T>`).
+                {
+                    let consts = core::mem::take(&mut p.cur_consts);
+                    let aliases = core::mem::take(&mut p.cur_aliases);
+                    let mc = MetaClass { base: base.clone(), params: params.clone(), pattern, sd: sd.clone(), consts, aliases };
+                    p.meta_classes.push(mc);
+                    if is_meta {
+                        p.class_params.insert(base.clone(), params.clone());
+                        p.known_templates.push(base.clone());
+                    }
+                }
+                if !is_meta && params.iter().all(|t| t.kind == TPKind::Type) && !p.class_params.contains_key(&base) {
+                    // Type-only class templates stay on the demos-core path.
+                    let mut sd2 = sd;
+                    if sd2.tparams.is_empty() { sd2.tparams = params.iter().map(|t| t.name.clone()).collect(); }
+                    ast.structs.push(sd2);
+                }
+                let _ = tstart; let _ = &p.known_templates;
+            } else {
+                // `template<> int fact<0>()`: a full specialization whose base is a value template.
+                let mut is_meta_eff = is_meta || p.header_uses_meta();
+                if is_spec && !is_meta_eff {
+                    if let Some(nm) = p.peek_after_return_type_name() {
+                        if p.func_params.get(&nm).map(|ps| ps.iter().any(|t| t.kind != TPKind::Type)).unwrap_or(false) {
+                            is_meta_eff = true;
                         }
                     }
-                    k += 1;
+                }
+                if is_meta_eff && is_spec {
+                    if let Some(nm) = p.peek_after_return_type_name() {
+                        if p.func_params.get(&nm).map(|ps| ps.iter().any(|t| t.kind != TPKind::Type)).unwrap_or(false) {
+                            is_meta_eff = true;
+                        }
+                    }
+                }
+                // mark: pass meta_base=true when meta, so spec path also uses the meta header parser
+                let meta_base_arg = is_meta_eff;
+                let tps: Vec<String> = params.iter().map(|t| t.name.clone()).collect();
+                let f = p.parse_template_func_with(params, is_spec, meta_base_arg)?;
+                if is_meta_eff && !is_spec {
+                    p.known_templates.push(f.name.clone());
+                    // meta functions are not emitted from demos-core; calls are instantiated.
+                } else if is_spec {
+                    if !is_meta_eff {
+                        p.concrete_funcs.insert(f.name.clone());
+                        ast.funcs.push(f);
+                    }
+                } else if is_meta_eff {
+                    // recorded by parse_meta_func_body
+                } else {
+                    // Type-only function template: record parameters for the mono pipeline.
+                    p.func_params.insert(f.name.clone(), tps.iter().map(|n| TParam { name: n.clone(), kind: TPKind::Type }).collect());
+                    ast.funcs.push(f);
                 }
             }
-            if matches!(p.t.get(j), Some(Tk::Id(w)) if w == "class" || w == "struct") {
-                p.i = j;
-                let mut sd = p.parse_struct()?;
-                if sd.tparams.is_empty() { sd.tparams = tps; }
-                ast.structs.push(sd);
-            } else { let f = p.parse_template_func()?; ast.funcs.push(f); }
+            continue;
+        }
+        // Top-level `static_assert(cond, "msg");` — compile-time check.
+        if p.at_kw("static_assert") {
+            p.i += 1;
+            let _ = p.eat_op("(");
+            let start = p.i;
+            let mut depth = 0i32;
+            while !matches!(p.peek(), Tk::Eof) {
+                if p.at_op("(") { depth += 1; }
+                else if p.at_op(")") { if depth == 0 { break; } depth -= 1; }
+                p.i += 1;
+            }
+            let toks = p.t[start..p.i].to_vec();
+            let _ = p.eat_op(")");
+            let _ = p.eat_op(";");
+            p.meta_consts.insert(alloc::format!("__sa_{}", p.i), alloc::vec![(String::from("__assert"), toks)]);
+            continue;
+        }
+        if p.at_kw("struct") || p.at_kw("class") {
+            p.cur_consts.clear();
+            p.cur_aliases.clear();
+            let sd = p.parse_struct()?;
+            let consts = core::mem::take(&mut p.cur_consts);
+            if !consts.is_empty() && !sd.name.contains('<') {
+                let aliases = core::mem::take(&mut p.cur_aliases);
+                p.meta_classes.push(MetaClass { base: sd.name.clone(), params: Vec::new(), pattern: Vec::new(), sd: sd.clone(), consts, aliases });
+            }
+            ast.structs.push(sd);
+            // A plain class may be used as a template argument (`enable_if<true, int>`): register
+            // it in the meta class table too (an explicit specialization often follows later and
+            // outranks it by specificity).
+            if !p.in_template {
+                // after `sd` is moved into `ast.structs`, read it back by name
+                if let Some(last) = ast.structs.last() {
+                    if !last.name.contains('<') && !p.meta_classes.iter().any(|mc| mc.base == last.name && mc.params.is_empty()) {
+                        p.meta_classes.push(MetaClass { base: last.name.clone(), params: Vec::new(), pattern: Vec::new(), sd: last.clone(), consts: Vec::new(), aliases: Vec::new() });
+                    }
+                }
+            }
         }
         else if p.at_kw("extern") {
             // `extern int name(int a, int b) from "ext/<target>/...";`
@@ -289,6 +404,7 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
             ast.funcs.push(f);
         }
     }
+    p.instantiate_meta_program(&mut ast)?;
     Ok(ast)
 }
 
@@ -352,7 +468,7 @@ fn tokenize(src: &str) -> Result<Vec<Tk>, String> {
             match &b[i..i + 2] {
                 b"==" => Some("=="), b"!=" => Some("!="), b"<=" => Some("<="), b">=" => Some(">="),
                 b"&&" => Some("&&"), b"||" => Some("||"), b"+=" => Some("+="), b"-=" => Some("-="),
-                b"->" => Some("->"), b"<<" => Some("<<"), b">>" => Some(">>"), b"::" => Some("::"),
+                b"->" => Some("->"), b"<<" => Some("<<"), b"::" => Some("::"),
                 b"++" => Some("++"), b"--" => Some("--"), b"*=" => Some("*="), b"/=" => Some("/="),
                 _ => None,
             }
@@ -383,7 +499,752 @@ fn is_c_keyword(w: &str) -> bool {
     matches!(w, "int"|"let"|"const"|"auto"|"var"|"float"|"double"|"bool"|"void"|"if"|"else"|"while"|"for"|"return"|"print"|"new"|"this"|"true"|"false"|"struct"|"class"|"template"|"std"|"using"|"namespace"|"switch"|"case"|"default"|"break"|"continue"|"cout"|"printf"|"sizeof")
 }
 
-struct P { t: Vec<Tk>, i: usize, cur_fields: Vec<String>, cur_locals: Vec<String>, enums: Vec<(String, i64)> }
+#[derive(Clone, Copy, PartialEq)]
+enum TPKind { Type, Int, Bool }
+
+#[derive(Clone)]
+struct TParam { name: String, kind: TPKind }
+
+#[derive(Clone)]
+enum ArgVal { Val(i64), Ty(String) }
+
+#[derive(Clone)]
+enum Pat { AnyType(String), PtrType(String), ExactType(String), AnyVal(String), ExactVal(i64), BoolVal(String), ExprPat(Vec<Tk>) }
+
+#[derive(Clone, Debug)]
+enum TArg { Val(i64), Type(String) }
+
+impl TArg {
+    fn key(&self) -> String {
+        match self { TArg::Val(v) => alloc::format!("{}", v), TArg::Type(t) => t.clone() }
+    }
+}
+
+#[derive(Clone)]
+struct MetaClass {
+    base: String,
+    params: Vec<TParam>,
+    pattern: Vec<Pat>,
+    sd: StructDecl,
+    consts: Vec<(String, Vec<Tk>)>,
+    aliases: Vec<(String, Vec<Tk>)>,
+}
+
+#[derive(Clone)]
+struct MetaFunc {
+    func: Func,
+    params: Vec<TParam>,
+    pattern: Vec<Pat>,
+    header: MetaHeader,
+}
+
+#[derive(Clone)]
+struct MetaHeader {
+    ret: Vec<Tk>,
+    ret_ptr: bool,
+    params: Vec<(Vec<Tk>, String)>,
+}
+
+#[derive(Clone)]
+struct MetaEnv {
+    vals: alloc::collections::BTreeMap<String, i64>,
+    types: alloc::collections::BTreeMap<String, String>,
+    bools: alloc::collections::BTreeSet<String>,
+}
+
+impl MetaEnv {
+    fn new() -> Self { MetaEnv { vals: alloc::collections::BTreeMap::new(), types: alloc::collections::BTreeMap::new(), bools: alloc::collections::BTreeSet::new() } }
+}
+
+fn tokens_text(toks: &[Tk]) -> String {
+    let mut out = String::new();
+    let mut prev_alnum = false;
+    for tk in toks {
+        let cur_alnum = matches!(tk, Tk::Id(_) | Tk::Num(_));
+        if prev_alnum && cur_alnum { out.push(' '); }
+        match tk {
+            Tk::Id(w) => out.push_str(w),
+            Tk::Num(n) => out.push_str(&alloc::format!("{}", n)),
+            Tk::Str(x) => { if let Some(f) = x.strip_prefix("#f") { out.push_str(f); } else if let Some(c) = x.strip_prefix("#c") { let code = c.split('\u{1}').next().unwrap_or("0"); out.push_str(code); } else { out.push('"'); out.push_str(x); out.push('"'); } }
+            Tk::Op(o) => out.push_str(o),
+            Tk::Eof => {}
+        }
+        prev_alnum = cur_alnum;
+    }
+    out
+}
+
+fn norm_meta_type(t: &str) -> String {
+    let t = t.trim();
+    if let Some(stem) = t.strip_suffix('*') {
+        return alloc::format!("{}*", norm_meta_type(stem));
+    }
+    match t {
+        "int" | "long" | "i64" | "size_t" | "unsigned" | "unsigned int" | "unsigned long" | "char" | "short" => String::from("int"),
+        "string" | "String" | "str" | "std::string" => String::from("string"),
+        "double" | "float" | "f64" => String::from("double"),
+        "bool" => String::from("bool"),
+        "void" => String::from("void"),
+        other => String::from(other),
+    }
+}
+
+fn parse_pat_tokens(toks: &[Tk], decl: &[TParam]) -> Pat {
+    let mut tk: &[Tk] = toks;
+    while matches!(tk.first(), Some(Tk::Id(w)) if w == "typename" || w == "class" || w == "const") { tk = &tk[1..]; }
+    if tk.len() == 2 && matches!(tk[0], Tk::Id(_)) && matches!(tk[1], Tk::Op("*") | Tk::Op("&")) {
+        if let Tk::Id(n) = &tk[0] {
+            if decl.iter().any(|t| &t.name == n) { return Pat::PtrType(n.clone()); }
+            return Pat::ExactType(alloc::format!("{}*", norm_meta_type(n)));
+        }
+    }
+    if tk.len() == 1 {
+        match &tk[0] {
+            Tk::Num(n) => return Pat::ExactVal(*n),
+            Tk::Id(w) if w == "true" => return Pat::ExactVal(1),
+            Tk::Id(w) if w == "false" => return Pat::ExactVal(0),
+            Tk::Id(w) => {
+                if let Some(tp) = decl.iter().find(|t| &t.name == w) {
+                    return match tp.kind {
+                        TPKind::Type => Pat::AnyType(w.clone()),
+                        TPKind::Int => Pat::AnyVal(w.clone()),
+                        TPKind::Bool => Pat::BoolVal(w.clone()),
+                    };
+                }
+                return Pat::ExactType(norm_meta_type(w));
+            }
+            Tk::Op("-") => {}
+            _ => {}
+        }
+    }
+    if tk.len() == 2 && matches!(tk[0], Tk::Op("-")) {
+        if let Tk::Num(n) = tk[1] { return Pat::ExactVal(-n); }
+    }
+    Pat::ExprPat(tk.to_vec())
+}
+
+fn pat_match(pat: &Pat, arg: &TArg, env: &mut MetaEnv) -> bool {
+    match pat {
+        Pat::AnyType(n) => { if let TArg::Type(t) = arg { if let Some(old) = env.types.get(n) { return old == t; } env.types.insert(n.clone(), t.clone()); true } else { false } }
+        Pat::PtrType(n) => { if let TArg::Type(t) = arg { if let Some(stem) = t.strip_suffix('*') { let s = String::from(stem); if let Some(old) = env.types.get(n) { return old == &s; } env.types.insert(n.clone(), s); true } else { false } } else { false } }
+        Pat::ExactType(t) => matches!(arg, TArg::Type(a) if a == t),
+        Pat::AnyVal(n) => { if let TArg::Val(v) = arg { if let Some(old) = env.vals.get(n) { return old == v; } env.vals.insert(n.clone(), *v); true } else { false } }
+        Pat::BoolVal(n) => { if let TArg::Val(v) = arg { if let Some(old) = env.vals.get(n) { return old == v; } env.vals.insert(n.clone(), *v); if *v != 0 { env.bools.insert(n.clone()); } true } else { false } }
+        Pat::ExactVal(v) => matches!(arg, TArg::Val(a) if a == v),
+        Pat::ExprPat(toks) => match arg {
+            TArg::Val(v) => eval_const_tokens_plain(toks, env).map(|x| x == *v).unwrap_or(false),
+            _ => false,
+        },
+    }
+}
+
+fn pat_specificity(p: &Pat) -> usize {
+    match p { Pat::ExactVal(_) | Pat::ExactType(_) => 2, Pat::PtrType(_) => 1, Pat::ExprPat(_) => 1, _ => 0 }
+}
+
+/// Tiny constant-expression evaluator over raw tokens (used by pattern expressions and for
+/// evaluating stringified template arguments). Only arithmetic/boolean operators are handled.
+fn eval_const_tokens_plain(toks: &[Tk], env: &MetaEnv) -> Option<i64> {
+    let toks = preprocess_basic_tokens(toks, env)?;
+    let mut ep = EP { t: toks, i: 0 };
+    let e = ep.expr().ok()?;
+    if !matches!(ep.peek(), Tk::Eof) { return None; }
+    eval_simple_expr(&e, env, &BTreeMap::new())
+}
+
+/// Replace `sizeof(...)` with its integer size and evaluate `if constexpr` branches in a token
+/// stream (token-level only; type/template-aware rewrites are done by the caller).
+fn preprocess_basic_tokens(toks: &[Tk], env: &MetaEnv) -> Option<Vec<Tk>> {
+    let mut out: Vec<Tk> = Vec::new();
+    let mut i = 0usize;
+    while i < toks.len() {
+        if matches!(&toks[i], Tk::Id(w) if w == "sizeof") {
+            i += 1;
+            if i < toks.len() && matches!(toks[i], Tk::Op("(")) {
+                i += 1;
+                let start = i;
+                let mut depth = 0i32;
+                while i < toks.len() {
+                    if matches!(toks[i], Tk::Op("(")) { depth += 1; }
+                    else if matches!(toks[i], Tk::Op(")")) { if depth == 0 { break; } depth -= 1; }
+                    i += 1;
+                }
+                let inner = &toks[start..i];
+                if i < toks.len() { i += 1; }
+                let sz = meta_sizeof_text(&subst_type_text(&tokens_text(inner), env));
+                out.push(Tk::Num(sz));
+                continue;
+            }
+            return None;
+        }
+        out.push(toks[i].clone());
+        i += 1;
+    }
+    Some(out)
+}
+
+fn subst_type_text(text: &str, env: &MetaEnv) -> String {
+    let mut out = String::new();
+    let b = text.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            let st = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
+            let id = &text[st..i];
+            if let Some(t) = env.types.get(id) { out.push_str(t); } else { out.push_str(id); }
+        } else {
+            out.push(b[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn meta_sizeof_text(text: &str) -> i64 {
+    let t: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let t = t.strip_prefix("typename").unwrap_or(&t).to_string();
+    if t.ends_with('*') || t.ends_with('&') { return 8; }
+    match t.as_str() {
+        "char" | "signed char" | "unsigned char" | "bool" => 1,
+        "short" | "unsigned short" => 2,
+        "int" | "unsigned" | "unsigned int" | "long" | "float" => 4,
+        "long long" | "unsigned long" | "double" | "size_t" => 8,
+        "string" | "std::string" => 32,
+        "void" => 1,
+        _ => 4,
+    }
+}
+
+/// Small recursive-descent parser for expressions in token form.
+struct EP { t: Vec<Tk>, i: usize }
+impl EP {
+    fn peek(&self) -> &Tk { self.t.get(self.i).unwrap_or(&Tk::Eof) }
+    fn bump(&mut self) -> Tk { let x = self.t.get(self.i).cloned().unwrap_or(Tk::Eof); self.i += 1; x }
+    fn at_op(&self, s: &str) -> bool { matches!(self.peek(), Tk::Op(o) if *o == s) }
+    fn at_kw(&self, s: &str) -> bool { matches!(self.peek(), Tk::Id(w) if w == s) }
+    fn eat_op(&mut self, s: &str) -> Result<(), ()> { if self.at_op(s) { self.i += 1; Ok(()) } else { Err(()) } }
+    fn expr(&mut self) -> Result<Expr, ()> {
+        let c = self.or_expr()?;
+        if self.at_op("?") {
+            self.i += 1;
+            let a = self.expr()?;
+            self.eat_op(":")?;
+            let b = self.expr()?;
+            return Ok(Expr::Call(String::from("__ternary"), alloc::vec![c, a, b]));
+        }
+        Ok(c)
+    }
+    fn or_expr(&mut self) -> Result<Expr, ()> {
+        let mut l = self.and_expr()?;
+        while self.at_op("||") { self.i += 1; let r = self.and_expr()?; l = Expr::Bin(BinOp::Or, alloc::boxed::Box::new(l), alloc::boxed::Box::new(r)); }
+        Ok(l)
+    }
+    fn and_expr(&mut self) -> Result<Expr, ()> {
+        let mut l = self.bor_expr()?;
+        while self.at_op("&&") { self.i += 1; let r = self.bor_expr()?; l = Expr::Bin(BinOp::And, alloc::boxed::Box::new(l), alloc::boxed::Box::new(r)); }
+        Ok(l)
+    }
+    fn bor_expr(&mut self) -> Result<Expr, ()> {
+        let mut l = self.bxor_expr()?;
+        while self.at_op("|") { self.i += 1; let r = self.bxor_expr()?; l = Expr::Bin(BinOp::BitOr, alloc::boxed::Box::new(l), alloc::boxed::Box::new(r)); }
+        Ok(l)
+    }
+    fn bxor_expr(&mut self) -> Result<Expr, ()> {
+        let mut l = self.band_expr()?;
+        while self.at_op("^") { self.i += 1; let r = self.band_expr()?; l = Expr::Bin(BinOp::BitXor, alloc::boxed::Box::new(l), alloc::boxed::Box::new(r)); }
+        Ok(l)
+    }
+    fn band_expr(&mut self) -> Result<Expr, ()> {
+        let mut l = self.cmp_expr()?;
+        while self.at_op("&") { self.i += 1; let r = self.cmp_expr()?; l = Expr::Bin(BinOp::BitAnd, alloc::boxed::Box::new(l), alloc::boxed::Box::new(r)); }
+        Ok(l)
+    }
+    fn cmp_expr(&mut self) -> Result<Expr, ()> {
+        let mut l = self.shift_expr()?;
+        loop {
+            let op = if self.at_op("==") { BinOp::Eq } else if self.at_op("!=") { BinOp::Ne }
+                else if self.at_op("<=") { BinOp::Le } else if self.at_op(">=") { BinOp::Ge }
+                else if self.at_op("<") { BinOp::Lt } else if self.at_op(">") { BinOp::Gt } else { break };
+            self.i += 1;
+            let r = self.shift_expr()?;
+            l = Expr::Bin(op, alloc::boxed::Box::new(l), alloc::boxed::Box::new(r));
+        }
+        Ok(l)
+    }
+    fn shift_expr(&mut self) -> Result<Expr, ()> {
+        let mut l = self.add_expr()?;
+        loop {
+            let op = if self.at_op("<<") { BinOp::Shl } else if self.at_op(">>") { BinOp::Shr } else { break };
+            self.i += 1;
+            let r = self.add_expr()?;
+            l = Expr::Bin(op, alloc::boxed::Box::new(l), alloc::boxed::Box::new(r));
+        }
+        Ok(l)
+    }
+    fn add_expr(&mut self) -> Result<Expr, ()> {
+        let mut l = self.mul_expr()?;
+        loop {
+            let op = if self.at_op("+") { BinOp::Add } else if self.at_op("-") { BinOp::Sub } else { break };
+            self.i += 1;
+            let r = self.mul_expr()?;
+            l = Expr::Bin(op, alloc::boxed::Box::new(l), alloc::boxed::Box::new(r));
+        }
+        Ok(l)
+    }
+    fn mul_expr(&mut self) -> Result<Expr, ()> {
+        let mut l = self.unary_expr()?;
+        loop {
+            let op = if self.at_op("*") { BinOp::Mul } else if self.at_op("/") { BinOp::Div } else if self.at_op("%") { BinOp::Mod } else { break };
+            self.i += 1;
+            let r = self.unary_expr()?;
+            l = Expr::Bin(op, alloc::boxed::Box::new(l), alloc::boxed::Box::new(r));
+        }
+        Ok(l)
+    }
+    fn unary_expr(&mut self) -> Result<Expr, ()> {
+        if self.at_op("-") { self.i += 1; return Ok(Expr::Neg(alloc::boxed::Box::new(self.unary_expr()?))); }
+        if self.at_op("!") { self.i += 1; return Ok(Expr::Not(alloc::boxed::Box::new(self.unary_expr()?))); }
+        if self.at_op("+") { self.i += 1; return self.unary_expr(); }
+        if self.at_op("*") { self.i += 1; return Ok(Expr::Call(String::from("__deref"), alloc::vec![self.unary_expr()?])); }
+        if self.at_op("&") { self.i += 1; return Ok(Expr::Call(String::from("__addr_of"), alloc::vec![self.unary_expr()?])); }
+        self.postfix_expr()
+    }
+    fn postfix_expr(&mut self) -> Result<Expr, ()> {
+        let mut e = self.primary_expr()?;
+        loop {
+            if self.at_op(".") || self.at_op("->") {
+                self.i += 1;
+                let f = match self.bump() { Tk::Id(w) => w, _ => return Err(()) };
+                if self.at_op("(") {
+                    self.i += 1;
+                    let mut args = alloc::vec![e];
+                    if !self.at_op(")") { loop { args.push(self.expr()?); if self.at_op(",") { self.i += 1; } else { break; } } }
+                    self.eat_op(")")?;
+                    e = Expr::Call(f, args);
+                } else {
+                    e = Expr::Field(alloc::boxed::Box::new(e), f);
+                }
+            } else if self.at_op("::") {
+                self.i += 1;
+                let f = match self.bump() { Tk::Id(w) => w, _ => return Err(()) };
+                e = Expr::Call(String::from("__meta_static_member"), alloc::vec![e, Expr::Str(f)]);
+            } else if self.at_op("[") {
+                self.i += 1;
+                let idx = self.expr()?;
+                self.eat_op("]")?;
+                e = Expr::Index(alloc::boxed::Box::new(e), alloc::boxed::Box::new(idx));
+            } else { break; }
+        }
+        Ok(e)
+    }
+    fn primary_expr(&mut self) -> Result<Expr, ()> {
+        match self.bump() {
+            Tk::Num(n) => Ok(Expr::Int(n)),
+            Tk::Str(x) => {
+                if let Some(f) = x.strip_prefix("#f") { Ok(Expr::Float(f.parse::<f64>().map_err(|_| ())?)) }
+                else if let Some(c) = x.strip_prefix("#c") { Ok(Expr::Int(c.split('\u{1}').next().unwrap_or("0").parse().unwrap_or(0))) }
+                else { Ok(Expr::Str(x)) }
+            }
+            Tk::Id(w) if w == "true" => Ok(Expr::Bool(true)),
+            Tk::Id(w) if w == "false" => Ok(Expr::Bool(false)),
+            Tk::Id(w) if w == "sizeof" => {
+                self.eat_op("(")?;
+                let start = self.i;
+                let mut depth = 0i32;
+                while !matches!(self.peek(), Tk::Eof) {
+                    if self.at_op("(") { depth += 1; }
+                    else if self.at_op(")") { if depth == 0 { break; } depth -= 1; }
+                    self.i += 1;
+                }
+                let inner = self.t[start..self.i].to_vec();
+                self.eat_op(")")?;
+                Ok(Expr::Call(String::from("__sizeof"), alloc::vec![Expr::Str(tokens_text(&inner))]))
+            }
+            Tk::Id(w) if w == "__meta_static" => {
+                // synthetic: __meta_static ( __meta_class ( "Base" , args... ) , "member" )
+                self.eat_op("(")?;
+                let cls = self.expr()?;
+                self.eat_op(",")?;
+                let member = self.expr()?;
+                self.eat_op(")")?;
+                Ok(Expr::Call(String::from("__meta_static"), alloc::vec![cls, member]))
+            }
+            Tk::Id(w) if w == "__meta_class" => {
+                self.eat_op("(")?;
+                let mut args = Vec::new();
+                if !self.at_op(")") { loop { args.push(self.expr()?); if self.at_op(",") { self.i += 1; } else { break; } } }
+                self.eat_op(")")?;
+                Ok(Expr::Call(String::from("__meta_class"), args))
+            }
+            Tk::Id(w) if w == "__meta_call" => {
+                self.eat_op("(")?;
+                let base = self.expr()?;
+                self.eat_op(",")?;
+                self.eat_op("[")?;
+                let mut targs = Vec::new();
+                if !self.at_op("]") { loop { targs.push(self.expr()?); if self.at_op(",") { self.i += 1; } else { break; } } }
+                self.eat_op("]")?;
+                self.eat_op(",")?;
+                self.eat_op("[")?;
+                let mut cargs = Vec::new();
+                if !self.at_op("]") { loop { cargs.push(self.expr()?); if self.at_op(",") { self.i += 1; } else { break; } } }
+                self.eat_op("]")?;
+                self.eat_op(")")?;
+                Ok(Expr::Call(String::from("__meta_call"), alloc::vec![base, Expr::List(targs), Expr::List(cargs)]))
+            }
+            Tk::Id(w) => {
+                if self.at_op("(") {
+                    self.i += 1;
+                    let mut args = Vec::new();
+                    if !self.at_op(")") { loop { args.push(self.expr()?); if self.at_op(",") { self.i += 1; } else { break; } } }
+                    self.eat_op(")")?;
+                    Ok(Expr::Call(w, args))
+                } else if self.at_op("<") {
+                    // Templated id `Name<args>::member`: try to parse; if it does not lead to `::`,
+                    // treat the identifier as a plain variable and leave `<` to the caller.
+                    let save = self.i;
+                    let mut j = self.i + 1;
+                    let mut d = 1i32;
+                    while j < self.t.len() {
+                        match &self.t[j] {
+                            Tk::Op("<") => d += 1,
+                            Tk::Op(">") => { d -= 1; if d == 0 { break; } }
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    if d == 0 && j + 2 < self.t.len()
+                        && matches!(self.t.get(j + 1), Some(Tk::Op("::")))
+                        && matches!(self.t.get(j + 2), Some(Tk::Id(_)))
+                    {
+                        let member = match self.t[j + 2].clone() { Tk::Id(m) => m, _ => unreachable!() };
+                        let pieces = P::split_commas(&self.t[self.i + 1..j]);
+                        let mut args: Vec<Expr> = alloc::vec![Expr::Str(w.clone())];
+                        let mut all_ok = true;
+                        for piece in pieces {
+                            let mut ep = EP { t: piece, i: 0 };
+                            match ep.expr() {
+                                Ok(e) if matches!(ep.peek(), Tk::Eof) => args.push(e),
+                                _ => { all_ok = false; break; }
+                            }
+                        }
+                        if all_ok {
+                            self.i = j + 3;
+                            let cls = Expr::Call(String::from("__meta_class"), args);
+                            return Ok(Expr::Call(String::from("__meta_static"), alloc::vec![cls, Expr::Str(member)]));
+                        }
+                    }
+                    self.i = save;
+                    Ok(Expr::Var(w))
+                } else {
+                    Ok(Expr::Var(w))
+                }
+            }
+            Tk::Op("(") => { let e = self.expr()?; self.eat_op(")")?; Ok(e) }
+            Tk::Op("~") => { let e = self.unary_expr()?; Ok(Expr::Not(alloc::boxed::Box::new(e))) }
+            _ => Err(()),
+        }
+    }
+}
+
+/// Evaluate a simple parsed expression against constant values only (no template lookups).
+fn eval_simple_expr(e: &Expr, env: &MetaEnv, globals: &BTreeMap<String, i64>) -> Option<i64> {
+    let ev = |x: &Expr| eval_simple_expr(x, env, globals);
+    match e {
+        Expr::Int(n) => Some(*n),
+        Expr::Bool(b) => Some(if *b { 1 } else { 0 }),
+        Expr::Neg(a) => Some(-ev(a)?),
+        Expr::Not(a) => Some(if ev(a)? == 0 { 1 } else { 0 }),
+        Expr::Var(n) => env.vals.get(n).copied().or_else(|| globals.get(n).copied()),
+        Expr::Bin(BinOp::Add, a, b) => Some(ev(a)?.wrapping_add(ev(b)?)),
+        Expr::Bin(BinOp::Sub, a, b) => Some(ev(a)?.wrapping_sub(ev(b)?)),
+        Expr::Bin(BinOp::Mul, a, b) => Some(ev(a)?.wrapping_mul(ev(b)?)),
+        Expr::Bin(BinOp::Div, a, b) => { let d = ev(b)?; if d == 0 { None } else { Some(ev(a)? / d) } }
+        Expr::Bin(BinOp::Mod, a, b) => { let d = ev(b)?; if d == 0 { None } else { Some(ev(a)? % d) } }
+        Expr::Bin(BinOp::Eq, a, b) => Some(if ev(a)? == ev(b)? { 1 } else { 0 }),
+        Expr::Bin(BinOp::Ne, a, b) => Some(if ev(a)? != ev(b)? { 1 } else { 0 }),
+        Expr::Bin(BinOp::Lt, a, b) => Some(if ev(a)? < ev(b)? { 1 } else { 0 }),
+        Expr::Bin(BinOp::Gt, a, b) => Some(if ev(a)? > ev(b)? { 1 } else { 0 }),
+        Expr::Bin(BinOp::Le, a, b) => Some(if ev(a)? <= ev(b)? { 1 } else { 0 }),
+        Expr::Bin(BinOp::Ge, a, b) => Some(if ev(a)? >= ev(b)? { 1 } else { 0 }),
+        Expr::Bin(BinOp::And, a, b) => Some(if ev(a)? != 0 && ev(b)? != 0 { 1 } else { 0 }),
+        Expr::Bin(BinOp::Or, a, b) => Some(if ev(a)? != 0 || ev(b)? != 0 { 1 } else { 0 }),
+        Expr::Bin(BinOp::BitAnd, a, b) => Some(ev(a)? & ev(b)?),
+        Expr::Bin(BinOp::BitOr, a, b) => Some(ev(a)? | ev(b)?),
+        Expr::Bin(BinOp::BitXor, a, b) => Some(ev(a)? ^ ev(b)?),
+        Expr::Bin(BinOp::Shl, a, b) => Some(ev(a)?.wrapping_shl(ev(b)? as u32)),
+        Expr::Bin(BinOp::Shr, a, b) => Some(ev(a)?.wrapping_shr(ev(b)? as u32)),
+        Expr::Call(n, args) if n == "__ternary" && args.len() == 3 => Some(if ev(&args[0])? != 0 { ev(&args[1])? } else { ev(&args[2])? }),
+        Expr::Call(n, args) if n == "__sizeof" => {
+            if let Some(Expr::Str(t)) = args.first() { Some(meta_sizeof_text(&subst_type_text(t, env))) } else { None }
+        }
+        Expr::Call(n, args) if n == "min" || n == "max" => {
+            let a = ev(args.first()?)?; let b = ev(args.get(1)?)?;
+            Some(if n == "min" { a.min(b) } else { a.max(b) })
+        }
+        Expr::Call(n, args) if n == "abs" => Some(ev(args.first()?)?.abs()),
+        _ => None,
+    }
+}
+
+fn ty_from_meta_type(t: &str) -> Ty {
+    match norm_meta_type(t).as_str() {
+        "double" => Ty::F64,
+        "string" => Ty::Str,
+        "bool" => Ty::Bool,
+        "void" => Ty::Unit,
+        _ => Ty::I64,
+    }
+}
+
+
+fn stmts_use_meta_nodes(body: &[Stmt]) -> bool {
+    body.iter().any(stmt_uses_meta_node)
+}
+fn stmt_uses_meta_node(s: &Stmt) -> bool {
+    match s {
+        Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => expr_uses_meta_node(e),
+        Stmt::IndexAssign(a, i, v) => expr_uses_meta_node(a) || expr_uses_meta_node(i) || expr_uses_meta_node(v),
+        Stmt::FieldAssign(a, _, v) => expr_uses_meta_node(a) || expr_uses_meta_node(v),
+        Stmt::If(c, t, e) => expr_uses_meta_node(c) || stmts_use_meta_nodes(t) || stmts_use_meta_nodes(e),
+        Stmt::While(c, b) => expr_uses_meta_node(c) || stmts_use_meta_nodes(b),
+        Stmt::Block(b) => stmts_use_meta_nodes(b),
+        Stmt::Labeled(_, inner) => stmt_uses_meta_node(inner),
+        Stmt::Try(t, _, _, h, fin) => stmts_use_meta_nodes(t) || stmts_use_meta_nodes(h) || stmts_use_meta_nodes(fin),
+        Stmt::ForEach(_, c, b) => expr_uses_meta_node(c) || stmts_use_meta_nodes(b),
+        _ => false,
+    }
+}
+fn expr_uses_meta_node(e: &Expr) -> bool {
+    match e {
+        Expr::Call(n, a) => matches!(n.as_str(), "__sizeof" | "__if_constexpr" | "__static_assert" | "__tmpl_new" | "__tmpl_type" | "__tmpl_static" | "__tmpl_call" | "__meta_class" | "__meta_static" | "__ptr_type")
+            || a.iter().any(expr_uses_meta_node),
+        Expr::Bin(_, a, b) => expr_uses_meta_node(a) || expr_uses_meta_node(b),
+        Expr::Neg(a) | Expr::Not(a) => expr_uses_meta_node(a),
+        Expr::Method(r, _, a) => expr_uses_meta_node(r) || a.iter().any(expr_uses_meta_node),
+        Expr::Index(a, b) => expr_uses_meta_node(a) || expr_uses_meta_node(b),
+        Expr::Record(fs) => fs.iter().any(|(_, v)| expr_uses_meta_node(v)),
+        Expr::Dict(kv) => kv.iter().any(|(k, v)| expr_uses_meta_node(k) || expr_uses_meta_node(v)),
+        Expr::List(xs) => xs.iter().any(expr_uses_meta_node),
+        Expr::Field(a, _) => expr_uses_meta_node(a),
+        Expr::Lambda(_, b) | Expr::NamedLambda(_, _, b) => stmts_use_meta_nodes(b),
+        _ => false,
+    }
+}
+
+fn tokenize_simple(s: &str) -> Vec<Tk> {
+    // Tolerant tokenizer for type strings; returns tokens WITHOUT the trailing Eof marker.
+    match tokenize(s) {
+        Ok(mut t) => { if matches!(t.last(), Some(Tk::Eof)) { t.pop(); } t }
+        Err(_) => Vec::new(),
+    }
+}
+
+fn pat_env_types(env: &MetaEnv) -> MetaEnv { env.clone() }
+
+/// Token-level constant-expression evaluator (values only; `::` static members handled via
+/// the parser's synthetic `__meta_static` nodes).
+struct CE<'a> { p: &'a mut P, t: Vec<Tk>, i: usize }
+impl<'a> CE<'a> {
+    fn peek(&self) -> &Tk { self.t.get(self.i).unwrap_or(&Tk::Eof) }
+    fn bump(&mut self) -> Tk { let x = self.t.get(self.i).cloned().unwrap_or(Tk::Eof); self.i += 1; x }
+    fn at_op(&self, s: &str) -> bool { matches!(self.peek(), Tk::Op(o) if *o == s) }
+    fn at_kw(&self, s: &str) -> bool { matches!(self.peek(), Tk::Id(w) if w == s) }
+    fn eat(&mut self, s: &str) -> Option<()> { if self.at_op(s) { self.i += 1; Some(()) } else { None } }
+    fn expr(&mut self, env: &MetaEnv, depth: usize) -> Option<i64> {
+        if depth > 256 { return None; }
+        let c = self.or_expr(env, depth)?;
+        if self.at_op("?") {
+            self.i += 1;
+            let a = self.expr(env, depth + 1)?;
+            self.eat(":")?;
+            let b = self.expr(env, depth + 1)?;
+            return Some(if c != 0 { a } else { b });
+        }
+        Some(c)
+    }
+    fn or_expr(&mut self, env: &MetaEnv, depth: usize) -> Option<i64> {
+        let mut l = self.and_expr(env, depth)?;
+        while self.at_op("||") { self.i += 1; let r = self.and_expr(env, depth)?; l = if l != 0 || r != 0 { 1 } else { 0 }; }
+        Some(l)
+    }
+    fn and_expr(&mut self, env: &MetaEnv, depth: usize) -> Option<i64> {
+        let mut l = self.bor_expr(env, depth)?;
+        while self.at_op("&&") { self.i += 1; let r = self.bor_expr(env, depth)?; l = if l != 0 && r != 0 { 1 } else { 0 }; }
+        Some(l)
+    }
+    fn bor_expr(&mut self, env: &MetaEnv, depth: usize) -> Option<i64> {
+        let mut l = self.bxor_expr(env, depth)?;
+        while self.at_op("|") { self.i += 1; let r = self.bxor_expr(env, depth)?; l |= r; }
+        Some(l)
+    }
+    fn bxor_expr(&mut self, env: &MetaEnv, depth: usize) -> Option<i64> {
+        let mut l = self.band_expr(env, depth)?;
+        while self.at_op("^") { self.i += 1; let r = self.band_expr(env, depth)?; l ^= r; }
+        Some(l)
+    }
+    fn band_expr(&mut self, env: &MetaEnv, depth: usize) -> Option<i64> {
+        // `&` can start an address-of expression in a template argument; for const-eval we only
+        // treat it as bitwise-and when it has a left operand.
+        let mut l = self.cmp_expr(env, depth)?;
+        while self.at_op("&") { self.i += 1; let r = self.cmp_expr(env, depth)?; l &= r; }
+        Some(l)
+    }
+    fn cmp_expr(&mut self, env: &MetaEnv, depth: usize) -> Option<i64> {
+        let mut l = self.shift_expr(env, depth)?;
+        loop {
+            let op = if self.at_op("==") { 0 } else if self.at_op("!=") { 1 } else if self.at_op("<=") { 2 }
+                else if self.at_op(">=") { 3 } else if self.at_op("<") { 4 } else if self.at_op(">") { 5 } else { break };
+            self.i += 1;
+            let r = self.shift_expr(env, depth)?;
+            l = match op { 0 => (l == r) as i64, 1 => (l != r) as i64, 2 => (l <= r) as i64, 3 => (l >= r) as i64, 4 => (l < r) as i64, _ => (l > r) as i64 };
+        }
+        Some(l)
+    }
+    fn shift_expr(&mut self, env: &MetaEnv, depth: usize) -> Option<i64> {
+        let mut l = self.add_expr(env, depth)?;
+        loop {
+            // NB: `>>` tokens were split for nested template parsing, so `a >> b` is two `>`s.
+            if self.at_op("<<") { self.i += 1; let r = self.add_expr(env, depth)?; l = l.wrapping_shl(r as u32); }
+            else if self.at_op(">>") { self.i += 1; let r = self.add_expr(env, depth)?; l = l.wrapping_shr(r as u32); }
+            else { break; }
+        }
+        Some(l)
+    }
+    fn add_expr(&mut self, env: &MetaEnv, depth: usize) -> Option<i64> {
+        let mut l = self.mul_expr(env, depth)?;
+        loop {
+            if self.at_op("+") { self.i += 1; let r = self.mul_expr(env, depth)?; l = l.wrapping_add(r); }
+            else if self.at_op("-") { self.i += 1; let r = self.mul_expr(env, depth)?; l = l.wrapping_sub(r); }
+            else { break; }
+        }
+        Some(l)
+    }
+    fn mul_expr(&mut self, env: &MetaEnv, depth: usize) -> Option<i64> {
+        let mut l = self.unary_expr(env, depth)?;
+        loop {
+            if self.at_op("*") { self.i += 1; let r = self.unary_expr(env, depth)?; l = l.wrapping_mul(r); }
+            else if self.at_op("/") { self.i += 1; let r = self.unary_expr(env, depth)?; if r == 0 { return None; } l /= r; }
+            else if self.at_op("%") { self.i += 1; let r = self.unary_expr(env, depth)?; if r == 0 { return None; } l %= r; }
+            else { break; }
+        }
+        Some(l)
+    }
+    fn unary_expr(&mut self, env: &MetaEnv, depth: usize) -> Option<i64> {
+        if self.at_op("-") { self.i += 1; return Some(-self.unary_expr(env, depth)?); }
+        if self.at_op("!") { self.i += 1; return Some(if self.unary_expr(env, depth)? == 0 { 1 } else { 0 }); }
+        if self.at_op("+") { self.i += 1; return self.unary_expr(env, depth); }
+        self.postfix_expr(env, depth)
+    }
+    fn postfix_expr(&mut self, env: &MetaEnv, depth: usize) -> Option<i64> {
+        let mut e = self.primary_expr(env, depth)?;
+        loop {
+            if self.at_op("::") {
+                // e must be a class expression: re-parse not possible here (values only); skip.
+                return None;
+            } else if self.at_op(".") || self.at_op("->") {
+                self.i += 1;
+                let m = match self.bump() { Tk::Id(w) => w, _ => return None };
+                if self.at_op("(") { self.i += 1; if !self.at_op(")") { loop { let _ = self.expr(env, depth + 1)?; if self.at_op(",") { self.i += 1; } else { break; } } } self.eat(")")?; }
+                // `.first`/`.second` of pair-like constants: unsupported in const eval
+                let _ = m;
+                return None;
+            } else { break; }
+        }
+        Some(e)
+    }
+    fn primary_expr(&mut self, env: &MetaEnv, depth: usize) -> Option<i64> {
+        if depth > 256 { return None; }
+        match self.bump() {
+            Tk::Num(n) => Some(n),
+            Tk::Id(w) if w == "true" => Some(1),
+            Tk::Id(w) if w == "false" => Some(0),
+            Tk::Id(w) => {
+                if self.at_op("(") {
+                    self.i += 1;
+                    let mut vals = Vec::new();
+                    if !self.at_op(")") { loop { vals.push(self.expr(env, depth + 1)?); if self.at_op(",") { self.i += 1; } else { break; } } }
+                    self.eat(")")?;
+                    match w.as_str() {
+                        "min" if vals.len() == 2 => return Some(vals[0].min(vals[1])),
+                        "max" if vals.len() == 2 => return Some(vals[0].max(vals[1])),
+                        "abs" if vals.len() == 1 => return Some(vals[0].abs()),
+                        _ => {}
+                    }
+                    return self.p.eval_named_func_const(&w, &vals, depth + 1);
+                }
+                // `Class<args>::member` as a token sequence: find `<`, parse args, then `::member`.
+                if self.at_op("<") {
+                    let save = self.i;
+                    if let Some(v) = self.try_static_member(&w, env, depth + 1) { return Some(v); }
+                    self.i = save;
+                    return None;
+                }
+                if let Some(v) = env.vals.get(&w) { return Some(*v); }
+                if let Some(v) = self.p.eval_global_const(&w, depth + 1) { return Some(v); }
+                None
+            }
+            Tk::Op("(") => { let v = self.expr(env, depth + 1)?; self.eat(")")?; Some(v) }
+            Tk::Op("~") => { let v = self.unary_expr(env, depth + 1)?; Some(!v) }
+            _ => None,
+        }
+    }
+    fn try_static_member(&mut self, base: &str, env: &MetaEnv, depth: usize) -> Option<i64> {
+        self.eat("<")?;
+        let start = self.i;
+        let mut d = 1i32;
+        while self.i < self.t.len() {
+            if self.at_op("<") { d += 1; }
+            else if self.at_op(">") { d -= 1; if d == 0 { break; } }
+            self.i += 1;
+        }
+        if d != 0 { return None; }
+        let inner: Vec<Tk> = self.t[start..self.i].to_vec();
+        self.eat(">")?;
+        if !self.at_op("::") { return None; }
+        self.i += 1;
+        let member = match self.bump() { Tk::Id(w) => w, _ => return None };
+        // nested class expression `A<B>::member`
+        let pieces = P::split_commas(&inner);
+        let mut targs = Vec::new();
+        for piece in &pieces { targs.push(self.p.eval_targ_tokens(piece, env, depth + 1)?); }
+        self.p.eval_class_const(base, &targs, &member, depth + 1)
+    }
+}
+
+struct P {
+    t: Vec<Tk>, i: usize, cur_fields: Vec<String>, cur_locals: Vec<String>, enums: Vec<(String, i64)>,
+    // Compile-time template metaprogramming state (cimo only; does not change the shared IR).
+    class_params: alloc::collections::BTreeMap<String, Vec<TParam>>,
+    func_params: alloc::collections::BTreeMap<String, Vec<TParam>>,
+    meta_classes: Vec<MetaClass>,
+    meta_funcs: Vec<MetaFunc>,
+    meta_func_specs: Vec<(String, Vec<Pat>, Func, MetaHeader)>,
+    meta_consts: alloc::collections::BTreeMap<String, Vec<(String, Vec<Tk>)>>,
+    meta_cache: alloc::collections::BTreeMap<String, i64>,
+    generated_structs: Vec<StructDecl>,
+    generated_funcs: Vec<Func>,
+    concrete_funcs: alloc::collections::BTreeSet<String>,
+    decl_params: Vec<TParam>,
+    cur_consts: Vec<(String, Vec<Tk>)>,
+    last_was_meta: bool,
+    in_template: bool,
+    inst_depth: usize,
+    last_pattern: Option<(String, Vec<Pat>)>,
+    known_templates: Vec<String>,
+    last_func_spec: Option<Vec<String>>,
+    generated_consts: alloc::collections::BTreeMap<String, alloc::collections::BTreeMap<String, i64>>,
+    generated_aliases: alloc::collections::BTreeMap<String, alloc::collections::BTreeMap<String, String>>,
+    meta_env_cache: alloc::collections::BTreeMap<String, (String, MetaEnv)>,
+    instantiating: alloc::collections::BTreeSet<String>,
+    const_funcs: alloc::collections::BTreeMap<String, Func>,
+    cur_aliases: Vec<(String, Vec<Tk>)>,
+    meta_type_args: alloc::collections::BTreeMap<String, Vec<TArg>>,
+    meta_func_headers: alloc::collections::BTreeMap<String, MetaHeader>,
+    last_error: Option<String>,
+    local_var_types: BTreeMap<String, String>,
+}
 
 impl P {
     fn peek(&self) -> &Tk { self.t.get(self.i).unwrap_or(&Tk::Eof) }
@@ -411,53 +1272,405 @@ impl P {
     }
 
     fn parse_func(&mut self) -> Result<Func, String> {
+        while self.at_kw("constexpr") || self.at_kw("inline") { self.i += 1; }
         let ret = self.ty()?;
         let name = self.ident()?;
         let params = self.parse_params()?;
         self.eat_op("{")?;
         let body = self.parse_block_body()?;
-        Ok(Func { name, tparams: Vec::new(), params, ret, body, is_static: false, is_export: false, defaults: Vec::new() })
+        let f = Func { name, tparams: Vec::new(), params, ret, body, is_static: false, is_export: false, defaults: Vec::new() };
+        self.const_funcs.insert(f.name.clone(), f.clone());
+        Ok(f)
+    }
+
+    fn take_struct_pattern(&mut self, sd: &StructDecl) -> (String, Vec<Pat>) {
+        let _ = sd;
+        match self.last_pattern.take() {
+            Some((b, p)) => (b, p),
+            None => (String::new(), Vec::new()),
+        }
+    }
+
+    fn eval_meta_const_expr(&mut self, toks: &[Tk], env: &MetaEnv) -> Option<i64> {
+        self.eval_const_tokens(toks, env, 0)
+    }
+
+    /// Parse a template parameter list `<typename T, int N, bool B>` (the `<` is current).
+    /// Returns the parameters (type/value kind) and leaves the cursor after `>`.
+    fn parse_tparam_list(&mut self) -> Result<Vec<TParam>, String> {
+        self.eat_op("<")?;
+        let mut out: Vec<TParam> = Vec::new();
+        while !self.at_op(">") && !matches!(self.peek(), Tk::Eof) {
+            let kind = if self.at_kw("typename") || self.at_kw("class") {
+                self.i += 1; TPKind::Type
+            } else if self.at_kw("int") || self.at_kw("size_t") || self.at_kw("long") || self.at_kw("unsigned") {
+                if self.at_kw("unsigned") { self.i += 1; if self.at_kw("int") { self.i += 1; } }
+                else { self.i += 1; }
+                TPKind::Int
+            } else if self.at_kw("bool") { self.i += 1; TPKind::Bool }
+            else { return Err("cimo: bad template parameter".into()) };
+            let name = self.ident()?;
+            // Default argument `= void` / `= 0` — skip to the next separator/`>`.
+            if self.at_op("=") {
+                self.i += 1;
+                let mut depth = 0i32;
+                while !matches!(self.peek(), Tk::Eof) {
+                    if self.at_op("<") { depth += 1; }
+                    else if self.at_op(">") { if depth == 0 { break; } depth -= 1; }
+                    else if self.at_op(",") && depth == 0 { break; }
+                    self.i += 1;
+                }
+            }
+            out.push(TParam { name, kind });
+            if self.at_op(",") { self.i += 1; } else { break; }
+        }
+        self.eat_op(">")?;
+        Ok(out)
+    }
+
+    /// Parse a template argument list `<...>` whose arguments may be constant expressions or
+    /// types (`int`, `T`, `T*`, `string`). Leaves the cursor after `>`.
+    fn parse_template_args_exprs(&mut self) -> Result<Vec<Expr>, String> {
+        self.eat_op("<")?;
+        let mut args = Vec::new();
+        while !self.at_op(">") && !matches!(self.peek(), Tk::Eof) {
+            // Type arg with pointer/reference suffix: `int*`, `T*`, `string`.
+            if let Tk::Id(t) = self.peek().clone() {
+                if matches!(self.peek_n(1), Tk::Op("*") | Tk::Op("&")) && matches!(self.peek_n(2), Tk::Op(">") | Tk::Op(",")) {
+                    self.i += 2;
+                    args.push(Expr::Call(String::from("__ptr_type"), alloc::vec![Expr::Str(t)]));
+                    if self.at_op(",") { self.i += 1; continue; } else { break; }
+                }
+            }
+            let e = self.tmpl_arg_expr()?;
+            args.push(e);
+            if self.at_op(",") { self.i += 1; } else { break; }
+        }
+        self.eat_op(">")?;
+        Ok(args)
+    }
+
+    /// Limited constant-expression parser for template arguments (no comparison `<`/`>` which
+    /// would conflict with the closing angle bracket).
+    fn tmpl_arg_expr(&mut self) -> Result<Expr, String> {
+        let mut l = self.tmpl_arg_mul()?;
+        loop {
+            let op = if self.at_op("+") { BinOp::Add } else if self.at_op("-") { BinOp::Sub } else { break };
+            self.i += 1;
+            let r = self.tmpl_arg_mul()?;
+            l = Expr::Bin(op, alloc::boxed::Box::new(l), alloc::boxed::Box::new(r));
+        }
+        Ok(l)
+    }
+    fn tmpl_arg_mul(&mut self) -> Result<Expr, String> {
+        let mut l = self.tmpl_arg_unary()?;
+        loop {
+            let op = if self.at_op("*") { BinOp::Mul } else if self.at_op("/") { BinOp::Div } else if self.at_op("%") { BinOp::Mod } else { break };
+            self.i += 1;
+            let r = self.tmpl_arg_unary()?;
+            l = Expr::Bin(op, alloc::boxed::Box::new(l), alloc::boxed::Box::new(r));
+        }
+        Ok(l)
+    }
+    fn tmpl_arg_unary(&mut self) -> Result<Expr, String> {
+        if self.at_op("-") { self.i += 1; return Ok(Expr::Neg(alloc::boxed::Box::new(self.tmpl_arg_unary()?))); }
+        if self.at_op("!") { self.i += 1; return Ok(Expr::Not(alloc::boxed::Box::new(self.tmpl_arg_unary()?))); }
+        if self.at_op("(") { self.i += 1; let e = self.tmpl_arg_expr()?; self.eat_op(")")?; return Ok(e); }
+        match self.bump() {
+            Tk::Num(n) => Ok(Expr::Int(n)),
+            Tk::Id(w) if w == "true" => Ok(Expr::Bool(true)),
+            Tk::Id(w) if w == "false" => Ok(Expr::Bool(false)),
+            Tk::Id(w) => {
+                // Nested template-id used as a type argument (e.g. `Box<int>`), kept as text.
+                if self.at_op("<") {
+                    let save = self.i;
+                    if let Ok(nested) = self.parse_template_args_exprs() {
+                        if self.at_op("::") {
+                            self.i += 1;
+                            let member = self.ident()?;
+                            let cls = Expr::Call(String::from("__meta_class"), {
+                                let mut v = alloc::vec![Expr::Str(w)];
+                                v.extend(nested);
+                                v
+                            });
+                            return Ok(Expr::Call(String::from("__meta_static"), alloc::vec![cls, Expr::Str(member)]));
+                        }
+                        self.i = save;
+                    } else { self.i = save; }
+                }
+                Ok(Expr::Var(w))
+            }
+            _ => Err("cimo: bad template argument".into()),
+        }
     }
 
     fn parse_template_func(&mut self) -> Result<Func, String> {
-        let template_kw = match self.peek() { Tk::Id(w) => w.clone(), _ => String::new() };
-        self.i += 1; // template
-        // Full specialization: `template<> T name<int>(...) { ... }` — no template params; the
-        // call name gets the explicit specialization args (e.g. `name<int>` -> `name__int`).
-        let mut is_spec = false;
-        if self.at_op("<") && matches!(self.peek_n(1), Tk::Op(">")) {
-            self.i += 2;
-            is_spec = true;
+        self.parse_template_func_with(Vec::new(), false, false)
+    }
+
+    fn parse_meta_func_body(&mut self, params: Vec<TParam>, is_spec: bool, meta_base: bool) -> Result<Func, String> {
+        let start = self.i;
+        let (header, fname, spec_toks) = self.parse_meta_header(start)?;
+        if !spec_toks.is_empty() || is_spec {
+            // keep existing base params for specialization lookup
         }
-        // Template parameter list: `typename T` / `class T` / `int N` / `size_t N` / bare `T`.
-        let mut tparams = Vec::new();
-        let mut tparam_is_value: Vec<bool> = Vec::new();
-        if !is_spec {
-            self.eat_op("<")?;
-            while !self.at_op(">") {
-                let is_ty = self.at_kw("typename") || self.at_kw("class");
-                let is_val = self.at_kw("int") || self.at_kw("size_t") || self.at_kw("long") || self.at_kw("bool");
-                if is_ty || is_val { self.i += 1; }
-                tparams.push(self.ident()?);
-                tparam_is_value.push(is_val);
-                if self.at_op(",") { self.i += 1; } else { break; }
+        self.func_params.insert(fname.clone(), params.clone());
+        self.eat_op("{")?;
+        let prev_in = core::mem::replace(&mut self.in_template, true);
+        let prev_params = core::mem::replace(&mut self.decl_params, params.clone());
+        let body = self.parse_block_body()?;
+        self.in_template = prev_in;
+        self.decl_params = prev_params;
+        let mut spec_args: Vec<String> = Vec::new();
+        for piece in &spec_toks {
+            spec_args.push(tokens_text(piece));
+        }
+        // placeholder param types (refined per instantiation from resolved type tokens)
+        let params_ast: Vec<(String, Ty)> = header.params.iter().map(|(tt, n)| {
+            let ty = ty_from_meta_type(&tokens_text(tt));
+            (n.clone(), ty)
+        }).collect();
+        let ret_ty = ty_from_meta_type(&tokens_text(&header.ret));
+        let pattern: Vec<Pat> = header.params.iter().enumerate().map(|(i, (tt, _))| {
+            let _ = i;
+            if tt.len() >= 2 && matches!(tt.last(), Some(Tk::Op("*") | Tk::Op("&"))) {
+                if let Some(Tk::Id(w)) = tt.first() {
+                    if params.iter().any(|p| &p.name == w) { return Pat::PtrType(w.clone()); }
+                }
             }
-            self.eat_op(">")?;
+            parse_pat_tokens(tt, &params)
+        }).collect();
+        let _ = &pattern;
+        if is_spec && meta_base {
+            // Full specialization: pattern from the explicit `<...>` arguments.
+            let pat: Vec<Pat> = spec_toks.iter().map(|piece| parse_pat_tokens(piece, &params)).collect();
+            let f = Func { name: alloc::format!("{}__{}", fname, spec_args.join("_")), tparams: Vec::new(), params: params_ast, ret: ret_ty, body, is_static: false, is_export: false, defaults: Vec::new() };
+            self.meta_func_specs.push((fname.clone(), pat, f.clone(), header));
+            return Ok(f);
+        }
+        let f = Func { name: fname.clone(), tparams: Vec::new(), params: params_ast, ret: ret_ty, body, is_static: false, is_export: false, defaults: Vec::new() };
+        self.func_params.insert(fname.clone(), params.clone());
+        self.meta_func_headers.insert(fname.clone(), header.clone());
+        self.meta_funcs.push(MetaFunc { func: f.clone(), params, pattern, header });
+        Ok(f)
+    }
+
+    /// Does the declaration header (before `{`) use compile-time-only constructs (`enable_if`,
+    /// `::type`, `sizeof`, `decltype`, `typename ...::`)? Those route through the meta engine.
+    fn header_uses_meta(&self) -> bool {
+        let mut j = self.i;
+        let mut depth = 0i32;
+        while j < self.t.len() {
+            match &self.t[j] {
+                Tk::Op("{") if depth == 0 => break,
+                Tk::Op(";") if depth == 0 => break,
+                Tk::Op("(") | Tk::Op("[") => depth += 1,
+                Tk::Op(")") | Tk::Op("]") => depth -= 1,
+                Tk::Id(w) if matches!(w.as_str(), "enable_if" | "sizeof" | "decltype" | "integral_constant" | "true_type" | "false_type" | "conditional" | "is_same") => return true,
+                Tk::Op("::") => return true,
+                _ => {}
+            }
+            j += 1;
+        }
+        false
+    }
+
+    /// Split tokens at top-level commas (angle/paren/bracket/brace aware).
+    fn split_commas(toks: &[Tk]) -> Vec<Vec<Tk>> {
+        let mut out: Vec<Vec<Tk>> = Vec::new();
+        let mut cur: Vec<Tk> = Vec::new();
+        let mut ang = 0i32; let mut par = 0i32; let mut br = 0i32; let mut cur_depth = 0i32;
+        for tk in toks {
+            match tk {
+                Tk::Op("<") => ang += 1,
+                Tk::Op(">") => { if ang > 0 { ang -= 1; } }
+                Tk::Op("(") => par += 1,
+                Tk::Op(")") => par -= 1,
+                Tk::Op("[") => br += 1,
+                Tk::Op("]") => br -= 1,
+                Tk::Op("{") => cur_depth += 1,
+                Tk::Op("}") => cur_depth -= 1,
+                Tk::Op(",") if ang == 0 && par == 0 && br == 0 && cur_depth == 0 => {
+                    out.push(core::mem::take(&mut cur));
+                    continue;
+                }
+                _ => {}
+            }
+            cur.push(tk.clone());
+        }
+        if !cur.is_empty() { out.push(cur); }
+        out
+    }
+
+    /// Parse a (possibly SFINAE-heavy) template function header after `template<...>`.
+    /// Returns header info + the function name + explicit specialization args.
+    fn parse_meta_header(&mut self, from: usize) -> Result<(MetaHeader, String, Vec<Vec<Tk>>), String> {
+        let t = self.t.clone();
+        // find the body `{` at depth 0
+        let mut hend = from;
+        let mut depth_p = 0i32; let mut depth_a = 0i32; let mut depth_b = 0i32;
+        while hend < t.len() {
+            match &t[hend] {
+                Tk::Op("{") if depth_p == 0 && depth_a == 0 && depth_b == 0 => break,
+                Tk::Op(";") if depth_p == 0 && depth_a == 0 && depth_b == 0 => break,
+                Tk::Op("(") => depth_p += 1,
+                Tk::Op(")") => depth_p -= 1,
+                Tk::Op("<") => depth_a += 1,
+                Tk::Op(">") => { if depth_a > 0 { depth_a -= 1; } }
+                Tk::Op("[") => depth_b += 1,
+                Tk::Op("]") => depth_b -= 1,
+                _ => {}
+            }
+            hend += 1;
+        }
+        if hend >= t.len() || !matches!(t[hend], Tk::Op("{")) { return Err("cimo: bad meta function header".into()); }
+        // find the parameter list '(' at depth 0
+        let mut lp = from;
+        let mut p0 = 0i32; let mut a0 = 0i32; let mut b0 = 0i32;
+        while lp < hend {
+            match &t[lp] {
+                Tk::Op("(") if p0 == 0 && a0 == 0 && b0 == 0 => break,
+                Tk::Op("(") => p0 += 1,
+                Tk::Op(")") => p0 -= 1,
+                Tk::Op("<") => a0 += 1,
+                Tk::Op(">") => { if a0 > 0 { a0 -= 1; } }
+                Tk::Op("[") => b0 += 1,
+                Tk::Op("]") => b0 -= 1,
+                _ => {}
+            }
+            lp += 1;
+        }
+        if lp >= hend { return Err("cimo: bad meta function header (no parens)".into()); }
+        let mut rp = lp + 1;
+        let mut pd = 1i32;
+        while rp < hend && pd > 0 {
+            match &t[rp] {
+                Tk::Op("(") => pd += 1,
+                Tk::Op(")") => pd -= 1,
+                _ => {}
+            }
+            if pd == 0 { break; }
+            rp += 1;
+        }
+        if rp >= hend { return Err("cimo: bad meta function header (unclosed parens)".into()); }
+        // function name: before `(`; skip explicit specialization `<...>` if present.
+        let mut name_idx = lp;
+        let mut spec_start: Option<usize> = None;
+        if lp > from && matches!(t[lp - 1], Tk::Op(">")) {
+            // find matching '<' backwards
+            let mut d = 0i32;
+            let mut k = lp - 1;
+            loop {
+                match &t[k] {
+                    Tk::Op(">") => d += 1,
+                    Tk::Op("<") => { d -= 1; if d == 0 { break; } }
+                    _ => {}
+                }
+                if k == 0 { break; }
+                k -= 1;
+            }
+            spec_start = Some(k);
+            name_idx = k;
+        }
+        if name_idx == 0 { return Err("cimo: missing function name".into()); }
+        let fname = match &t[name_idx - 1] { Tk::Id(w) => w.clone(), _ => return Err("cimo: bad function name".into()) };
+        let name_tok_idx = name_idx - 1;
+        let spec_args: Vec<Vec<Tk>> = match spec_start {
+            Some(k) => Self::split_commas(&t[k + 1..lp - 1]),
+            None => Vec::new(),
+        };
+        // return type tokens: from `from` up to name_tok_idx, stripping keywords and trailing `&`.
+        let mut ret_toks: Vec<Tk> = Vec::new();
+        let mut ret_ptr = false;
+        let mut k = from;
+        while k < name_tok_idx {
+            match &t[k] {
+                Tk::Id(w) if matches!(w.as_str(), "typename" | "const" | "constexpr" | "inline" | "static" | "class") => {}
+                Tk::Op("&") => { ret_ptr = true; }
+                Tk::Op("::") => { ret_toks.push(Tk::Op("::")); }
+                other => ret_toks.push(other.clone()),
+            }
+            k += 1;
+        }
+        // trim leading "typename" etc already skipped; also handle `typename X<...>::type` (tokens kept).
+        // params
+        let pspan = &t[lp + 1..rp];
+        let mut params: Vec<(Vec<Tk>, String)> = Vec::new();
+        if !pspan.is_empty() {
+            for piece in Self::split_commas(pspan) {
+                if piece.is_empty() { continue; }
+                // parameter name = last Id token
+                let mut nm_idx = None;
+                for (i, tk) in piece.iter().enumerate().rev() {
+                    if matches!(tk, Tk::Id(_)) { nm_idx = Some(i); break; }
+                }
+                let ni = match nm_idx { Some(i) => i, None => return Err("cimo: bad meta param".into()) };
+                let pname = match &piece[ni] { Tk::Id(w) => w.clone(), _ => unreachable!() };
+                let mut ty_toks: Vec<Tk> = piece[..ni].to_vec();
+                // strip leading `const`/`typename`/`class`
+                while matches!(ty_toks.first(), Some(Tk::Id(w)) if matches!(w.as_str(), "const" | "typename" | "class" | "struct")) { ty_toks.remove(0); }
+                // trailing `&` is a reference; `*` is pointer (kept)
+                while matches!(ty_toks.last(), Some(Tk::Op("&"))) { ty_toks.pop(); }
+                // arrays `T x[]` -> drop
+                if ty_toks.iter().any(|x| matches!(x, Tk::Op("["))) {
+                    ty_toks.clear();
+                }
+                params.push((ty_toks, pname));
+            }
+        }
+        self.i = hend;
+        Ok((MetaHeader { ret: ret_toks, ret_ptr, params }, fname, spec_args))
+    }
+
+    /// Header check for type-only templates that use SFINAE constructs.
+    fn count_partial_specs(&self) -> usize { self.meta_func_specs.len() }
+
+    /// Name of the function declared after `template<...>` (peeks past the return type).
+    fn peek_after_return_type_name(&self) -> Option<String> {
+        let mut j = self.i;
+        // skip constexpr/inline
+        while matches!(self.t.get(j), Some(Tk::Id(w)) if w == "constexpr" || w == "inline") { j += 1; }
+        if matches!(self.t.get(j), Some(Tk::Id(_))) {
+            if matches!(self.t.get(j + 1), Some(Tk::Id(w)) if !is_builtin_kw(w) || w == "string" || w == "String") {
+                return if let Tk::Id(n) = self.t.get(j + 1)? { Some(n.clone()) } else { None };
+            }
+            j += 1;
+            if matches!(self.t.get(j), Some(Tk::Op("<"))) {
+                let mut depth = 0i32;
+                while j < self.t.len() {
+                    match &self.t[j] { Tk::Op("<") => depth += 1, Tk::Op(">") => { depth -= 1; if depth == 0 { j += 1; break; } }, _ => {} }
+                    j += 1;
+                }
+            }
+            if matches!(self.t.get(j), Some(Tk::Op("*")) | Some(Tk::Op("&"))) { j += 1; }
+            if let Some(Tk::Id(n)) = self.t.get(j) { return Some(n.clone()); }
+        }
+        None
+    }
+
+    /// Parse a function template body after `template <...>` with pre-parsed parameters.
+    /// `is_spec` is true for `template<>` (explicit/full specialization).
+    /// `is_meta` indicates the declaration has value template parameters (handled by the
+    /// compile-time template engine instead of demos-core type monomorphization).
+    fn parse_template_func_with(&mut self, params: Vec<TParam>, is_spec: bool, meta_base: bool) -> Result<Func, String> {
+        let is_meta = meta_base && !is_spec;
+        while self.at_kw("constexpr") || self.at_kw("inline") { self.i += 1; }
+        if meta_base || self.header_uses_meta() {
+            return self.parse_meta_func_body(params, is_spec, meta_base);
         }
         let ret = self.ty()?;
-        let mut name = self.ident()?;
+        let name = self.ident()?;
         // Explicit specialization argument list after the name: `name<int>` (full) or
         // `name<T, int>` / `name<T*, int>` (partial).
         let mut spec_args: Vec<String> = Vec::new();
         if self.at_op("<") {
             self.i += 1;
             while !self.at_op(">") && !matches!(self.peek(), Tk::Eof) {
-                let mut arg = self.ident()?;
-                // pointer/reference suffix: `T*` / `T&` -> pattern wildcard placeholder
-                if self.at_op("*") || self.at_op("&") { self.i += 1; arg.push('*'); }
-                // Value-parameter declaration `int N` / `typename U` / `size_t N` — only when a
-                // placeholder identifier follows. A bare `int` right before `>` or `,` is a
-                // concrete type argument.
+                let mut arg = if let Tk::Num(n) = self.peek().clone() { self.i += 1; alloc::format!("{}", n) } else {
+                    let mut a = self.ident()?;
+                    while self.at_op("*") || self.at_op("&") { let op = if self.at_op("*") { "*" } else { "&" }; self.i += 1; a.push_str(op); }
+                    a
+                };
                 let is_decl_head = is_builtin_kw(&arg) || matches!(arg.as_str(), "typename" | "class" | "size_t");
                 if is_decl_head && matches!(self.peek(), Tk::Id(_)) {
                     arg = self.ident()?;
@@ -468,14 +1681,42 @@ impl P {
             }
             self.eat_op(">")?;
         }
-        let params = self.parse_params()?;
+        let params_ast = self.parse_params()?;
         self.eat_op("{")?;
+        let prev_in = core::mem::replace(&mut self.in_template, is_meta);
+        let prev_params = core::mem::replace(&mut self.decl_params, params.clone());
         let body = self.parse_block_body()?;
-        if !spec_args.is_empty() && is_spec {
-            // Full specialization: register under `name__<args>`.
-            name = alloc::format!("{}__{}", name, spec_args.join("_"));
-            return Ok(Func { name, tparams: Vec::new(), params, ret, body, is_static: false, is_export: false, defaults: Vec::new() });
+        self.in_template = prev_in;
+        self.decl_params = prev_params;
+        let tparam_names: Vec<String> = params.iter().map(|t| t.name.clone()).collect();
+        if is_meta {
+            self.func_params.insert(name.clone(), params.clone());
+            let f = Func { name, tparams: Vec::new(), params: params_ast, ret, body, is_static: false, is_export: false, defaults: Vec::new() };
+            self.meta_funcs.push(MetaFunc { func: f.clone(), params, pattern: Vec::new(), header: MetaHeader { ret: Vec::new(), ret_ptr: false, params: Vec::new() } });
+            return Ok(f);
         }
+        if meta_base && is_spec {
+            // Full specialization of a value function template: record its pattern so the meta
+            // engine can select it. The body is emitted only if instantiated.
+            let pattern: Vec<Pat> = spec_args.iter().map(|a| {
+                if let Ok(n) = a.parse::<i64>() { Pat::ExactVal(n) }
+                else if matches!(a.as_str(), "int" | "long" | "i64") { Pat::ExactType(String::from("int")) }
+                else if matches!(a.as_str(), "string" | "String" | "str") { Pat::ExactType(String::from("string")) }
+                else if matches!(a.as_str(), "double" | "float" | "f64") { Pat::ExactType(String::from("double")) }
+                else if matches!(a.as_str(), "bool") { Pat::ExactType(String::from("bool")) }
+                else if a.ends_with('*') { Pat::ExactType(norm_meta_type(a)) }
+                else { Pat::AnyType(String::new()) }
+            }).collect();
+            let f = Func { name: alloc::format!("{}__{}", name, spec_args.join("_")), tparams: Vec::new(), params: params_ast, ret, body, is_static: false, is_export: false, defaults: Vec::new() };
+            self.meta_func_specs.push((name.clone(), pattern, f.clone(), MetaHeader { ret: alloc::vec![Tk::Id(String::from("int"))], ret_ptr: false, params: f.params.iter().map(|(n, _)| (alloc::vec![Tk::Id(String::from("int"))], n.clone())).collect() }));
+            return Ok(f);
+        }
+        if is_spec && !spec_args.is_empty() {
+            let name = alloc::format!("{}__{}", name, spec_args.join("_"));
+            self.concrete_funcs.insert(name.clone());
+            return Ok(Func { name, tparams: Vec::new(), params: params_ast, ret, body, is_static: false, is_export: false, defaults: Vec::new() });
+        }
+
         if !spec_args.is_empty() && !is_spec {
             // Partial specialization: pattern = spec_args with template-parameter placeholders as
             // markers, concrete type arguments as literals. It is stored under the mangled
@@ -483,13 +1724,12 @@ impl P {
             let mut pattern: Vec<String> = Vec::new();
             for a in &spec_args {
                 let stem = a.trim_end_matches('*');
-                let is_placeholder = tparams.iter().any(|tp| tp == stem);
+                let is_placeholder = tparam_names.iter().any(|tp| tp == stem);
                 if is_placeholder && a.ends_with('*') {
                     pattern.push(String::from("*ptr"));
                 } else if is_placeholder {
                     pattern.push(String::from("*"));
                 } else {
-                    // Normalize concrete type tokens to the names used by call-site type args.
                     let norm = match a.as_str() {
                         "int" | "long" | "i64" => "i64",
                         "string" | "String" | "str" => "str",
@@ -501,12 +1741,11 @@ impl P {
                 }
             }
             let pname = alloc::format!("{}__partial__{}", name, pattern.join("_"));
-            let mut f = Func { name: pname, tparams, params, ret, body, is_static: false, is_export: false, defaults: Vec::new() };
-            // Remember the original base/pattern in `defaults`? Keep in name; demos-core parses.
+            let mut f = Func { name: pname, tparams: tparam_names, params: params_ast, ret, body, is_static: false, is_export: false, defaults: Vec::new() };
             let _ = &mut f;
             return Ok(f);
         }
-        Ok(Func { name, tparams, params, ret, body, is_static: false, is_export: false, defaults: Vec::new() })
+        Ok(Func { name, tparams: tparam_names, params: params_ast, ret, body, is_static: false, is_export: false, defaults: Vec::new() })
     }
 
     fn parse_params(&mut self) -> Result<Vec<(String, Ty)>, String> {
@@ -540,20 +1779,34 @@ impl P {
         let mut name = base_name.clone();
         // generic `class Box<T>` -> tparams; specialization `Box<int>` -> name Box<int>.
         let mut tparams = Vec::new();
+        let mut raw_args: Vec<String> = Vec::new();
+        let mut is_specialization = false;
         if self.at_op("<") {
             self.i += 1;
-            while !self.at_op(">") {
-                let mut a = self.ident()?;
-                if self.at_op("*") || self.at_op("&") { self.i += 1; a.push('*'); }
-                tparams.push(a);
+            let mut raw_toks: Vec<Vec<Tk>> = Vec::new();
+            while !self.at_op(">") && !matches!(self.peek(), Tk::Eof) {
+                let start = self.i;
+                let mut depth = 0i32;
+                while !matches!(self.peek(), Tk::Eof) {
+                    if self.at_op("<") { depth += 1; }
+                    else if self.at_op(">") { if depth == 0 { break; } depth -= 1; }
+                    else if self.at_op(",") && depth == 0 { break; }
+                    self.i += 1;
+                }
+                let slice = &self.t[start..self.i];
+                raw_args.push(tokens_text(slice));
+                raw_toks.push(slice.to_vec());
                 if self.at_op(",") { self.i += 1; } else { break; }
             }
             self.eat_op(">")?;
-            // A specialization pattern `<int>` / `<T*>` / `<T, int>` (as opposed to a generic
-            // class declaration `Box<T>`). A single bare placeholder (`<T>`) is generic.
-            let is_specialization = !(tparams.len() == 1 && !tparams[0].ends_with('*') && !matches!(tparams[0].as_str(), "int" | "i64" | "long" | "string" | "String" | "str" | "double" | "float" | "f64" | "bool")) || tparams.iter().any(|t| t.ends_with('*') || matches!(t.as_str(), "int" | "i64" | "long" | "string" | "String" | "str" | "double" | "float" | "f64" | "bool"));
+            // A generic declaration has exactly the template parameters as arguments
+            // (`template<typename T> class Box` → `<T>`, `template<int N> struct Fact` → `<N>`).
+            let is_generic = self.decl_params.len() == raw_args.len()
+                && self.decl_params.iter().zip(raw_args.iter()).all(|(tp, a)| a == &tp.name);
+            is_specialization = !is_generic;
+            for a in &raw_args { tparams.push(a.clone()); }
             if is_specialization {
-                // Build pattern key: concrete types normalized; type placeholders `*`; `T*` -> `*ptr`.
+                // Existing type-only specialization naming for demos-core (Box<int> / Box<*ptr>).
                 let pats: Vec<String> = tparams.iter().map(|t| {
                     if t.ends_with('*') {
                         let stem = t.trim_end_matches('*');
@@ -571,9 +1824,35 @@ impl P {
                         }
                     }
                 }).collect();
-                name = alloc::format!("{}<{}>", name, pats.join(","));
+                // Meta pattern (value args and placeholders)
+                let pattern: Vec<Pat> = raw_toks.iter().map(|toks| parse_pat_tokens(toks, &self.decl_params)).collect();
+                self.last_pattern = Some((base_name.clone(), pattern));
+                if !self.in_template {
+                    name = alloc::format!("{}<{}>", name, pats.join(","));
+                }
+            } else {
+                if self.in_template || !self.decl_params.is_empty() {
+                    let pat: Vec<Pat> = self.decl_params.iter().map(|tp| match tp.kind {
+                        TPKind::Type => Pat::AnyType(tp.name.clone()),
+                        TPKind::Int => Pat::AnyVal(tp.name.clone()),
+                        TPKind::Bool => Pat::BoolVal(tp.name.clone()),
+                    }).collect();
+                    self.last_pattern = Some((base_name.clone(), pat));
+                } else {
+                    self.last_pattern = None;
+                }
             }
             tparams.clear(); // specialization: no template parameters remain
+        } else if !self.decl_params.is_empty() {
+            // Generic declaration without written arguments: `template<int N> struct Fact { ... }`.
+            let pat: Vec<Pat> = self.decl_params.iter().map(|tp| match tp.kind {
+                TPKind::Type => Pat::AnyType(tp.name.clone()),
+                TPKind::Int => Pat::AnyVal(tp.name.clone()),
+                TPKind::Bool => Pat::BoolVal(tp.name.clone()),
+            }).collect();
+            self.last_pattern = Some((base_name.clone(), pat));
+        } else {
+            self.last_pattern = None;
         }
         // C++ inheritance: `class B : public A { ... }` (access specifiers skipped).
         let mut base: Option<String> = None;
@@ -619,6 +1898,86 @@ impl P {
         }
         let prev_fields = core::mem::replace(&mut self.cur_fields, fields.iter().map(|(n, _)| n.clone()).collect());
         while !self.at_op("}") {
+            // `static const int value = expr;` / `static constexpr ...` compile-time constant.
+            if self.at_kw("static") || self.at_kw("constexpr") || self.at_kw("const") || self.at_kw("inline") {
+                let save = self.i;
+                while self.at_kw("static") || self.at_kw("constexpr") || self.at_kw("const") || self.at_kw("inline") || self.at_kw("public") || self.at_kw("private") || self.at_kw("protected") { self.i += 1; }
+                if matches!(self.peek(), Tk::Id(_)) && matches!(self.peek_n(1), Tk::Id(_)) && matches!(self.peek_n(2), Tk::Op("=")) {
+                    let _ty = self.ident()?;
+                    let cname = self.ident()?;
+                    self.eat_op("=")?;
+                    let start = self.i;
+                    let mut depth = 0i32;
+                    while !matches!(self.peek(), Tk::Eof) {
+                        if self.at_op("(") || self.at_op("{") || self.at_op("[") { depth += 1; }
+                        else if self.at_op(")") || self.at_op("}") || self.at_op("]") { depth -= 1; }
+                        else if self.at_op(";") && depth == 0 { break; }
+                        self.i += 1;
+                    }
+                    let toks: Vec<Tk> = self.t[start..self.i].to_vec();
+                    self.eat_op(";")?;
+                    self.cur_consts.push((cname, toks));
+                    continue;
+                }
+                if self.at_op(":") { self.i += 1; }
+                else { self.i = save; }
+            }
+            if self.at_kw("static_assert") {
+                self.i += 1;
+                self.eat_op("(")?;
+                let start = self.i;
+                let mut depth = 0i32;
+                while !matches!(self.peek(), Tk::Eof) {
+                    if self.at_op("(") { depth += 1; }
+                    else if self.at_op(")") { if depth == 0 { break; } depth -= 1; }
+                    self.i += 1;
+                }
+                let toks = self.t[start..self.i].to_vec();
+                self.eat_op(")")?;
+                self.eat_op(";")?;
+                self.cur_consts.push((String::from("__assert"), toks));
+                continue;
+            }
+            // `using type = T;` / `typedef T type;` inside a class: captured as a type alias
+            // (used by SFINAE traits such as `enable_if<...>::type`).
+            if self.at_kw("using") {
+                let save = self.i;
+                self.i += 1;
+                if let Ok(aname) = self.ident() {
+                    if self.at_op("=") {
+                        self.i += 1;
+                        let start = self.i;
+                        while !self.at_op(";") && !matches!(self.peek(), Tk::Eof) { self.i += 1; }
+                        let toks = self.t[start..self.i].to_vec();
+                        self.eat_op(";")?;
+                        self.cur_aliases.push((aname, toks));
+                        continue;
+                    }
+                }
+                self.i = save;
+                while !self.at_op(";") && !matches!(self.peek(), Tk::Eof) { self.i += 1; }
+                if self.at_op(";") { self.i += 1; }
+                continue;
+            }
+            if self.at_kw("typedef") {
+                let save = self.i;
+                self.i += 1;
+                let start = self.i;
+                while !self.at_op(";") && !matches!(self.peek(), Tk::Eof) { self.i += 1; }
+                let toks = self.t[start..self.i].to_vec();
+                self.eat_op(";")?;
+                if toks.len() >= 2 {
+                    if let Tk::Id(aname) = &toks[toks.len() - 1] {
+                        if matches!(toks[toks.len() - 2], Tk::Id(_)) {
+                            let rhs = toks[..toks.len() - 1].to_vec();
+                            self.cur_aliases.push((aname.clone(), rhs));
+                            continue;
+                        }
+                    }
+                }
+                let _ = save;
+                continue;
+            }
             // A member is a method if it looks like `Type name(` (has a following '(' after name)
             // else `Type name;`  (field). Access modifiers `public:`/`private:` are skipped.
             if self.at_kw("public") || self.at_kw("private") || self.at_kw("protected") || self.at_kw("virtual") || self.at_kw("override") || self.at_kw("static") || self.at_kw("inline") {
@@ -794,6 +2153,34 @@ impl P {
                 _ => None,
             };
             return Ok(Stmt::Let(name, dt, e));
+        }
+        // Value/class template declaration `Box<7> b(1);` / `Fact<5> f;` — compile-time
+        // instantiation (value parameters are substituted into a concrete struct).
+        if matches!(self.peek(), Tk::Id(w) if w != "std" && w != "vector") && matches!(self.peek_n(1), Tk::Op("<")) {
+            let save0 = self.i;
+            let base0 = self.ident()?;
+            let is_meta_decl = self.class_params.get(&base0).map(|ps| ps.iter().any(|t| t.kind != TPKind::Type)).unwrap_or(false)
+                || self.meta_classes.iter().any(|mc| mc.base == base0 && mc.params.iter().any(|t| t.kind != TPKind::Type));
+            if is_meta_decl && !self.concrete_funcs.contains(&base0) {
+                // Do not treat `Type<args>(...)` expression statements as declarations.
+                if let Ok(targs) = self.parse_template_args_exprs() {
+                    if matches!(self.peek(), Tk::Id(_)) && !matches!(self.peek_n(1), Tk::Op("<")) {
+                        let vname = self.ident()?;
+                        let mut ctor: Vec<Expr> = Vec::new();
+                        if self.at_op("(") {
+                            self.i += 1;
+                            if !self.at_op(")") { loop { ctor.push(self.expr()?); if self.at_op(",") { self.i += 1; } else { break; } } }
+                            self.eat_op(")")?;
+                        }
+                        self.eat_op(";")?;
+                        let node = Expr::Call(String::from("__tmpl_new"), alloc::vec![
+                            Expr::Str(base0), Expr::List(targs), Expr::List(ctor),
+                        ]);
+                        return Ok(Stmt::Let(vname, None, node));
+                    }
+                }
+                self.i = save0;
+            } else { self.i = save0; }
         }
         // Template-class declaration `Box<int> b(42);` / `Box<int> b;` — type args erased.
         if matches!(self.peek(), Tk::Id(w) if w != "std" && w != "vector") && matches!(self.peek_n(1), Tk::Op("<")) {
@@ -1004,10 +2391,28 @@ impl P {
         }
         if self.at_kw("break") { self.i += 1; self.eat_op(";")?; return Ok(Stmt::Break); }
         if self.at_kw("continue") { self.i += 1; self.eat_op(";")?; return Ok(Stmt::Continue); }
-        if self.at_kw("if") {
+        if self.at_kw("static_assert") {
             self.i += 1;
             self.eat_op("(")?;
-            let c = self.expr()?;
+            let cond = self.expr()?;
+            let mut msg = Expr::Str(String::new());
+            if self.at_op(",") { self.i += 1; msg = self.expr()?; }
+            self.eat_op(")")?;
+            self.eat_op(";")?;
+            return Ok(Stmt::ExprStmt(Expr::Call(String::from("__static_assert"), alloc::vec![cond, msg])));
+        }
+        if self.at_kw("using") || self.at_kw("typedef") {
+            while !self.at_op(";") && !matches!(self.peek(), Tk::Eof) { self.i += 1; }
+            if self.at_op(";") { self.i += 1; }
+            return Ok(Stmt::ExprStmt(Expr::Int(0)));
+        }
+        if self.at_kw("if") {
+            self.i += 1;
+            let is_ce = self.at_kw("constexpr") || self.at_kw("consteval");
+            if is_ce { self.i += 1; }
+            self.eat_op("(")?;
+            let mut c = self.expr()?;
+            if is_ce { c = Expr::Call(String::from("__if_constexpr"), alloc::vec![c]); }
             self.eat_op(")")?;
             let then = self.parse_block_as_stmts()?;
             let els = if self.at_kw("else") { self.i += 1; if self.at_kw("if") { alloc::vec![self.parse_stmt()?] } else { self.parse_block_as_stmts()? } } else { Vec::new() };
@@ -1283,11 +2688,42 @@ impl P {
             Tk::Id(w) if w == "false" => Ok(Expr::Bool(false)),
             Tk::Id(w) if w == "nullptr" || w == "NULL" => Ok(Expr::Int(0)),
             Tk::Id(w) if w == "this" => { self.finish_call(String::from("this")) }
+            Tk::Id(w) if w == "sizeof" => {
+                // `sizeof(type-or-expr)`: compile-time size in bytes (resolved during template
+                // instantiation when the argument is a template parameter).
+                if self.at_op("(") {
+                    self.i += 1;
+                    let start = self.i;
+                    let mut depth = 0i32;
+                    while !matches!(self.peek(), Tk::Eof) {
+                        if self.at_op("(") { depth += 1; }
+                        else if self.at_op(")") { if depth == 0 { break; } depth -= 1; }
+                        self.i += 1;
+                    }
+                    let txt = tokens_text(&self.t[start..self.i]);
+                    self.eat_op(")")?;
+                    return Ok(Expr::Call(String::from("__sizeof"), alloc::vec![Expr::Str(txt)]));
+                }
+                let _ = w;
+                return Err("cimo: expected sizeof(".into());
+            }
             Tk::Id(w) if w == "new" => {
                 // `new Type` / `new Type(args)` -> a record of that type. Template class
                 // `new Box<int>(args)` keeps its type arguments so monomorphization can pick the
                 // right specialization.
                 let mut tyname = self.ident()?;
+                // Value class-template construction `new Box<7>(...)`.
+                if self.at_op("<") && (self.class_params.get(&tyname).map(|ps| ps.iter().any(|t| t.kind != TPKind::Type)).unwrap_or(false)
+                    || self.meta_classes.iter().any(|mc| mc.base == tyname && mc.params.iter().any(|t| t.kind != TPKind::Type))) {
+                    let targs = self.parse_template_args_exprs()?;
+                    let mut args = Vec::new();
+                    if self.at_op("(") {
+                        self.i += 1;
+                        if !self.at_op(")") { loop { args.push(self.expr()?); if self.at_op(",") { self.i += 1; } else { break; } } }
+                        self.eat_op(")")?;
+                    }
+                    return Ok(Expr::Call(String::from("__tmpl_new"), alloc::vec![Expr::Str(tyname), Expr::List(targs), Expr::List(args)]));
+                }
                 if self.at_op("<") {
                     let mut targs: Vec<String> = Vec::new();
                     self.i += 1;
@@ -1315,6 +2751,39 @@ impl P {
                 Ok(Expr::Call(alloc::format!("__new_{}", tyname), args))
             }
             Tk::Id(name) => {
+                // Value class-template static member `Fact<5>::value` / `Box<7>::size`.
+                if self.at_op("<") {
+                    let is_meta_cls = self.class_params.get(&name).map(|ps| ps.iter().any(|t| t.kind != TPKind::Type)).unwrap_or(false)
+                        || self.meta_classes.iter().any(|mc| mc.base == name && mc.params.iter().any(|t| t.kind != TPKind::Type));
+                    if is_meta_cls {
+                        let targs = self.parse_template_args_exprs()?;
+                        if self.at_op("::") {
+                            self.i += 1;
+                            let member = self.ident()?;
+                            let cls = Expr::Call(String::from("__tmpl_type"), {
+                                let mut v = alloc::vec![Expr::Str(name)];
+                                v.extend(targs);
+                                v
+                            });
+                            return Ok(Expr::Call(String::from("__tmpl_static"), alloc::vec![cls, Expr::Str(member)]));
+                        }
+                        return Ok(Expr::Call(String::from("__tmpl_type"), {
+                            let mut v = alloc::vec![Expr::Str(name)];
+                            v.extend(targs);
+                            v
+                        }));
+                    }
+                }
+                // `M::value` where M is a compile-time constant holder / meta class template.
+                if self.at_op("::") && matches!(self.peek_n(1), Tk::Id(_)) {
+                    let member = if let Tk::Id(m) = self.peek_n(1).clone() { m } else { String::new() };
+                    let is_meta_holder = self.meta_classes.iter().any(|mc| mc.base == name && !mc.consts.is_empty()) || self.meta_consts.contains_key(&name);
+                    if is_meta_holder {
+                        self.i += 2;
+                        let cls = Expr::Call(String::from("__tmpl_type"), alloc::vec![Expr::Str(name)]);
+                        return Ok(Expr::Call(String::from("__tmpl_static"), alloc::vec![cls, Expr::Str(member)]));
+                    }
+                }
                 // `ns::name` — qualified call: resolve by the unqualified name (namespaces are inlined).
                 if self.at_op("::") && matches!(self.peek_n(1), Tk::Id(_)) {
                     let mut n2 = name.clone();
@@ -1346,6 +2815,33 @@ impl P {
                     return Ok(Expr::Int(*v));
                 }
                 if self.at_op("<") {
+                    let is_meta = self.func_params.get(&name).map(|ps| ps.iter().any(|t| t.kind != TPKind::Type)).unwrap_or(false)
+                        || self.meta_funcs.iter().any(|mf| mf.func.name == name && mf.params.iter().any(|t| t.kind != TPKind::Type));
+                    if is_meta {
+                        let targs = self.parse_template_args_exprs()?;
+                        if self.at_op("::") {
+                            self.i += 1;
+                            let member = self.ident()?;
+                            let cls = Expr::Call(String::from("__tmpl_type"), {
+                                let mut v = alloc::vec![Expr::Str(name)];
+                                v.extend(targs);
+                                v
+                            });
+                            return Ok(Expr::Call(String::from("__tmpl_static"), alloc::vec![cls, Expr::Str(member)]));
+                        }
+                        if self.at_op("(") {
+                            self.i += 1;
+                            let mut cargs = Vec::new();
+                            if !self.at_op(")") { loop { cargs.push(self.expr()?); if self.at_op(",") { self.i += 1; } else { break; } } }
+                            self.eat_op(")")?;
+                            return Ok(Expr::Call(String::from("__tmpl_call"), alloc::vec![Expr::Str(name), Expr::List(targs), Expr::List(cargs)]));
+                        }
+                        return Ok(Expr::Call(String::from("__tmpl_type"), {
+                            let mut v = alloc::vec![Expr::Str(name)];
+                            v.extend(targs);
+                            v
+                        }));
+                    }
                     // template call `f<T>(...)`: consume `<...>` into the name `f<T>`.
                     let save = self.i;
                     self.i += 1;
@@ -1357,6 +2853,16 @@ impl P {
                     }
                     if ok && self.at_op(">") {
                         self.i += 1;
+                        if self.at_op("::") && matches!(self.peek_n(1), Tk::Id(_)) {
+                            self.i += 1;
+                            let member = self.ident()?;
+                            let cls = Expr::Call(String::from("__tmpl_type"), {
+                                let mut v = alloc::vec![Expr::Str(name)];
+                                for a in args { v.push(Expr::Str(a)); }
+                                v
+                            });
+                            return Ok(Expr::Call(String::from("__tmpl_static"), alloc::vec![cls, Expr::Str(member)]));
+                        }
                         let mut callee = name;
                         callee.push('<');
                         callee.push_str(&args.join(","));
@@ -1452,6 +2958,1232 @@ impl P {
             _ => Err("cimo: bad primary".to_string()),
         }
     }
+    // ================================================================================
+    // Compile-time template metaprogramming engine (cimo)
+    // ================================================================================
+    // Handles value template parameters, recursive class/function template instantiation,
+    // `static const` class members, `if constexpr`, `sizeof`, `static_assert`, constexpr
+    // functions and SFINAE (`enable_if<...>::type` in return types). Instances are lowered to
+    // ordinary functions/structs in the shared target-agnostic AST before demos-core emit.
+
+    fn sanitize_ident(s: &str) -> String {
+        let mut out = String::new();
+        for c in s.chars() {
+            if c.is_ascii_alphanumeric() || c == '_' { out.push(c); }
+            else if c == '*' { out.push_str("ptr"); }
+            else if c == ' ' { }
+            else { out.push('_'); }
+        }
+        if out.is_empty() { out.push('x'); }
+        out
+    }
+
+    fn targs_key(targs: &[TArg]) -> String {
+        targs.iter().map(|a| Self::sanitize_ident(&a.key())).collect::<Vec<_>>().join("_")
+    }
+
+    fn meta_mangle(base: &str, targs: &[TArg]) -> String {
+        if targs.is_empty() { return base.to_string(); }
+        alloc::format!("{}__{}", base.trim_start_matches("std::"), Self::targs_key(targs))
+    }
+
+    fn meta_class_mangle(base: &str, targs: &[TArg]) -> String {
+        if targs.is_empty() { return Self::sanitize_ident(base); }
+        alloc::format!("{}__{}", Self::sanitize_ident(base), Self::targs_key(targs))
+    }
+
+    /// Select the most specific matching meta class for `base<targs>` and build its env.
+    fn select_meta_class(&self, base: &str, args: &[TArg]) -> Option<(usize, MetaEnv)> {
+        let bshort = base.rsplit("::").next().unwrap_or(base);
+        let mut best: Option<(usize, usize, MetaEnv)> = None; // (score, idx, env)
+        for (idx, mc) in self.meta_classes.iter().enumerate() {
+            if mc.base != base && mc.base != bshort { continue; }
+            if mc.pattern.len() != args.len() { continue; }
+            let mut env = MetaEnv::new();
+            let mut ok = true;
+            let mut score = 0usize;
+            let mut seen_names: Vec<String> = Vec::new();
+            for (pat, a) in mc.pattern.iter().zip(args.iter()) {
+                if !pat_match(pat, a, &mut env) { ok = false; break; }
+                score += pat_specificity(pat);
+                // A pattern variable repeated across positions constrains the specialization
+                // (e.g. `is_same<A, A>`): count it as more specific than independent wildcards.
+                let pname = match pat {
+                    Pat::AnyType(n) | Pat::PtrType(n) | Pat::AnyVal(n) | Pat::BoolVal(n) => Some(n.clone()),
+                    _ => None,
+                };
+                if let Some(n) = pname {
+                    if seen_names.iter().any(|x| x == &n) { score += 2; }
+                    seen_names.push(n);
+                }
+            }
+            if !ok { continue; }
+            // A specialization (params empty) outranks a generic template with the same score.
+            let bonus = if mc.params.is_empty() { 100 } else { 0 };
+            let total = score + bonus;
+            if best.as_ref().map(|(s, _, _)| total > *s).unwrap_or(true) {
+                best = Some((total, idx, env));
+            }
+        }
+        best.map(|(_, i, e)| (i, e))
+    }
+
+    /// Resolve a type (token form) to a canonical type name, substituting template parameters
+    /// and instantiating `enable_if<...>::type` / `conditional<...>::type` / trait aliases.
+    /// Returns None when a SFINAE condition is false.
+    fn resolve_meta_type_tokens(&mut self, toks: &[Tk], env: &MetaEnv, depth: usize) -> Option<String> {
+        if depth > 64 { return None; }
+        // strip decoration keywords
+        let mut t: Vec<Tk> = toks.iter().cloned().filter(|tk| !matches!(tk, Tk::Id(w) if matches!(w.as_str(), "typename" | "class" | "const" | "struct" | "volatile"))).collect();
+        if t.is_empty() { return Some(String::from("void")); }
+        // pointer / reference suffix
+        let mut is_ptr = false;
+        while matches!(t.last(), Some(Tk::Op("*") | Tk::Op("&"))) {
+            if matches!(t.last(), Some(Tk::Op("*"))) { is_ptr = true; }
+            t.pop();
+        }
+        if t.is_empty() { return None; }
+        // `X<...>::member` pattern: find the top-level `::` (outside `<...>` / `(...)`).
+        let mut ang = 0i32; let mut par = 0i32;
+        let mut top_cc: Option<usize> = None;
+        for (i, tk) in t.iter().enumerate() {
+            match tk {
+                Tk::Op("<") => ang += 1,
+                Tk::Op(">") => { if ang > 0 { ang -= 1; } }
+                Tk::Op("(") => par += 1,
+                Tk::Op(")") => par -= 1,
+                Tk::Op("::") if ang == 0 && par == 0 => { top_cc = Some(i); break; }
+                _ => {}
+            }
+        }
+        if let Some(cc) = top_cc {
+            let left = &t[..cc];
+            let right = &t[cc + 1..];
+            if right.len() == 1 {
+                if let Tk::Id(member) = &right[0] {
+                    // split left into base + template args
+                    if let Some(lt) = left.iter().position(|tk| matches!(tk, Tk::Op("<"))) {
+                        let base = tokens_text(&left[..lt]);
+                        let args_toks = &left[lt + 1..left.len().saturating_sub(1)];
+                        let pieces = Self::split_commas(args_toks);
+                        // special traits: enable_if / conditional
+                        let bshort = base.rsplit("::").next().unwrap_or(&base);
+                        if bshort == "enable_if" {
+                            if pieces.is_empty() || pieces.len() > 2 { return None; }
+                            let cond = self.eval_const_piece(&pieces[0], env, depth + 1)?;
+                            if cond == 0 { return None; }
+                            let res = if pieces.len() == 2 { self.resolve_meta_type_tokens(&pieces[1], env, depth + 1)? } else { String::from("void") };
+                            return Some(if is_ptr { alloc::format!("{}*", res) } else { res });
+                        }
+                        if bshort == "conditional" {
+                            if pieces.len() != 3 { return None; }
+                            let cond = self.eval_const_piece(&pieces[0], env, depth + 1)?;
+                            let pick = if cond != 0 { &pieces[1] } else { &pieces[2] };
+                            let res = self.resolve_meta_type_tokens(pick, env, depth + 1)?;
+                            return Some(if is_ptr { alloc::format!("{}*", res) } else { res });
+                        }
+                        // general meta class alias/trait lookup
+                        let mut targs = Vec::new();
+                        for piece in &pieces {
+                            // A template argument piece is an expression (it may nest `X<..>::value`
+                            // static constants or template parameters); evaluate it as such first.
+                            targs.push(self.eval_targ_piece(piece, env, depth + 1)?);
+                        }
+                        if member == "type" || member == "value" || !member.is_empty() {
+                            // instantiate the class and look up alias / constant `member`
+                            let (ci, cenv) = self.select_meta_class(&base, &targs)?;
+                            let mc = self.meta_classes.get(ci)?.clone();
+                            if let Some((_, alias)) = mc.aliases.iter().find(|(n, _)| n == member) {
+                                let res = self.resolve_meta_type_tokens(alias, &cenv, depth + 1)?;
+                                return Some(if is_ptr { alloc::format!("{}*", res) } else { res });
+                            }
+                            if member != "type" {
+                                // constant member: used in constant contexts; return its textual
+                                // value so token-level callers can evaluate it.
+                                if let Some(v) = self.eval_class_const(&base, &targs, member, depth + 1) {
+                                    return Some(alloc::format!("{}", v));
+                                }
+                                return None;
+                            }
+                            // A class without the requested alias is a substitution failure
+                            // (e.g. the primary `enable_if<false, T>` template has no `::type`).
+                            return None;
+                        }
+                        return None;
+                    }
+                    // non-template class alias
+                    let bshort = tokens_text(left);
+                    if let Some((ci, _)) = self.select_meta_class(&bshort, &[]) {
+                        let mc = self.meta_classes.get(ci)?.clone();
+                        if let Some((_, alias)) = mc.aliases.iter().find(|(n, _)| n == member) {
+                            let res = self.resolve_meta_type_tokens(alias, &MetaEnv::new(), depth + 1)?;
+                            return Some(if is_ptr { alloc::format!("{}*", res) } else { res });
+                        }
+                    }
+                    return None;
+                }
+            }
+            return None;
+        }
+        // nested template type `Foo<...>`
+        if let Some(lt) = t.iter().position(|tk| matches!(tk, Tk::Op("<"))) {
+            let base = tokens_text(&t[..lt]);
+            let bshort = base.rsplit("::").next().unwrap_or(&base);
+            // templates we know: meta classes get instantiated to their mangled concrete name
+            if self.meta_classes.iter().any(|mc| mc.base == bshort || mc.base == base) {
+                let pieces = Self::split_commas(&t[lt + 1..t.len().saturating_sub(1)]);
+                let mut targs = Vec::new();
+                for piece in &pieces { targs.push(self.eval_targ_tokens(piece, env, depth + 1)?); }
+                let (_, cenv) = self.select_meta_class(&base, &targs)?;
+                let m = Self::meta_class_mangle(&base, &targs);
+                self.ensure_meta_class_instantiated(&base, &targs, &cenv, depth + 1)?;
+                return Some(if is_ptr { alloc::format!("{}*", m) } else { m });
+            }
+            return Some(tokens_text(&t));
+        }
+        // single identifier
+        if t.len() == 1 {
+            if let Tk::Id(w) = &t[0] {
+                if let Some(tv) = env.types.get(w) { return Some(if is_ptr { alloc::format!("{}*", tv) } else { tv.clone() }); }
+                let n = norm_meta_type(w);
+                if matches!(n.as_str(), "int" | "double" | "string" | "bool" | "void") {
+                    return Some(if is_ptr { alloc::format!("{}*", n) } else { n });
+                }
+                if let Some(tv) = env.types.get(w.as_str()) { return Some(if is_ptr { alloc::format!("{}*", tv) } else { tv.clone() }); }
+                // known non-template class or template name
+                return Some(if is_ptr { alloc::format!("{}*", n) } else { n });
+            }
+        }
+        // fallback: raw text
+        Some(tokens_text(&t))
+    }
+
+    /// Evaluate one template-argument token slice (between commas): parse it as an expression
+    /// (handling nested `X<..>::member` static constants and builtins like `sizeof`) and fold
+    /// it to a TArg.
+    fn eval_targ_piece(&mut self, toks: &[Tk], env: &MetaEnv, depth: usize) -> Option<TArg> {
+        if depth > 128 { return None; }
+        // Unwrap a single balanced outer parenthesis `(expr)`.
+        let mut t: &[Tk] = toks;
+        loop {
+            if t.len() >= 2 && matches!(t.first(), Some(Tk::Op("("))) && matches!(t.last(), Some(Tk::Op(")"))) {
+                let mut d = 0i32; let mut ok = true;
+                for (i, tk) in t.iter().enumerate() {
+                    match tk { Tk::Op("(") => d += 1, Tk::Op(")") => { d -= 1; if d == 0 && i != t.len() - 1 { ok = false; break; } }, _ => {} }
+                }
+                if ok { t = &t[1..t.len() - 1]; continue; }
+            }
+            break;
+        }
+        if t.is_empty() { return None; }
+        // Try parsing as an expression when it involves compile-time constructs (nested `::`,
+        // `sizeof`, arithmetic, or comparisons). Pure type tokens (a single identifier or `T*`)
+        // fall through to eval_targ_tokens.
+        let has_value_ops = t.iter().any(|tk| matches!(tk, Tk::Num(_) | Tk::Op("+") | Tk::Op("-") | Tk::Op("/") | Tk::Op("%") | Tk::Op("==") | Tk::Op("!=") | Tk::Op("<=") | Tk::Op(">=") | Tk::Op("&&") | Tk::Op("||") | Tk::Op("!") | Tk::Op("?")));
+        let has_static = t.iter().any(|tk| matches!(tk, Tk::Op("::")));
+        let has_sizeof = t.iter().any(|tk| matches!(tk, Tk::Id(w) if w == "sizeof"));
+        if has_value_ops || has_static || has_sizeof {
+            let mut ep = EP { t: t.to_vec(), i: 0 };
+            if let Ok(e) = ep.expr() {
+                if matches!(ep.peek(), Tk::Eof) {
+                    if let Some(v) = self.eval_const_ast(&e, env, depth + 1) { return Some(TArg::Val(v)); }
+                }
+            }
+        }
+        self.eval_targ_tokens(t, env, depth + 1)
+    }
+
+    /// Evaluate a constant-expression token slice that may contain nested template static
+    /// constants (`X<..>::value`). Returns None if it is not a constant expression.
+    fn eval_const_piece(&mut self, toks: &[Tk], env: &MetaEnv, depth: usize) -> Option<i64> {
+        if depth > 128 { return None; }
+        let t: &[Tk] = if toks.len() >= 2 && matches!(toks.first(), Some(Tk::Op("("))) && matches!(toks.last(), Some(Tk::Op(")"))) {
+            let mut d = 0i32;
+            let mut wraps = true;
+            for (i, tk) in toks.iter().enumerate() {
+                match tk {
+                    Tk::Op("(") => d += 1,
+                    Tk::Op(")") => { d -= 1; if d == 0 && i != toks.len() - 1 { wraps = false; break; } }
+                    _ => {}
+                }
+            }
+            if wraps && d == 0 { &toks[1..toks.len() - 1] } else { toks }
+        } else { toks };
+        if t.is_empty() { return None; }
+        let mut ep = EP { t: t.to_vec(), i: 0 };
+        if let Ok(e) = ep.expr() {
+            if matches!(ep.peek(), Tk::Eof) {
+                if let Some(v) = self.eval_const_ast(&e, env, depth + 1) { return Some(v); }
+            }
+        }
+        self.eval_const_tokens(t, env, depth + 1)
+    }
+
+    /// `sizeof(type-or-template-param)`: substitute template parameters textually first; for
+    /// builtin / pointer types report the C++ size directly, otherwise resolve the type (e.g. a
+    /// class template instantiation) and size that.
+    fn sizeof_text(&mut self, txt: &str, env: &MetaEnv, depth: usize) -> i64 {
+        let subst = subst_type_text(txt, env);
+        let compact: String = subst.chars().filter(|c| !c.is_whitespace()).collect();
+        let plain = compact.strip_prefix("typename").unwrap_or(&compact);
+        let is_simple = plain.ends_with('*') || plain.ends_with('&') || matches!(plain,
+            "char" | "signedchar" | "unsignedchar" | "bool" | "short" | "unsignedshort" |
+            "int" | "unsigned" | "unsignedint" | "long" | "float" | "longlong" | "unsignedlong" |
+            "double" | "size_t" | "string" | "std::string" | "void");
+        if is_simple { return meta_sizeof_text(plain); }
+        let toks = tokenize_simple(&subst);
+        if let Some(r) = self.resolve_meta_type_tokens(&toks, env, depth + 1) {
+            return meta_sizeof_text(&r);
+        }
+        meta_sizeof_text(plain)
+    }
+
+    /// Evaluate a template argument token slice into a TArg (type or integer value).
+    fn eval_targ_tokens(&mut self, toks: &[Tk], env: &MetaEnv, depth: usize) -> Option<TArg> {
+        if depth > 64 { return None; }
+        let cleaned: Vec<Tk> = toks.iter().cloned().filter(|tk| !matches!(tk, Tk::Id(w) if matches!(w.as_str(), "typename" | "const" | "class"))).collect();
+        if cleaned.is_empty() { return None; }
+        // Decide type vs value: a token sequence is a TYPE when it ends with `*`, or it is a
+        // simple type name (builtin / template param bound to a type / known class template) with
+        // no arithmetic at all, and it is not a bound value parameter or numeric expression.
+        let has_ptr = matches!(cleaned.last(), Some(Tk::Op("*")));
+        let num_tok = cleaned.iter().any(|tk| matches!(tk, Tk::Num(_)));
+        let arith_op = cleaned.iter().any(|tk| matches!(tk, Tk::Op("+") | Tk::Op("-") | Tk::Op("/") | Tk::Op("%") | Tk::Op("==") | Tk::Op("!=") | Tk::Op("<=") | Tk::Op(">=")));
+        let simple_type_name = cleaned.len() == 1 && match &cleaned[0] {
+            Tk::Id(w) => {
+                if env.vals.contains_key(w) { false }
+                else if env.types.contains_key(w) { true }
+                else if matches!(w.as_str(), "int"|"long"|"i64"|"size_t"|"unsigned"|"string"|"String"|"str"|"double"|"float"|"f64"|"bool"|"void"|"char") { true }
+                else { self.meta_classes.iter().any(|mc| &mc.base == w) }
+            }
+            _ => false,
+        };
+        let template_type = matches!(cleaned.first(), Some(Tk::Id(w)) if self.meta_classes.iter().any(|mc| &mc.base == w))
+            && cleaned.iter().any(|tk| matches!(tk, Tk::Op("<"))) && !arith_op && !num_tok;
+        if has_ptr || simple_type_name || template_type {
+            if let Some(t) = self.resolve_meta_type_tokens(&cleaned, env, depth + 1) { return Some(TArg::Type(t)); }
+        }
+        if let Some(v) = self.eval_const_tokens(&cleaned, env, depth + 1) { return Some(TArg::Val(v)); }
+        if let Some(t) = self.resolve_meta_type_tokens(&cleaned, env, depth + 1) { return Some(TArg::Type(t)); }
+        None
+    }
+
+    /// Ensure a meta class instantiation exists in `generated_structs` (for methods/fields).
+    fn ensure_meta_class_instantiated(&mut self, base: &str, args: &[TArg], env: &MetaEnv, depth: usize) -> Option<String> {
+        if depth > 64 { return None; }
+        let mangled = Self::meta_class_mangle(base, args);
+        if self.generated_structs.iter().any(|sd| sd.name == mangled) { return Some(mangled); }
+        let key = alloc::format!("{}<{}>", base, args.iter().map(|a| a.key()).collect::<Vec<_>>().join(","));
+        if self.meta_env_cache.contains_key(&key) { return Some(mangled); }
+        let (ci, _) = self.select_meta_class(base, args)?;
+        let mc = self.meta_classes.get(ci)?.clone();
+        // prevent re-entry
+        self.meta_env_cache.insert(key, (mangled.clone(), env.clone()));
+        // evaluate static const members
+        let mut consts: BTreeMap<String, i64> = BTreeMap::new();
+        for (name, toks) in &mc.consts {
+            if name == "__assert" {
+                // static_assert(cond, "msg")
+                let pieces = Self::split_commas(toks);
+                let cond = pieces.first().and_then(|p| self.eval_const_tokens(p, env, depth + 1));
+                if cond != Some(1) && cond != Some(0) {
+                    // unresolvable condition -> report assertion failure (fail closed)
+                    self.last_error = Some(String::from("static_assert failed"));
+                    return None;
+                }
+                if cond == Some(0) {
+                    let msg = pieces.get(1).map(|p| tokens_text(p)).unwrap_or_default();
+                    self.last_error = Some(alloc::format!("static_assert failed: {}", msg));
+                    return None;
+                }
+                continue;
+            }
+            if let Some(v) = self.eval_const_tokens(toks, env, depth + 1) {
+                consts.insert(name.clone(), v);
+            }
+        }
+        self.generated_consts.insert(mangled.clone(), consts);
+        // resolve aliases
+        let mut aliases: BTreeMap<String, String> = BTreeMap::new();
+        for (name, toks) in &mc.aliases {
+            if let Some(t) = self.resolve_meta_type_tokens(toks, env, depth + 1) {
+                aliases.insert(name.clone(), t);
+            }
+        }
+        self.generated_aliases.insert(mangled.clone(), aliases);
+        // rewrite methods
+        let mut sd = mc.sd.clone();
+        sd.name = mangled.clone();
+        sd.tparams.clear();
+        if let Some(b) = sd.base.clone() {
+            let btoks = tokenize_simple(&b);
+            sd.base = self.resolve_meta_type_tokens(&btoks, env, depth + 1);
+        }
+        for f in sd.methods.iter_mut() {
+            let saved_locals = core::mem::take(&mut self.local_var_types);
+            let body = core::mem::take(&mut f.body);
+            let rw = self.rewrite_stmts(body, env, depth + 1);
+            self.local_var_types = saved_locals;
+            f.body = rw.unwrap_or_default();
+        }
+        self.generated_structs.push(sd);
+        Some(mangled)
+    }
+
+    /// Evaluate a static constant member `base<targs>::member` (recursive template values).
+    fn eval_class_const(&mut self, base: &str, args: &[TArg], member: &str, depth: usize) -> Option<i64> {
+        if depth > 128 { return None; }
+        let mangled = Self::meta_class_mangle(base, args);
+        if let Some(cs) = self.generated_consts.get(&mangled) {
+            if let Some(v) = cs.get(member) { return Some(*v); }
+        }
+        let (ci, env) = self.select_meta_class(base, args)?;
+        let mc = self.meta_classes.get(ci)?.clone();
+        // Evaluate `static_assert`s on this instantiation (they are hard compile-time errors).
+        for (cname, ctoks) in &mc.consts {
+            if cname == "__assert" {
+                let pieces = Self::split_commas(ctoks);
+                match pieces.first().and_then(|p| self.eval_const_tokens(p, &env, depth + 1)) {
+                    Some(v) if v != 0 => {}
+                    Some(_) => {
+                        let msg = pieces.get(1).map(|p| tokens_text(p)).unwrap_or_default();
+                        self.last_error = Some(alloc::format!("static_assert failed: {}", msg));
+                        return None;
+                    }
+                    None => {
+                        self.last_error = Some(String::from("static_assert failed"));
+                        return None;
+                    }
+                }
+            }
+        }
+        let bshort = base.rsplit("::").next().unwrap_or(base);
+        // Specializations are stored under their pattern key; also search by base name for
+        // explicit specializations (empty params) of `base`.
+        let _ = (bshort, mc.clone());
+        if let Some((_, toks)) = mc.consts.iter().find(|(n, _)| n == member) {
+            let v = self.eval_const_tokens(toks, &env, depth + 1)?;
+            // cache for this instantiation
+            let cache_key = alloc::format!("{}<{}>", base, args.iter().map(|a| a.key()).collect::<Vec<_>>().join(","));
+            if let Some((m, _)) = self.meta_env_cache.get(&cache_key) {
+                self.generated_consts.entry(m.clone()).or_default().insert(member.to_string(), v);
+            } else {
+                self.generated_consts.entry(mangled).or_default().insert(member.to_string(), v);
+            }
+            return Some(v);
+        }
+        // inherited constant from a base class
+        if let Some(b) = mc.sd.base.clone() {
+            let btoks = tokenize_simple(&b);
+            if let Some(bt) = self.resolve_meta_type_tokens(&btoks, &env, depth + 1) {
+                // look for a meta class whose mangled name matches
+                for (i, m) in self.meta_classes.iter().enumerate() {
+                    if Self::meta_class_mangle(&m.base, &[]) == bt || m.base == bt {
+                        let _ = i;
+                        return self.eval_class_const(&bt, &[], member, depth + 1);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Find the constant member of a class expression (`__tmpl_type` / `__meta_class`).
+    fn class_expr_parts(&mut self, e: &Expr, env: &MetaEnv, depth: usize) -> Option<(String, Vec<TArg>)> {
+        match e {
+            Expr::Call(n, args) if n == "__tmpl_type" || n == "__meta_class" || n == "__tmpl_new" => {
+                let base = if let Some(Expr::Str(b)) = args.first() { b.clone() } else { return None };
+                let mut targs = Vec::new();
+                for a in args.iter().skip(1) {
+                    if n == "__tmpl_new" && matches!(a, Expr::List(_)) { break; }
+                    targs.push(self.eval_targ_expr(a, env, depth + 1)?);
+                }
+                Some((base, targs))
+            }
+            Expr::Call(n, args) if n == "__meta_id_type" => {
+                if let Some(Expr::Str(b)) = args.first() { Some((b.clone(), Vec::new())) } else { None }
+            }
+            Expr::Var(v) => {
+                if let Some(t) = env.types.get(v) {
+                    let toks = tokenize_simple(t);
+                    if let Some(lt) = toks.iter().position(|tk| matches!(tk, Tk::Op("<"))) {
+                        let base = tokens_text(&toks[..lt]);
+                        let pieces = Self::split_commas(&toks[lt + 1..toks.len().saturating_sub(1)]);
+                        let mut targs = Vec::new();
+                        for p in &pieces { targs.push(self.eval_targ_tokens(p, env, depth + 1)?); }
+                        return Some((base, targs));
+                    }
+                    return Some((t.clone(), Vec::new()));
+                }
+                Some((v.clone(), Vec::new()))
+            }
+            _ => None,
+        }
+    }
+
+    fn eval_targ_expr(&mut self, e: &Expr, env: &MetaEnv, depth: usize) -> Option<TArg> {
+        if depth > 128 { return None; }
+        match e {
+            Expr::Call(n, a) if n == "__ptr_type" => {
+                let s = if let Some(Expr::Str(t)) = a.first() { t.clone() } else { String::new() };
+                let base = self.resolve_meta_type_tokens(&tokenize_simple(&s), env, depth + 1)?;
+                Some(TArg::Type(alloc::format!("{}*", base)))
+            }
+            Expr::Str(t) => {
+                // pointer type suffix (`T*`) or an actual type name in a type position
+                let s = subst_type_text(t, env);
+                if s.ends_with('*') || s.ends_with('&') {
+                    let r = self.resolve_meta_type_tokens(&tokenize_simple(&s), env, depth + 1)?;
+                    Some(TArg::Type(r))
+                } else if matches!(norm_meta_type(&s).as_str(), "int" | "double" | "string" | "bool" | "void") {
+                    Some(TArg::Type(norm_meta_type(&s)))
+                } else { Some(TArg::Type(s)) }
+            }
+            Expr::Var(v) => {
+                if let Some(t) = env.types.get(v) { return Some(TArg::Type(t.clone())); }
+                if let Some(b) = env.vals.get(v) { return Some(TArg::Val(*b)); }
+                if let Some(t) = self.meta_classes.iter().find(|mc| &mc.base == v).map(|mc| mc.base.clone()) { return Some(TArg::Type(t)); }
+                if self.meta_consts.contains_key(v) {
+                    if let Some(v2) = self.eval_global_const(v, depth + 1) { return Some(TArg::Val(v2)); }
+                }
+                let n = norm_meta_type(v);
+                if matches!(n.as_str(), "int" | "double" | "string" | "bool" | "void") { return Some(TArg::Type(n)); }
+                // unknown identifier: treat as type name (forward-declared class/alias)
+                Some(TArg::Type(v.clone()))
+            }
+            Expr::Bool(b) => Some(TArg::Val(if *b { 1 } else { 0 })),
+            Expr::Call(n, a) if n == "__meta_class" || n == "__tmpl_type" || n == "__meta_static" => {
+                if let Some(v) = self.eval_const_ast(e, env, depth + 1) { return Some(TArg::Val(v)); }
+                // used as a type argument (class instantiation)
+                self.class_expr_parts(e, env, depth + 1).map(|(b, t)| TArg::Type(Self::meta_class_mangle(&b, &t)))
+            }
+            other => {
+                self.eval_const_ast(other, env, depth + 1).map(TArg::Val)
+            }
+        }
+    }
+
+    fn eval_global_const(&mut self, name: &str, depth: usize) -> Option<i64> {
+        if depth > 64 { return None; }
+        let toks = self.meta_consts.get(name)?.last()?.1.clone();
+        self.eval_const_tokens(&toks, &MetaEnv::new(), depth + 1)
+    }
+
+    /// Token-level constant expression evaluation (compile-time values only).
+    fn eval_const_tokens(&mut self, toks: &[Tk], env: &MetaEnv, depth: usize) -> Option<i64> {
+        if depth > 128 { return None; }
+        let toks: Vec<Tk> = toks.iter().cloned().filter(|tk| !matches!(tk, Tk::Id(w) if w == "constexpr" || w == "const")).collect();
+        // preprocess sizeof(...) into integer literals
+        let mut pre: Vec<Tk> = Vec::new();
+        let mut i = 0usize;
+        while i < toks.len() {
+            if matches!(&toks[i], Tk::Id(w) if w == "sizeof") {
+                if i + 1 < toks.len() && matches!(toks[i + 1], Tk::Op("(")) {
+                    let start = i + 2;
+                    let mut j = start;
+                    let mut d = 1i32;
+                    while j < toks.len() {
+                        match &toks[j] { Tk::Op("(") => d += 1, Tk::Op(")") => { d -= 1; if d == 0 { break; } }, _ => {} }
+                        j += 1;
+                    }
+                    let inner = &toks[start..j];
+                    let text = tokens_text(inner);
+                    let sz = match self.resolve_meta_type_tokens(inner, env, depth + 1) {
+                        Some(t) => meta_sizeof_text(&t),
+                        None => meta_sizeof_text(&subst_type_text(&text, env)),
+                    };
+                    pre.push(Tk::Num(sz));
+                    i = j + 1;
+                    continue;
+                }
+                return None;
+            }
+            pre.push(toks[i].clone());
+            i += 1;
+        }
+        let mut ce = CE { p: self, t: pre, i: 0 };
+        let v = ce.expr(env, depth + 1)?;
+        if !matches!(ce.peek(), Tk::Eof) { return None; }
+        Some(v)
+    }
+
+    /// AST-level constant evaluation (used inside template bodies and constexpr functions).
+    fn eval_const_ast(&mut self, e: &Expr, env: &MetaEnv, depth: usize) -> Option<i64> {
+        if depth > 256 { return None; }
+        let ev = |p: &mut Self, x: &Expr, env: &MetaEnv| p.eval_const_ast(x, env, depth + 1);
+        match e {
+            Expr::Int(n) => Some(*n),
+            Expr::Bool(b) => Some(if *b { 1 } else { 0 }),
+            Expr::Neg(a) => Some(-ev(self, a, env)?),
+            Expr::Not(a) => Some(if ev(self, a, env)? == 0 { 1 } else { 0 }),
+            Expr::Var(n) => {
+                if let Some(v) = env.vals.get(n) { return Some(*v); }
+                if let Some(v) = env.types.get(n) { let _ = v; return None; }
+                if self.meta_consts.contains_key(n) { return self.eval_global_const(n, depth + 1); }
+                if let Some((_, v)) = self.enums.iter().find(|(n2, _)| n2 == n) { return Some(*v); }
+                None
+            }
+            Expr::Bin(op, a, b) => {
+                // short-circuit
+                if matches!(op, BinOp::And) { let x = ev(self, a, env)?; if x == 0 { return Some(0); } return Some(if ev(self, b, env)? != 0 { 1 } else { 0 }); }
+                if matches!(op, BinOp::Or) { let x = ev(self, a, env)?; if x != 0 { return Some(1); } return Some(if ev(self, b, env)? != 0 { 1 } else { 0 }); }
+                let x = ev(self, a, env)?; let y = ev(self, b, env)?;
+                Some(match op {
+                    BinOp::Add => x.wrapping_add(y), BinOp::Sub => x.wrapping_sub(y), BinOp::Mul => x.wrapping_mul(y),
+                    BinOp::Div => { if y == 0 { return None; } x / y }, BinOp::Mod => { if y == 0 { return None; } x % y },
+                    BinOp::Eq => if x == y { 1 } else { 0 }, BinOp::Ne => if x != y { 1 } else { 0 },
+                    BinOp::Lt => if x < y { 1 } else { 0 }, BinOp::Gt => if x > y { 1 } else { 0 },
+                    BinOp::Le => if x <= y { 1 } else { 0 }, BinOp::Ge => if x >= y { 1 } else { 0 },
+                    BinOp::BitAnd => x & y, BinOp::BitOr => x | y, BinOp::BitXor => x ^ y,
+                    BinOp::Shl => x.wrapping_shl(y as u32), BinOp::Shr => x.wrapping_shr(y as u32),
+                    _ => return None,
+                })
+            }
+            Expr::Call(n, args) if n == "__ternary" && args.len() == 3 => {
+                Some(if ev(self, &args[0], env)? != 0 { ev(self, &args[1], env)? } else { ev(self, &args[2], env)? })
+            }
+            Expr::Call(n, args) if n == "__sizeof" => {
+                if let Some(Expr::Str(t)) = args.first() { return Some(self.sizeof_text(t, env, depth + 1)); }
+                None
+            }
+            Expr::Call(n, args) if n == "__tmpl_static" => {
+                if args.len() == 2 {
+                    if let Expr::Str(member) = &args[1] {
+                        let (base, targs) = self.class_expr_parts(&args[0], env, depth + 1)?;
+                        return self.eval_class_const(&base, &targs, member, depth + 1);
+                    }
+                }
+                None
+            }
+            Expr::Call(n, args) if n == "__meta_static" => {
+                if args.len() == 2 {
+                    if let Expr::Str(member) = &args[1] {
+                        let (base, targs) = self.class_expr_parts(&args[0], env, depth + 1)?;
+                        return self.eval_class_const(&base, &targs, member, depth + 1);
+                    }
+                }
+                None
+            }
+            Expr::Call(n, args) if n == "__if_constexpr" => { if let Some(a) = args.first() { ev(self, a, env) } else { None } }
+            Expr::Call(n, args) if n == "__tmpl_call" => {
+                if args.len() == 3 {
+                    let base = if let Expr::Str(b) = &args[0] { b.clone() } else { return None };
+                    let targs = if let Expr::List(ts) = &args[1] {
+                        let mut out = Vec::new();
+                        for t in ts { out.push(self.eval_targ_expr(t, env, depth + 1)?); }
+                        Some(out)
+                    } else { None };
+                    let cargs = if let Expr::List(ca) = &args[2] { ca.clone() } else { return None };
+                    let mut vals = Vec::new();
+                    for a in &cargs { vals.push(ev(self, a, env)?); }
+                    let targs2 = match targs { Some(t) if !t.is_empty() => t, _ => self.deduce_const_targs(&base, &vals, env, depth + 1)? };
+                    return self.eval_meta_call_const(&base, &targs2, &vals, depth + 1);
+                }
+                None
+            }
+            Expr::Call(n, args) => {
+                // builtins
+                let mut vals = Vec::new();
+                for a in args { vals.push(ev(self, a, env)?); }
+                match n.as_str() {
+                    "__ternary" if vals.len() == 3 => return Some(if vals[0] != 0 { vals[1] } else { vals[2] }),
+                    "min" if vals.len() == 2 => return Some(vals[0].min(vals[1])),
+                    "max" if vals.len() == 2 => return Some(vals[0].max(vals[1])),
+                    "abs" if vals.len() == 1 => return Some(vals[0].abs()),
+                    _ => {}
+                }
+                // user constexpr function / generated meta function
+                self.eval_named_func_const(n, &vals, depth + 1)
+            }
+            _ => None,
+        }
+    }
+
+    /// Deduce template arguments for a const-context call with value parameters only.
+    fn deduce_const_targs(&mut self, base: &str, vals: &[i64], env: &MetaEnv, depth: usize) -> Option<Vec<TArg>> {
+        let _ = env;
+        // find a meta function candidate whose header params are all value params of matching arity
+        let mut best: Option<(usize, Vec<TArg>)> = None;
+        for mf in &self.meta_funcs {
+            if mf.func.name != base { continue; }
+            if mf.func.params.len() != vals.len() { continue; }
+            let mut targs = Vec::new();
+            let mut ok = true;
+            let mut score = 0usize;
+            let mut local = MetaEnv::new();
+            for (i, p) in mf.pattern.iter().enumerate() {
+                match p {
+                    Pat::AnyVal(n) => {
+                        if let Some(old) = local.vals.get(n) {
+                            if *old != vals[i] { ok = false; break; }
+                        }
+                        local.vals.insert(n.clone(), vals[i]);
+                        targs.push(TArg::Val(vals[i]));
+                    }
+                    Pat::ExactVal(v) => { if *v != vals[i] { ok = false; break; } targs.push(TArg::Val(vals[i])); score += 2; }
+                    Pat::BoolVal(n) => { local.vals.insert(n.clone(), vals[i]); targs.push(TArg::Val(vals[i])); }
+                    Pat::AnyType(_) | Pat::PtrType(_) | Pat::ExactType(_) => { ok = false; break; }
+                    Pat::ExprPat(_) => { ok = false; break; }
+                }
+            }
+            if !ok { continue; }
+            if best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) { best = Some((score, targs)); }
+        }
+        let _ = depth;
+        best.map(|(_, t)| t)
+    }
+
+    fn eval_named_func_const(&mut self, name: &str, vals: &[i64], depth: usize) -> Option<i64> {
+        if depth > 256 { return None; }
+        // generated meta function or constexpr function or template instance
+        let f = self.generated_funcs.iter().find(|f| f.name == name).cloned()
+            .or_else(|| self.const_funcs.get(name).cloned());
+        if let Some(f) = f {
+            let mut env = MetaEnv::new();
+            for (i, (pn, _)) in f.params.iter().enumerate() {
+                env.vals.insert(pn.clone(), *vals.get(i).unwrap_or(&0));
+            }
+            let body = f.body.clone();
+            if let Ok(Some(v)) = self.eval_stmts_const(&body, &mut env, depth + 1) { return Some(v); }
+        }
+        None
+    }
+
+    fn eval_stmts_const(&mut self, body: &[Stmt], env: &mut MetaEnv, depth: usize) -> Result<Option<i64>, ()> {
+        if depth > 256 { return Err(()); }
+        for st in body {
+            match st {
+                Stmt::Let(n, _, e) => { let v = self.eval_const_ast(e, env, depth + 1).ok_or(())?; env.vals.insert(n.clone(), v); }
+                Stmt::Assign(n, e) => { let v = self.eval_const_ast(e, env, depth + 1).ok_or(())?; env.vals.insert(n.clone(), v); }
+                Stmt::Return(e) => { let v = self.eval_const_ast(e, env, depth + 1).ok_or(())?; return Ok(Some(v)); }
+                Stmt::If(c, t, e) => {
+                    let cv = self.eval_const_ast(c, env, depth + 1).ok_or(())?;
+                    let r = if cv != 0 { self.eval_stmts_const(t, env, depth + 1)? } else { self.eval_stmts_const(e, env, depth + 1)? };
+                    if r.is_some() { return Ok(r); }
+                }
+                Stmt::While(c, b) => {
+                    let mut guard = 0;
+                    while self.eval_const_ast(c, env, depth + 1).ok_or(())? != 0 {
+                        guard += 1; if guard > 200000 { return Err(()); }
+                        if let Some(v) = self.eval_stmts_const(b, env, depth + 1)? { return Ok(Some(v)); }
+                    }
+                }
+                Stmt::Block(b) => { if let Some(v) = self.eval_stmts_const(b, env, depth + 1)? { return Ok(Some(v)); } }
+                Stmt::ExprStmt(e) => { let _ = self.eval_const_ast(e, env, depth + 1); }
+                Stmt::Break => break,
+                _ => return Err(()),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Evaluate a meta function template call in constant context.
+    fn eval_meta_call_const(&mut self, base: &str, targs: &[TArg], vals: &[i64], depth: usize) -> Option<i64> {
+        if depth > 256 { return None; }
+        let mangled = Self::meta_mangle(base, targs);
+        let (m, env) = self.instantiate_meta_func_by_targs(base, Some(targs), vals.len(), &[], depth + 1)?;
+        let _ = (mangled, env);
+        self.eval_named_func_const(&m, vals, depth + 1)
+    }
+
+    /// Instantiate a meta function template given explicit template arguments (returns mangled
+    /// name on success, None on SFINAE failure). `arg_exprs` may be empty for const contexts.
+    fn instantiate_meta_func_by_targs(&mut self, base: &str, targs: Option<&[TArg]>, arity: usize, arg_exprs: &[Expr], depth: usize) -> Option<(String, MetaEnv)> {
+        if depth > 128 { return None; }
+        // Build candidate list: (score, is_spec, env, header, body_ast)
+        struct Cand { score: usize, env: MetaEnv, header: MetaHeader, body: Vec<Stmt>, spec_name: Option<String>, tmpl_params: Vec<TParam> }
+        let mut cands: Vec<Cand> = Vec::new();
+        // explicit specializations first
+        for (fname, pat, f, h) in self.meta_func_specs.clone() {
+            if fname != base { continue; }
+            if pat.len() != targs.map(|t| t.len()).unwrap_or(pat.len()) { continue; }
+            let mut env = MetaEnv::new();
+            let mut ok = true; let mut score = 1000usize;
+            if let Some(ts) = targs {
+                for (p, a) in pat.iter().zip(ts.iter()) {
+                    if !pat_match(p, a, &mut env) { ok = false; break; }
+                    score += pat_specificity(p);
+                }
+            }
+            if !ok { continue; }
+            cands.push(Cand { score, env, header: h, body: f.body.clone(), spec_name: Some(f.name.clone()), tmpl_params: Vec::new() });
+        }
+        for mf in self.meta_funcs.clone() {
+            if mf.func.name != base { continue; }
+            // Template-parameter pattern: from the value/type template parameters themselves.
+            let mut tpat: Vec<Pat> = Vec::new();
+            for tp in &mf.params {
+                tpat.push(match tp.kind {
+                    TPKind::Type => Pat::AnyType(tp.name.clone()),
+                    TPKind::Int => Pat::AnyVal(tp.name.clone()),
+                    TPKind::Bool => Pat::BoolVal(tp.name.clone()),
+                });
+            }
+            let mut env = MetaEnv::new();
+            let mut ok = true;
+            let mut score = 0usize;
+            if let Some(ts) = targs {
+                if ts.len() != tpat.len() { continue; }
+                for (p, a) in tpat.iter().zip(ts.iter()) {
+                    if !pat_match(p, a, &mut env) { ok = false; break; }
+                    score += pat_specificity(p);
+                }
+            } else {
+                // Deduce template arguments from the call's argument expressions using the
+                // function's declared parameter types.
+                if mf.func.params.len() != arity { continue; }
+                let header = mf.header.clone();
+                if header.params.len() != arity { continue; }
+                for i in 0..arity {
+                    let tt = &header.params[i].0;
+                    let pat = parse_pat_tokens(tt, &mf.params);
+                    let a = &arg_exprs[i];
+                    match &pat {
+                        Pat::AnyVal(n) | Pat::BoolVal(n) => {
+                            let v = match self.eval_const_ast(a, &env, depth + 1) {
+                                Some(v) => v,
+                                None => { ok = false; break; }
+                            };
+                            if let Some(old) = env.vals.get(n) { if *old != v { ok = false; break; } }
+                            env.vals.insert(n.clone(), v);
+                        }
+                        Pat::ExactVal(v) => {
+                            if self.eval_const_ast(a, &env, depth + 1) != Some(*v) { ok = false; break; }
+                            score += 2;
+                        }
+                        Pat::AnyType(n) => {
+                            let t = match self.deduce_expr_type(a, &env) { Some(t) => t, None => { ok = false; break; } };
+                            if let Some(old) = env.types.get(n) { if old != &t { ok = false; break; } }
+                            env.types.insert(n.clone(), t);
+                        }
+                        Pat::ExactType(t) => {
+                            if self.deduce_expr_type(a, &env).as_deref() != Some(t.as_str()) { ok = false; break; }
+                            score += 2;
+                        }
+                        Pat::PtrType(n) => {
+                            let t = match self.deduce_expr_type(a, &env) { Some(t) => t, None => { ok = false; break; } };
+                            let stem = match t.strip_suffix('*') { Some(s) => String::from(s), None => { ok = false; break; } };
+                            if let Some(old) = env.types.get(n) { if old != &stem { ok = false; break; } }
+                            env.types.insert(n.clone(), stem);
+                            score += 1;
+                        }
+                        Pat::ExprPat(_) => { ok = false; break; }
+                    }
+                }
+            }
+            if !ok { continue; }
+            let header = mf.header.clone();
+            if header.params.len() != mf.func.params.len() { continue; }
+            cands.push(Cand { score, env, header, body: mf.func.body.clone(), spec_name: None, tmpl_params: mf.params.clone() });
+        }
+        // rank by score (stable)
+        cands.sort_by(|a, b| b.score.cmp(&a.score));
+        // targs needed for mangling in deduced mode: reconstruct from the winning env
+        for cand in cands {
+            // resolve return type (SFINAE check)
+            let ret = match self.resolve_meta_type_tokens(&cand.header.ret, &cand.env, depth + 1) {
+                Some(r) => r,
+                None => continue,
+            };
+            // for deduced calls we need canonical targs AFTER binding; compute from the pattern
+            // of the chosen candidates's template params order.
+            let targs_vec: Vec<TArg> = if let Some(ts) = targs { ts.to_vec() } else {
+                // Recover arguments in the template's declared parameter order (typename -> types
+                // map, value/bool -> vals map).
+                let mut out = Vec::new();
+                for p in &cand.tmpl_params {
+                    match p.kind {
+                        TPKind::Type => { if let Some(t) = cand.env.types.get(&p.name) { out.push(TArg::Type(t.clone())); } else { out.push(TArg::Type(String::from("void"))); } }
+                        TPKind::Int | TPKind::Bool => { out.push(TArg::Val(*cand.env.vals.get(&p.name).unwrap_or(&0))); }
+                    }
+                }
+                out
+            };
+            let mangled = if let Some(sn) = &cand.spec_name { sn.clone() } else { Self::meta_mangle(base, &targs_vec) };
+            if let Some(sn) = &cand.spec_name {
+                // specialization: ensure its body is registered as a concrete function
+                if !self.generated_funcs.iter().any(|f| &f.name == sn) {
+                    if let Some(f) = self.meta_func_specs.iter().find(|(_, _, f, _)| &f.name == sn).map(|(_, _, f, _)| f.clone()) {
+                        let mut f2 = f;
+                        let saved_locals = core::mem::take(&mut self.local_var_types);
+                        let body = core::mem::take(&mut f2.body);
+                        let rr = self.rewrite_stmts(body, &cand.env, depth + 1);
+                        self.local_var_types = saved_locals;
+                        f2.body = rr?;
+                        // refine return type
+                        f2.ret = ty_from_meta_type(&ret);
+                        self.generated_funcs.push(f2);
+                    }
+                }
+                return Some((sn.clone(), cand.env));
+            }
+            if !self.generated_funcs.iter().any(|f| f.name == mangled) && !self.concrete_funcs.contains(&mangled) {
+                let f0 = (self.meta_funcs.iter().find(|mf| mf.func.name == base)?.func.clone());
+                // placeholder to break recursive cycles: if recursion re-enters with same key,
+                // rewrite fails via depth guard; register only after body rewrite.
+                let mut params = Vec::new();
+                for (i, p) in cand.header.params.iter().enumerate() {
+                    let ty = match self.resolve_meta_type_tokens(&p.0, &cand.env, depth + 1) {
+                        Some(t) => ty_from_meta_type(&t),
+                        None => Ty::Unit,
+                    };
+                    params.push((p.1.clone(), ty));
+                }
+                let mut body_env = cand.env.clone();
+                // bind parameters by their declared names (already in env via patterns for most
+                // cases; ensure names match header params)
+                let _ = &mut body_env;
+                let saved_locals = core::mem::take(&mut self.local_var_types);
+                let body_res = self.rewrite_stmts(cand.body.clone(), &body_env, depth + 1);
+                self.local_var_types = saved_locals;
+                let body = body_res?;
+                let f = Func { name: mangled.clone(), tparams: Vec::new(), params, ret: ty_from_meta_type(&ret), body, is_static: false, is_export: false, defaults: Vec::new() };
+                // preserve the declared source parameter names where possible
+                let _ = f0;
+                self.generated_funcs.push(f);
+            }
+            return Some((mangled, cand.env));
+        }
+        None
+    }
+
+    /// Heuristic type deduction for a call argument expression (used by SFINAE/deduction).
+    fn deduce_expr_type(&mut self, e: &Expr, env: &MetaEnv) -> Option<String> {
+        match e {
+            Expr::Int(_) => Some(String::from("int")),
+            Expr::Float(_) => Some(String::from("double")),
+            Expr::Str(_) => Some(String::from("string")),
+            Expr::Bool(_) => Some(String::from("bool")),
+            Expr::Var(v) => env.types.get(v).cloned().or_else(|| self.local_var_types.get(v).cloned()),
+            Expr::Call(n, args) => {
+                if n == "__addr_of" {
+                    let inner = self.deduce_expr_type(args.first()?, env).unwrap_or_else(|| String::from("int"));
+                    return Some(alloc::format!("{}*", inner));
+                }
+                if n == "__deref" {
+                    let inner = self.deduce_expr_type(args.first()?, env)?;
+                    return inner.strip_suffix('*').map(|s| String::from(s));
+                }
+                // local variable / function call result with a known tracked type
+                if let Some(t) = self.local_var_types.get(n) { return Some(t.clone()); }
+                if n == "__tmpl_new" || n == "__tmpl_type" || n == "__meta_class" {
+                    if let Some((b, ts)) = self.class_expr_parts(e, env, 0) { return Some(Self::meta_class_mangle(&b, &ts)); }
+                }
+                None
+            }
+            Expr::Call(n, _) if n == "__deref" => None,
+            _ => None,
+        }
+    }
+
+    // ---- AST rewriting during template instantiation ----
+
+    fn rewrite_stmts(&mut self, body: Vec<Stmt>, env: &MetaEnv, depth: usize) -> Option<Vec<Stmt>> {
+        if depth > 64 { return None; }
+        let mut out = Vec::new();
+        for st in body { out.push(self.rewrite_stmt(st, env, depth)?); }
+        Some(out)
+    }
+
+    fn rewrite_stmt(&mut self, st: Stmt, env: &MetaEnv, depth: usize) -> Option<Stmt> {
+        if depth > 64 { return None; }
+        Some(match st {
+            Stmt::Let(n, t, e) => {
+                // Track simple local variable types so template deduction can see pointer locals
+                // (`int v; int *p = &v; kind(p)` -> T = int*).
+                let ty = self.deduce_expr_type(&e, env);
+                let er = self.rewrite_expr(e, env, depth)?;
+                let ty2 = ty.or_else(|| self.deduce_expr_type(&er, env));
+                if let Some(ty) = ty2 { self.local_var_types.insert(n.clone(), ty); }
+                Stmt::Let(n, t, er)
+            }
+            Stmt::Assign(n, e) => Stmt::Assign(n, self.rewrite_expr(e, env, depth)?),
+            Stmt::ExprStmt(e) => {
+                // static_assert
+                if let Expr::Call(ref n, ref args) = e {
+                    if n == "__static_assert" {
+                        let v = self.eval_const_ast(args.first()?, env, depth + 1);
+                        match v {
+                            Some(x) if x != 0 => return Some(Stmt::ExprStmt(Expr::Int(0))),
+                            _ => {
+                                let msg = if let Some(Expr::Str(m)) = args.get(1) { m.clone() } else { String::from("static assertion failed") };
+                                self.last_error = Some(alloc::format!("static_assert failed: {}", msg));
+                                return None;
+                            }
+                        }
+                    }
+                }
+                Stmt::ExprStmt(self.rewrite_expr(e, env, depth)?)
+            }
+            Stmt::Return(e) => Stmt::Return(self.rewrite_expr(e, env, depth)?),
+            Stmt::Throw(e) => Stmt::Throw(self.rewrite_expr(e, env, depth)?),
+            Stmt::IndexAssign(a, i, v) => Stmt::IndexAssign(self.rewrite_expr(a, env, depth)?, self.rewrite_expr(i, env, depth)?, self.rewrite_expr(v, env, depth)?),
+            Stmt::FieldAssign(a, f, v) => Stmt::FieldAssign(self.rewrite_expr(a, env, depth)?, f, self.rewrite_expr(v, env, depth)?),
+            Stmt::If(c, t, e) => {
+                if let Expr::Call(ref n, ref args) = c {
+                    if n == "__if_constexpr" {
+                        let cond = self.eval_const_ast(args.first()?, env, depth)?;
+                        return if cond != 0 { Some(Stmt::Block(self.rewrite_stmts(t, env, depth)?)) }
+                               else { Some(Stmt::Block(self.rewrite_stmts(e, env, depth)?)) };
+                    }
+                }
+                Stmt::If(self.rewrite_expr(c, env, depth)?, self.rewrite_stmts(t, env, depth)?, self.rewrite_stmts(e, env, depth)?)
+            }
+            Stmt::While(c, b) => Stmt::While(self.rewrite_expr(c, env, depth)?, self.rewrite_stmts(b, env, depth)?),
+            Stmt::Block(b) => Stmt::Block(self.rewrite_stmts(b, env, depth)?),
+            Stmt::Labeled(l, inner) => Stmt::Labeled(l, alloc::boxed::Box::new(self.rewrite_stmt(*inner, env, depth)?)),
+            Stmt::ForEach(v, c, b) => Stmt::ForEach(v, self.rewrite_expr(c, env, depth)?, self.rewrite_stmts(b, env, depth)?),
+            Stmt::Try(t, cv, ct, h, fin) => Stmt::Try(self.rewrite_stmts(t, env, depth)?, cv, ct, self.rewrite_stmts(h, env, depth)?, self.rewrite_stmts(fin, env, depth)?),
+            other => other,
+        })
+    }
+
+    fn rewrite_expr(&mut self, e: Expr, env: &MetaEnv, depth: usize) -> Option<Expr> {
+        if depth > 64 { return None; }
+        // `sizeof(...)` is a compile-time constant regardless of template context.
+        if let Expr::Call(ref n, ref args) = e {
+            if n == "__sizeof" {
+                if let Some(Expr::Str(txt)) = args.first() {
+                    let sz = self.sizeof_text(txt, env, depth + 1);
+                    return Some(Expr::Int(sz));
+                }
+            }
+        }
+        let rw = |p: &mut Self, x: Expr| p.rewrite_expr(x, env, depth);
+        Some(match e {
+            Expr::Int(n) => Expr::Int(n),
+            Expr::Float(f) => Expr::Float(f),
+            Expr::Bool(b) => Expr::Bool(b),
+            Expr::Str(s) => Expr::Str(s),
+            Expr::Var(n) => {
+                if let Some(v) = env.vals.get(&n) { return Some(Expr::Int(*v)); }
+                if env.types.contains_key(&n) { return Some(Expr::Var(n)); }
+                if self.meta_consts.contains_key(&n) {
+                    if let Some(v) = self.eval_global_const(&n, depth + 1) { return Some(Expr::Int(v)); }
+                }
+                if let Some((_, v)) = self.enums.iter().find(|(n2, _)| n2 == &n) { return Some(Expr::Int(*v)); }
+                if let Some(t) = env.types.get(&n) {
+                    let _ = t;
+                }
+                Expr::Var(n)
+            }
+            Expr::Bin(op, a, b) => Expr::Bin(op, alloc::boxed::Box::new(rw(self, *a)?), alloc::boxed::Box::new(rw(self, *b)?)),
+            Expr::Neg(a) => Expr::Neg(alloc::boxed::Box::new(rw(self, *a)?)),
+            Expr::Not(a) => Expr::Not(alloc::boxed::Box::new(rw(self, *a)?)),
+            Expr::Index(a, i) => Expr::Index(alloc::boxed::Box::new(rw(self, *a)?), alloc::boxed::Box::new(rw(self, *i)?)),
+            Expr::Field(a, f) => Expr::Field(alloc::boxed::Box::new(rw(self, *a)?), f),
+            Expr::List(xs) => { let mut o = Vec::new(); for x in xs { o.push(rw(self, x)?); } Expr::List(o) }
+            Expr::Dict(kv) => { let mut o = Vec::new(); for (k, v) in kv { o.push((rw(self, k)?, rw(self, v)?)); } Expr::Dict(o) }
+            Expr::Record(fs) => { let mut o = Vec::new(); for (k, v) in fs { o.push((k, rw(self, v)?)); } Expr::Record(o) }
+            Expr::Lambda(ps, b) => Expr::Lambda(ps, self.rewrite_stmts(b, env, depth)?),
+            Expr::NamedLambda(n, ps, b) => Expr::NamedLambda(n, ps, self.rewrite_stmts(b, env, depth)?),
+            Expr::LambdaCases(cases) => { let mut o = Vec::new(); for (p, b) in cases { o.push((p, self.rewrite_stmts(b, env, depth)?)); } Expr::LambdaCases(o) }
+            Expr::TryWith(b, arms) => { let b2 = rw(self, *b)?; let mut a2 = Vec::new(); for (t, v, h) in arms { a2.push((t, v, rw(self, h)?)); } Expr::TryWith(alloc::boxed::Box::new(b2), a2) }
+            Expr::Call(n, args) => {
+                match n.as_str() {
+                    "__tmpl_new" if args.len() == 3 => {
+                        let base = if let Expr::Str(b) = &args[0] { b.clone() } else { return None };
+                        let (targs_ast, ctor_ast) = match (&args[1], &args[2]) { (Expr::List(t), Expr::List(c)) => (t.clone(), c.clone()), _ => return None };
+                        let mut targs = Vec::new();
+                        for t in &targs_ast { let t2 = rw(self, t.clone())?; targs.push(self.eval_targ_expr(&t2, env, depth + 1)?); }
+                        let (_, cenv) = self.select_meta_class(&base, &targs)?;
+                        let m = self.ensure_meta_class_instantiated(&base, &targs, &cenv, depth + 1)?;
+                        let mut cargs = Vec::new();
+                        for c in ctor_ast { cargs.push(rw(self, c)?); }
+                        return Some(Expr::Call(alloc::format!("__new_{}", m), cargs));
+                    }
+                    "__tmpl_type" if !args.is_empty() => {
+                        let (base, targs) = self.class_expr_parts(&Expr::Call(n.clone(), args.clone()), env, depth + 1)?;
+                        let m = Self::meta_class_mangle(&base, &targs);
+                        return Some(Expr::Var(m));
+                    }
+                    "__tmpl_static" if args.len() == 2 => {
+                        if let Expr::Str(member) = &args[1] {
+                            // Rewrite the template-argument expressions (but keep the class node
+                            // shape so `class_expr_parts` can recover the base name + arguments).
+                            let cls0 = match &args[0] {
+                                Expr::Call(cn, cargs) if cn == "__tmpl_type" || cn == "__meta_class" => {
+                                    let mut na = Vec::new();
+                                    if let Some(first) = cargs.first() { na.push(first.clone()); }
+                                    for a in cargs.iter().skip(1) { na.push(rw(self, a.clone())?); }
+                                    Expr::Call(cn.clone(), na)
+                                }
+                                other => other.clone(),
+                            };
+                            let (base, targs) = self.class_expr_parts(&cls0, env, depth + 1)?;
+                            let v = self.eval_class_const(&base, &targs, member, depth + 1)?;
+                            return Some(Expr::Int(v));
+                        }
+                        return None;
+                    }
+                    "__meta_static" if args.len() == 2 => {
+                        if let Expr::Str(member) = &args[1] {
+                            let (base, targs) = self.class_expr_parts(&args[0], env, depth + 1)?;
+                            let v = self.eval_class_const(&base, &targs, member, depth + 1)?;
+                            return Some(Expr::Int(v));
+                        }
+                        return None;
+                    }
+                    "__sizeof" => {
+                        if let Some(Expr::Str(txt)) = args.first() {
+                            let sz = self.sizeof_text(txt, env, depth + 1);
+                            return Some(Expr::Int(sz));
+                        }
+                        return None;
+                    }
+                    "__if_constexpr" => {
+                        if let Some(a) = args.first() {
+                            let v = self.eval_const_ast(a, env, depth + 1)?;
+                            return Some(Expr::Bool(v != 0));
+                        }
+                        return None;
+                    }
+                    "__ptr_type" => {
+                        let s = if let Expr::Str(t) = &args[0] { t.clone() } else { return None };
+                        let base = self.resolve_meta_type_tokens(&tokenize_simple(&s), env, depth + 1)?;
+                        return Some(Expr::Str(alloc::format!("{}*", base)));
+                    }
+                    "__tmpl_call" if args.len() == 3 => {
+                        let base = if let Expr::Str(b) = &args[0] { b.clone() } else { return None };
+                        let targs_ast = if let Expr::List(t) = &args[1] { t.clone() } else { return None };
+                        let cargs_ast = if let Expr::List(c) = &args[2] { c.clone() } else { return None };
+                        let mut cargs = Vec::new();
+                        for c in cargs_ast { cargs.push(rw(self, c)?); }
+                        let mut targs: Vec<TArg> = Vec::new();
+                        for t in &targs_ast {
+                            // Template arguments may themselves be compile-time expressions
+                            // referencing outer template parameters or enumerators.
+                            let t2 = rw(self, t.clone())?;
+                            targs.push(self.eval_targ_expr(&t2, env, depth + 1)?);
+                        }
+                        let explicit = if targs_ast.is_empty() { None } else { Some(targs.as_slice()) };
+                        let (m, _) = self.instantiate_meta_func_by_targs(&base, explicit, cargs.len(), &cargs, depth + 1)?;
+                        return Some(Expr::Call(m, cargs));
+                    }
+                    _ => {}
+                }
+                let mut o = Vec::new();
+                for a in args { o.push(rw(self, a)?); }
+                // Deduced call to a value/constexpr function template (no explicit `<...>`):
+                // `f(1)` picks the candidate whose SFINAE return type resolves and whose value
+                // parameters match the argument values.
+                let is_meta_fn = self.meta_funcs.iter().any(|mf| mf.func.name == n)
+                    || self.meta_func_specs.iter().any(|(b, _, _, _)| b == &n);
+                if is_meta_fn && !self.concrete_funcs.contains(&n)
+                {
+                    if let Some((m, _)) = self.instantiate_meta_func_by_targs(&n, None, o.len(), &o, depth + 1) {
+                        return Some(Expr::Call(m, o));
+                    }
+                    // SFINAE: no viable overload matches the argument types.
+                    if self.last_error.is_none() {
+                        self.last_error = Some(alloc::format!("no matching function for call to `{}`", n));
+                    }
+                    return None;
+                }
+                // Non-template constexpr function call with constant arguments: fold at compile time
+                // when inside a template instantiation (calls to generated meta funcs are folded by
+                // the const evaluator only when required by a const context).
+                if !env.vals.is_empty() || !env.types.is_empty() {
+                    if let Some(f) = self.const_funcs.get(&n).cloned() {
+                        if f.tparams.is_empty() {
+                            let mut vals = Vec::new();
+                            let mut all_const = true;
+                            for a in &o { if let Some(v) = self.eval_const_ast(a, env, depth + 1) { vals.push(v); } else { all_const = false; break; } }
+                            if all_const && vals.len() == f.params.len() {
+                                if let Some(v) = self.eval_named_func_const(&n, &vals, depth + 1) { return Some(Expr::Int(v)); }
+                            }
+                        }
+                    }
+                }
+                Expr::Call(n, o)
+            }
+            Expr::Method(r, m, args) => {
+                let r2 = rw(self, *r)?;
+                let mut o = Vec::new();
+                for a in args { o.push(rw(self, a)?); }
+                Expr::Method(alloc::boxed::Box::new(r2), m, o)
+            }
+            other => other,
+        })
+    }
+
+    /// Entry point: rewrite every top-level function/struct method (resolving template calls,
+    /// `if constexpr`, SFINAE, constant folding) and append all generated instances to the AST.
+    fn instantiate_meta_program(&mut self, ast: &mut Ast) -> Result<(), String> {
+        self.last_error = None;
+        // nothing to do for programs without templates or compile-time constructs
+        let has_meta = !self.meta_funcs.is_empty() || !self.meta_func_specs.is_empty() || !self.meta_classes.is_empty()
+            || !self.class_params.is_empty() || !self.meta_consts.is_empty()
+            || ast.funcs.iter().any(|f| stmts_use_meta_nodes(&f.body))
+            || ast.structs.iter().any(|sd| sd.methods.iter().any(|m| stmts_use_meta_nodes(&m.body)));
+        if !has_meta { return Ok(()); }
+        let env = MetaEnv::new();
+        // Register plain (non-template) class declarations as zero-arg meta classes so they can
+        // serve as template arguments / traits (`enable_if<true, T>` etc.). Their members are
+        // ordinary lowered code, so only aliases/constants captured at parse time are visible.
+        for sd in &ast.structs {
+            if !sd.name.contains('<') && !self.meta_classes.iter().any(|mc| mc.base == sd.name) {
+                self.meta_classes.push(MetaClass { base: sd.name.clone(), params: Vec::new(), pattern: Vec::new(), sd: sd.clone(), consts: Vec::new(), aliases: Vec::new() });
+            }
+        }
+        // TOP-LEVEL static_asserts (keys starting with "__sa_").
+        let sa_keys: Vec<String> = self.meta_consts.keys().filter(|k| k.starts_with("__sa_")).cloned().collect();
+        for k in sa_keys {
+            let toks = self.meta_consts.get(&k).and_then(|v| v.last()).map(|(_, t)| t.clone()).unwrap_or_default();
+            let pieces = Self::split_commas(&toks);
+            match pieces.first().and_then(|p| self.eval_const_tokens(p, &env, 0)) {
+                Some(v) if v != 0 => {}
+                Some(_) => return Err(alloc::format!("static_assert failed: {}", pieces.get(1).map(|p| tokens_text(p)).unwrap_or_default())),
+                None => return Err(String::from("static_assert failed")),
+            }
+        }
+        // rewrite top-level functions
+        let funcs = core::mem::take(&mut ast.funcs);
+        let mut new_funcs: Vec<Func> = Vec::new();
+        for mut f in funcs {
+            self.local_var_types.clear();
+            let body = core::mem::take(&mut f.body);
+            let rr = self.rewrite_stmts(body.clone(), &env, 0);
+            match rr {
+                Some(b) => { f.body = b; new_funcs.push(f); }
+                None => {
+                    // A function template declaration (not a concrete function) is not emitted by
+                    // itself; only its instantiations are. Non-template functions with errors are
+                    // kept with their original body (best effort) so downstream reports precisely.
+                    if self.last_error.is_none() || !self.meta_funcs.iter().any(|mf| mf.func.name == f.name) {
+                        f.body = body;
+                        new_funcs.push(f);
+                    }
+                }
+            }
+        }
+        ast.funcs = new_funcs;
+        // structs/methods
+        let structs = core::mem::take(&mut ast.structs);
+        let mut new_structs = Vec::new();
+        for mut sd in structs {
+            let mut ms = Vec::new();
+            for mut m in core::mem::take(&mut sd.methods) {
+                self.local_var_types.clear();
+                let body = core::mem::take(&mut m.body);
+                m.body = self.rewrite_stmts(body, &env, 0).unwrap_or_default();
+                ms.push(m);
+            }
+            sd.methods = ms;
+            new_structs.push(sd);
+        }
+        ast.structs = new_structs;
+        // append generated instances
+        let gf = core::mem::take(&mut self.generated_funcs);
+        ast.funcs.extend(gf);
+        let gs = core::mem::take(&mut self.generated_structs);
+        ast.structs.extend(gs);
+        if let Some(e) = self.last_error.take() {
+            return Err(e);
+        }
+        Ok(())
+    }
+
     fn finish_call(&mut self, name: String) -> Result<Expr, String> {
         if self.at_op("(") {
             self.i += 1;
