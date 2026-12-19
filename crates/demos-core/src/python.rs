@@ -716,5 +716,6 @@ pub fn parse_dialect(src: &str, d: &'static IndentDialect) -> Result<Ast, String
     dart: false,
         enums: Vec::new(),
         consts: Vec::new(),
+        sealed_classes: Vec::new(),
     })
 }

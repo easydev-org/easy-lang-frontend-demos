@@ -648,5 +648,6 @@ pub fn parse(src: &str, print: &'static str) -> Result<Ast, String> {
     dart: false,
         enums: Vec::new(),
         consts: Vec::new(),
+        sealed_classes: Vec::new(),
     })
 }

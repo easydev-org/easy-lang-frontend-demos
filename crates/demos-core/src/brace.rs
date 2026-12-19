@@ -312,7 +312,7 @@ fn tokenize_with(src: &str, interp: bool) -> Result<Vec<Tk>, String> {
 /// Parse `src` with the given surface `Syntax` into a `demos_core::Ast`.
 pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
     let toks = tokenize_with(src, syn.kotlin || syn.dart)?;
-    let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false, no_brace_lit: false, cur_fields: Vec::new(), cur_locals: Vec::new(), enums: Vec::new(), cur_class: String::new(), static_fields: Vec::new(), const_names: Vec::new(), cur_defaults: Vec::new(), mixins: alloc::collections::BTreeMap::new(), pending_mixins: Vec::new(), fn_names: alloc::collections::BTreeSet::new(), proto_methods: Vec::new(), pending_structs: Vec::new() };
+    let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false, no_brace_lit: false, cur_fields: Vec::new(), cur_locals: Vec::new(), enums: Vec::new(), cur_class: String::new(), static_fields: Vec::new(), const_names: Vec::new(), cur_defaults: Vec::new(), mixins: alloc::collections::BTreeMap::new(), pending_mixins: Vec::new(), fn_names: alloc::collections::BTreeSet::new(), proto_methods: Vec::new(), pending_structs: Vec::new(), sealed_names: Vec::new(), sealed_whens: Vec::new(), declared_var_types: alloc::collections::BTreeMap::new() };
     let mut ast = Ast::new().with_memory(syn.memory).with_types(syn.types).with_generics(syn.generics);
     ast.host_jvm = syn.host_jvm;
     ast.host_clr = syn.host_clr;
@@ -365,10 +365,20 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
         // Skip top-level modifiers (`export`, `open class`, `abstract class`, `sealed class`,
         // `final class`, `public`, `private`, `internal`).
         let mut top_export = false;
+        let mut top_sealed = false;
         while p.at_kw("export") || p.at_kw("open") || p.at_kw("abstract") || p.at_kw("sealed") || p.at_kw("final")
             || p.at_kw("public") || p.at_kw("private") || p.at_kw("internal") || p.at_kw("default") {
             if p.at_kw("export") { top_export = true; }
+            if p.at_kw("sealed") { top_sealed = true; }
             p.i += 1;
+        }
+        if top_sealed && matches!(p.peek(), Tk::Id(_)) {
+            if let Some(Tk::Id(n)) = p.t.get(p.i + 1) {
+                let next = p.t.get(p.i).cloned();
+                if matches!(next, Some(Tk::Id(w)) if matches!(w.as_str(), "class" | "interface" | "data")) {
+                    p.sealed_names.push(n.clone());
+                }
+            }
         }
         // Foreign declaration: `extern int name(int a, int b) from "ext/<target>/...";`
         if p.at_kw("extern") {
@@ -566,6 +576,49 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
         }
     }
     ast.enums = p.enums.clone();
+    ast.sealed_classes = p.sealed_names.clone();
+    // Validate sealed `when` exhaustiveness (Kotlin: a `when` over a sealed type without an
+    // `else` branch must cover every direct subclass of the sealed class; a sealed subclass
+    // covers its own children).
+    if syn.kotlin && !p.sealed_names.is_empty() && !p.sealed_whens.is_empty() {
+        let is_sub_of = |child: &str, parent: &str| -> bool {
+            let mut cur = ast.structs.iter().find(|s| s.name == child).and_then(|s| s.base.clone());
+            let mut guard = 0;
+            while let Some(b) = cur {
+                if guard > 32 { break; }
+                guard += 1;
+                if b == parent { return true; }
+                cur = ast.structs.iter().find(|s| s.name == b).and_then(|s| s.base.clone());
+            }
+            false
+        };
+        for (var, covered) in &p.sealed_whens {
+            // Prefer the scrutinee's declared type (`val x: S = ...`) when it is sealed; otherwise
+            // infer from the covered `is` types.
+            let declared_sealed = p.declared_var_types.get(var).filter(|t| p.sealed_names.contains(t)).cloned();
+            let sealed_ty: Option<String> = declared_sealed.or_else(|| {
+                let mut found: Option<String> = None;
+                for sn in &p.sealed_names {
+                    let covers_member = covered.iter().any(|c| c != sn && is_sub_of(c, sn));
+                    if covers_member { found = Some(sn.clone()); break; }
+                }
+                found
+            });
+            let Some(st) = sealed_ty else { continue; };
+            let direct: Vec<String> = ast.structs.iter()
+                .filter(|sd| sd.base.as_deref() == Some(st.as_str()))
+                .map(|sd| sd.name.clone())
+                .collect();
+            let missing: Vec<&String> = direct.iter().filter(|d| !covered.iter().any(|c| c == *d)).collect();
+            if !missing.is_empty() {
+                let list: alloc::vec::Vec<String> = missing.iter().map(|m| alloc::format!("'is {}'", m)).collect();
+                return Err(alloc::format!(
+                    "`when` expression must be exhaustive, add necessary {} branch or 'else' branch instead",
+                    list.join(" or ")
+                ));
+            }
+        }
+    }
     ast.consts = p.const_names.clone();
     ast.static_init_classes = p.static_fields.iter().filter(|(c, f)| {
         ast.structs.iter().any(|s| &s.name == c && (s.methods.iter().any(|m| m.name == "__static_init") || s.fields.iter().any(|(fname, _)| fname == f)))
@@ -603,7 +656,7 @@ fn expr_path(e: &Expr) -> alloc::string::String {
     }
 }
 
-struct P { t: Vec<Tk>, i: usize, syn: Syntax, in_method: bool, no_brace_lit: bool, cur_fields: Vec<String>, cur_locals: Vec<String>, enums: Vec<(String, Vec<String>)>, cur_class: String, static_fields: Vec<(String, String)>, const_names: Vec<String>, cur_defaults: Vec<Option<Expr>>, mixins: alloc::collections::BTreeMap<String, Vec<Func>>, pending_mixins: Vec<Func>, fn_names: alloc::collections::BTreeSet<String>, proto_methods: Vec<(String, String, Expr)>, pending_structs: Vec<StructDecl> }
+struct P { t: Vec<Tk>, i: usize, syn: Syntax, in_method: bool, no_brace_lit: bool, cur_fields: Vec<String>, cur_locals: Vec<String>, enums: Vec<(String, Vec<String>)>, cur_class: String, static_fields: Vec<(String, String)>, const_names: Vec<String>, cur_defaults: Vec<Option<Expr>>, mixins: alloc::collections::BTreeMap<String, Vec<Func>>, pending_mixins: Vec<Func>, fn_names: alloc::collections::BTreeSet<String>, proto_methods: Vec<(String, String, Expr)>, pending_structs: Vec<StructDecl>, sealed_names: Vec<String>, sealed_whens: Vec<(String, Vec<String>)>, declared_var_types: alloc::collections::BTreeMap<String, String> }
 
 impl P {
     fn peek(&self) -> &Tk { self.t.get(self.i).unwrap_or(&Tk::Eof) }
@@ -2053,7 +2106,13 @@ impl P {
                 if (self.syn.kotlin || self.syn.dart) && self.at_op("?") { self.i += 1; }
                 // `let x: int = ...` optional type annotation
                 let name = self.ident()?;
-                let ann = if self.at_op(":") { self.i += 1; Some(self.ty()?) } else { None };
+                let ann_name = if self.at_op(":") {
+                    self.i += 1;
+                    // remember the raw type name for sealed `when` exhaustiveness checking
+                    if matches!(self.peek(), Tk::Id(_)) { if let Tk::Id(tn) = self.peek().clone() { self.declared_var_types.insert(name.clone(), tn); } }
+                    Some(self.ty()?)
+                } else { None };
+                let ann = ann_name;
                 let dt = ann.or(decl_ty);
                 // First declarator.
                 let mut decls: Vec<Stmt> = Vec::new();
@@ -3638,8 +3697,10 @@ impl P {
                 self.eat_op("{")?;
                 let scrut = scrut_opt.clone().unwrap_or(Expr::Int(0));
                 let subjectless = scrut_opt.is_none();
+                let scrut_var = match &scrut { Expr::Var(n) => Some(n.clone()), _ => None };
                 let mut items: Vec<Expr> = alloc::vec![scrut.clone()];
                 let mut default: Option<Expr> = None;
+                let mut is_types: Vec<String> = Vec::new();
                 while !self.at_op("}") && !matches!(self.peek(), Tk::Eof) {
                     if self.at_op(";") || self.at_op(",") { self.i += 1; continue; }
                     if self.at_kw("else") {
@@ -3660,6 +3721,7 @@ impl P {
                         self.i += 1;
                         if !is_in {
                             let tyname = self.ident()?;
+                            is_types.push(tyname.clone());
                             let cond = Expr::Call(alloc::string::String::from("__is_type"), alloc::vec![scrut.clone(), Expr::Str(tyname)]);
                             if self.at_op("->") { self.i += 1; }
                             let v = self.parse_when_arm_value()?;
@@ -3694,9 +3756,9 @@ impl P {
                         let v = self.parse_when_arm_value()?;
                         default = Some(v);
                     } else {
-                        let p = self.primary()?;
+                        let pat_e = self.primary()?;
                         if self.at_op("->") { self.i += 1; } else {
-                            let mut pats = alloc::vec![p];
+                            let mut pats = alloc::vec![pat_e];
                             while self.at_op(",") { self.i += 1; pats.push(self.primary()?); }
                             if self.at_op("->") { self.i += 1; }
                             let v = self.parse_when_arm_value()?;
@@ -3705,12 +3767,17 @@ impl P {
                             continue;
                         }
                         let v = self.parse_when_arm_value()?;
-                        items.push(p);
+                        items.push(pat_e);
                         items.push(v);
                     }
                     if self.at_op(";") || self.at_op(",") { self.i += 1; }
                 }
                 self.eat_op("}")?;
+                if let Some(v) = scrut_var.clone() {
+                    if default.is_none() {
+                        self.sealed_whens.push((v, is_types.clone()));
+                    }
+                }
                 let def = default.unwrap_or(Expr::Int(0));
                 // Subject-less `when`: evaluate conditions directly; reuse __switchv on condition values.
                 if subjectless {

@@ -273,10 +273,13 @@ pub struct Ast {
     pub enums: Vec<(String, Vec<String>)>,
     /// Top-level constant names (`const val N = 42`) — a bare reference calls the 0-arg getter.
     pub consts: Vec<String>,
+    /// Kotlin `sealed class` / `sealed interface` names: `when (x) { ... }` over a sealed type must
+    /// be exhaustive (cover all direct subclasses + the type itself) or have an `else` branch.
+    pub sealed_classes: Vec<String>,
 }
 
 impl Default for Ast {
-    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono, externs: Vec::new(), static_init_classes: Vec::new(), extern_types: Vec::new(), extern_sigs: Vec::new(), host_jvm: false, host_clr: false, host_js: false, kotlin: false, dart: false, enums: Vec::new(), consts: Vec::new() } }
+    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono, externs: Vec::new(), static_init_classes: Vec::new(), extern_types: Vec::new(), extern_sigs: Vec::new(), host_jvm: false, host_clr: false, host_js: false, kotlin: false, dart: false, enums: Vec::new(), consts: Vec::new(), sealed_classes: Vec::new() } }
 }
 
 impl Ast {

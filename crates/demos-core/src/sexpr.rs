@@ -399,5 +399,6 @@ pub fn parse(src: &str, print_name: &'static str, clojure: bool) -> Result<Ast, 
     dart: false,
         enums: Vec::new(),
         consts: Vec::new(),
+        sealed_classes: Vec::new(),
     })
 }
