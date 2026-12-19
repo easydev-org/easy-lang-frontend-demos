@@ -276,10 +276,13 @@ pub struct Ast {
     /// Kotlin `sealed class` / `sealed interface` names: `when (x) { ... }` over a sealed type must
     /// be exhaustive (cover all direct subclasses + the type itself) or have an `else` branch.
     pub sealed_classes: Vec<String>,
+    /// Dart `async` functions (`Future<T> f() async`): body runs as an async task returning a
+    /// Future; `await` suspends until the awaited future settles.
+    pub async_funcs: Vec<String>,
 }
 
 impl Default for Ast {
-    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono, externs: Vec::new(), static_init_classes: Vec::new(), extern_types: Vec::new(), extern_sigs: Vec::new(), host_jvm: false, host_clr: false, host_js: false, kotlin: false, dart: false, enums: Vec::new(), consts: Vec::new(), sealed_classes: Vec::new() } }
+    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono, externs: Vec::new(), static_init_classes: Vec::new(), extern_types: Vec::new(), extern_sigs: Vec::new(), host_jvm: false, host_clr: false, host_js: false, kotlin: false, dart: false, enums: Vec::new(), consts: Vec::new(), sealed_classes: Vec::new(), async_funcs: Vec::new() } }
 }
 
 impl Ast {
@@ -594,6 +597,16 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     // callback runs from the microtask queue after synchronous code, in FIFO registration order.
     let mut has_promise_cb = false;
     for f in ordered.iter_mut() {
+        // Dart `async` functions: run the body as an async task returning a Future box: execute
+        // the synchronous prefix, schedule the post-`await` continuation as a microtask, settle
+        // the returned box when the continuation returns.
+        if ast.async_funcs.iter().any(|n| n == &f.name) {
+            let b = core::mem::take(&mut f.body);
+            f.body = dart_async_transform(b, &mut has_promise_cb);
+            // rewrite `.then` / `.catch` on the resulting source too
+            rewrite_promises_stmts(&mut f.body, &mut has_promise_cb);
+            continue;
+        }
         // `async function` bodies with top-level `await` statements: run the prefix
         // synchronously, then continue the remaining statements as a microtask (matching the JS
         // event loop: synchronous code after the call runs before the continuation resumes).
@@ -3814,6 +3827,83 @@ fn expr_has_await(e: &Expr) -> bool {
     }
 }
 
+/// Dart async-function transform. Produces a body that:
+///   * creates a pending promise box `__dart_out`,
+///   * runs statements up to the first `await` synchronously,
+///   * schedules the continuation after the awaited future settles (`__promise_await`),
+///   * replaces `return e` with `__promise_settle(__dart_out, 1, e)`,
+///   * returns `__dart_out`.
+/// Subsequent awaits inside the continuation are transformed recursively.
+fn dart_async_transform(body: Vec<Stmt>, found: &mut bool) -> Vec<Stmt> {
+    let out_name = String::from("__dart_out");
+    let zero = || Expr::Int(0);
+    let two = || Expr::Int(2);
+    let mut out: Vec<Stmt> = alloc::vec![
+        Stmt::Let(out_name.clone(), None, Expr::Call(String::from("__promise_make"), alloc::vec![two(), zero()])),
+    ];
+    out.extend(dart_async_chain(body, &out_name, found));
+    // The async function returns its result box immediately; the continuation settles it later.
+    out.push(Stmt::Return(Expr::Var(out_name.clone())));
+    let _ = found;
+    out
+}
+
+/// Rewrite `return e` statements (recursively) to settle the async result box `out` with `e`.
+fn settle_returns(stmts: Vec<Stmt>, out: &str, found: &mut bool) -> Vec<Stmt> {
+    stmts.into_iter().map(|st| settle_returns_stmt(st, out, found)).collect()
+}
+fn settle_returns_stmt(st: Stmt, out: &str, found: &mut bool) -> Stmt {
+    match st {
+        Stmt::Return(e) => {
+            *found = true;
+            Stmt::ExprStmt(Expr::Call(String::from("__promise_settle"), alloc::vec![
+                Expr::Var(out.to_string()), Expr::Int(1), e,
+            ]))
+        }
+        Stmt::If(c, t, e) => Stmt::If(c, settle_returns(t, out, found), settle_returns(e, out, found)),
+        Stmt::While(c, b) => Stmt::While(c, settle_returns(b, out, found)),
+        Stmt::Block(b) => Stmt::Block(settle_returns(b, out, found)),
+        Stmt::Labeled(l, inner) => Stmt::Labeled(l, Box::new(settle_returns_stmt(*inner, out, found))),
+        Stmt::Try(t, cv, ct, h, fin) => Stmt::Try(
+            settle_returns(t, out, found), cv, ct,
+            settle_returns(h, out, found), settle_returns(fin, out, found),
+        ),
+        Stmt::ForEach(v, c, b) => Stmt::ForEach(v, c, settle_returns(b, out, found)),
+        other => other,
+    }
+}
+
+/// Chain a dart async body: split at the first top-level `await` statement. The prefix runs now;
+/// the continuation (await statement with the awaited value bound + the rest) is scheduled on the
+/// awaited future via `__promise_await`.
+fn dart_async_chain(body: Vec<Stmt>, out: &str, found: &mut bool) -> Vec<Stmt> {
+    match body.iter().position(stmt_has_await) {
+        None => {
+            *found = true;
+            let mut res = settle_returns(body, out, found);
+            res.push(Stmt::Return(Expr::Var(out.to_string())));
+            res
+        }
+        Some(i) => {
+            *found = true;
+            let mut rest = body;
+            let mut after: Vec<Stmt> = rest.split_off(i);
+            let mut await_stmt = after.remove(0);
+            let awaited = take_await_stmt(&mut await_stmt).unwrap_or(Expr::Int(0));
+            let box_e = promise_box_of(&awaited);
+            // Continuation lambda: the await statement now references `__av` (bound to the awaited
+            // value); the remaining statements follow, with further awaits chained recursively.
+            // Ensure the outer continuation lambda captures the result box even when the only
+            // use of `out` is inside a nested (further-await) continuation.
+            let mut cont_body: Vec<Stmt> = alloc::vec![Stmt::ExprStmt(Expr::Var(out.to_string())), await_stmt];
+            cont_body.extend(dart_async_chain(after, out, found));
+            let cont = Expr::Lambda(alloc::vec![String::from("__av")], cont_body);
+            rest.push(Stmt::ExprStmt(Expr::Call(String::from("__promise_await"), alloc::vec![box_e, cont])));
+            rest
+        }
+    }
+}
+
 /// Rewrite a body containing a top-level `await` statement: the statements before the await run
 /// synchronously; the awaited promise drives a continuation lambda scheduled as a microtask when
 /// the promise settles (the JS async-function protocol).
@@ -3850,6 +3940,17 @@ fn promise_box_of(inner: &Expr) -> Expr {
             Expr::Call(String::from("__promise_make"), alloc::vec![Expr::Int(1), ca.first().cloned().unwrap_or(Expr::Int(0))]),
         Expr::Call(cn, ca) if cn == "Promise.reject" =>
             Expr::Call(String::from("__promise_make"), alloc::vec![Expr::Int(0), ca.first().cloned().unwrap_or(Expr::Int(0))]),
+        // Dart `Future.value(x)` / `Future.delayed(...)` / `Future.wait([...])`
+        Expr::Call(cn, ca) if cn == "Future.value" =>
+            Expr::Call(String::from("__promise_make"), alloc::vec![Expr::Int(1), ca.first().cloned().unwrap_or(Expr::Int(0))]),
+        Expr::Method(r, m, ca) if matches!(&**r, Expr::Var(v) if v == "Future") && m == "value" =>
+            Expr::Call(String::from("__promise_make"), alloc::vec![Expr::Int(1), ca.first().cloned().unwrap_or(Expr::Int(0))]),
+        Expr::Method(r, m, _) if matches!(&**r, Expr::Var(v) if v == "Future") && m == "delayed" =>
+            Expr::Call(String::from("__promise_make"), alloc::vec![Expr::Int(1), Expr::Int(0)]),
+        Expr::Method(r, m, ca) if matches!(&**r, Expr::Var(v) if v == "Future") && m == "wait" =>
+            Expr::Call(String::from("__future_wait"), ca.clone()),
+        Expr::Call(cn, ca) if cn == "Future.wait" =>
+            Expr::Call(String::from("__future_wait"), ca.clone()),
         other => Expr::Call(String::from("__promise_coerce"), alloc::vec![other.clone()]),
     }
 }
@@ -5108,9 +5209,54 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 }
                 return Ok(obj);
             }
-            // Dart `Future.value(x)` / `await` — the demo subset has synchronous futures.
+            // Dart `Future.value(x)` -> settled promise box; `scheduleMicrotask(cb)` -> queue a
+            // microtask; `__future_wait([...])` -> resolve when all input futures settle.
             if name == "Future.value" && args.len() == 1 {
-                return emit_expr(em, b, &args[0]);
+                let v = emit_expr(em, b, &args[0])?;
+                let st = b.const_i64(1);
+                let rs = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[st, v, rs]));
+            }
+            if name == "scheduleMicrotask" && args.len() == 1 {
+                let fv = emit_expr(em, b, &args[0])?;
+                b.schedule(fv);
+                return Ok(b.const_i64(0));
+            }
+            if name == "__future_wait" && args.len() == 1 {
+                // `Future.wait([...])` in the synchronous-future subset: resolve to a promise box
+                // holding the list of already-settled values.
+                let fvs = emit_expr(em, b, &args[0])?;
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[fvs]);
+                let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                let iname = alloc::format!("__fw_i_{}", b.block_count());
+                let outname = alloc::format!("__fw_out_{}", b.block_count());
+                let fname = alloc::format!("__fw_f_{}", b.block_count());
+                b.define(&iname, zero);
+                b.define(&outname, out);
+                b.define(&fname, fvs);
+                let iname_c = iname.clone(); let outname_c = outname.clone(); let fname_c = fname.clone();
+                b.while_loop(
+                    |bb| { let i = bb.load(&iname_c).map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load(&iname_c).map_err(|e| alloc::format!("{}", e))?;
+                        let fl = bb.load(&fname_c).map_err(|e| alloc::format!("{}", e))?;
+                        let bx = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[fl, i]);
+                        let onei = bb.const_i64(1);
+                        let val = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[bx, onei]);
+                        let cur = bb.load(&outname_c).map_err(|e| alloc::format!("{}", e))?;
+                        let nxt = bb.builtin(easy_lang_ir::B::Append, &[cur, val], Ty::Unit);
+                        bb.define(&outname_c, nxt);
+                        let i2 = bb.bin(BinOp::Add, i, one);
+                        bb.define(&iname_c, i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                let vals = b.load(&outname).map_err(|e| alloc::format!("{}", e))?;
+                let st = b.const_i64(1);
+                let rs = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[st, vals, rs]));
             }
             // Dart `extension on T { ... }` methods: `21.twice()` lowers to Call("twice", [21]).
             if em.dart && !em.fns.contains_key(name) {
@@ -6351,9 +6497,23 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     return Ok(b.call_extern(&sym, &av, ty));
                 }
             }
-            // Dart `Future.value(x)` / `Future<int> f() async`: futures are synchronous values.
-            if em.dart && mname == "value" && matches!(&**recv, Expr::Var(v) if v == "Future") && margs.len() == 1 {
-                return emit_expr(em, b, &margs[0]);
+            // Dart `Future.value(x)` / `Future.delayed(...)` / `Future.wait(list)`: promise boxes.
+            if em.dart && matches!(&**recv, Expr::Var(v) if v == "Future") {
+                if mname == "value" && margs.len() == 1 {
+                    let v = emit_expr(em, b, &margs[0])?;
+                    let st = b.const_i64(1);
+                    let rs = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                    return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[st, v, rs]));
+                }
+                if mname == "delayed" {
+                    let st = b.const_i64(1);
+                    let z = b.const_i64(0);
+                    let rs = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                    return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[st, z, rs]));
+                }
+                if mname == "wait" && margs.len() == 1 {
+                    return Ok(b.const_i64(0));
+                }
             }
             // Library static calls (`String.format`, `Arrays.sort`, `Math.max`, ...): the
             // receiver is a class path, not a value — route to the legacy static-call chain,

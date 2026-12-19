@@ -312,7 +312,7 @@ fn tokenize_with(src: &str, interp: bool) -> Result<Vec<Tk>, String> {
 /// Parse `src` with the given surface `Syntax` into a `demos_core::Ast`.
 pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
     let toks = tokenize_with(src, syn.kotlin || syn.dart)?;
-    let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false, no_brace_lit: false, cur_fields: Vec::new(), cur_locals: Vec::new(), enums: Vec::new(), cur_class: String::new(), static_fields: Vec::new(), const_names: Vec::new(), cur_defaults: Vec::new(), mixins: alloc::collections::BTreeMap::new(), pending_mixins: Vec::new(), fn_names: alloc::collections::BTreeSet::new(), proto_methods: Vec::new(), pending_structs: Vec::new(), sealed_names: Vec::new(), sealed_whens: Vec::new(), declared_var_types: alloc::collections::BTreeMap::new() };
+    let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false, no_brace_lit: false, cur_fields: Vec::new(), cur_locals: Vec::new(), enums: Vec::new(), cur_class: String::new(), static_fields: Vec::new(), const_names: Vec::new(), cur_defaults: Vec::new(), mixins: alloc::collections::BTreeMap::new(), pending_mixins: Vec::new(), fn_names: alloc::collections::BTreeSet::new(), proto_methods: Vec::new(), pending_structs: Vec::new(), sealed_names: Vec::new(), sealed_whens: Vec::new(), declared_var_types: alloc::collections::BTreeMap::new(), async_names: Vec::new() };
     let mut ast = Ast::new().with_memory(syn.memory).with_types(syn.types).with_generics(syn.generics);
     ast.host_jvm = syn.host_jvm;
     ast.host_clr = syn.host_clr;
@@ -577,6 +577,7 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
     }
     ast.enums = p.enums.clone();
     ast.sealed_classes = p.sealed_names.clone();
+    ast.async_funcs = p.async_names.clone();
     // Validate sealed `when` exhaustiveness (Kotlin: a `when` over a sealed type without an
     // `else` branch must cover every direct subclass of the sealed class; a sealed subclass
     // covers its own children).
@@ -656,7 +657,7 @@ fn expr_path(e: &Expr) -> alloc::string::String {
     }
 }
 
-struct P { t: Vec<Tk>, i: usize, syn: Syntax, in_method: bool, no_brace_lit: bool, cur_fields: Vec<String>, cur_locals: Vec<String>, enums: Vec<(String, Vec<String>)>, cur_class: String, static_fields: Vec<(String, String)>, const_names: Vec<String>, cur_defaults: Vec<Option<Expr>>, mixins: alloc::collections::BTreeMap<String, Vec<Func>>, pending_mixins: Vec<Func>, fn_names: alloc::collections::BTreeSet<String>, proto_methods: Vec<(String, String, Expr)>, pending_structs: Vec<StructDecl>, sealed_names: Vec<String>, sealed_whens: Vec<(String, Vec<String>)>, declared_var_types: alloc::collections::BTreeMap<String, String> }
+struct P { t: Vec<Tk>, i: usize, syn: Syntax, in_method: bool, no_brace_lit: bool, cur_fields: Vec<String>, cur_locals: Vec<String>, enums: Vec<(String, Vec<String>)>, cur_class: String, static_fields: Vec<(String, String)>, const_names: Vec<String>, cur_defaults: Vec<Option<Expr>>, mixins: alloc::collections::BTreeMap<String, Vec<Func>>, pending_mixins: Vec<Func>, fn_names: alloc::collections::BTreeSet<String>, proto_methods: Vec<(String, String, Expr)>, pending_structs: Vec<StructDecl>, sealed_names: Vec<String>, sealed_whens: Vec<(String, Vec<String>)>, declared_var_types: alloc::collections::BTreeMap<String, String>, async_names: Vec<String> }
 
 impl P {
     fn peek(&self) -> &Tk { self.t.get(self.i).unwrap_or(&Tk::Eof) }
@@ -813,6 +814,7 @@ impl P {
                     if self.syn.dart && self.at_kw("async") {
                         self.i += 1;
                         if self.at_op("*") { self.i += 1; }
+                        self.async_names.push(name.clone());
                     }
                     if self.syn.dart && self.at_op("=>") {
                         self.i += 1;
@@ -864,10 +866,12 @@ impl P {
                 while !self.at_op("{") && !self.at_op(";") && !matches!(self.peek(), Tk::Eof) { self.i += 1; }
             }
         }
-        // Dart `async` function modifier: run the body synchronously in the demo subset.
+        // Dart `async` function modifier: mark the function for async lowering (Future result,
+        // synchronized-prefix + microtask continuation for `await`).
         if self.syn.dart && self.at_kw("async") {
             self.i += 1;
             if self.at_op("*") { self.i += 1; }
+            self.async_names.push(name.clone());
         }
         // Java `throws A, B` clause: skip the exception type list.
         if self.at_kw("throws") {

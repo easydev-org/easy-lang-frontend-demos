@@ -400,5 +400,6 @@ pub fn parse(src: &str, print_name: &'static str, clojure: bool) -> Result<Ast, 
         enums: Vec::new(),
         consts: Vec::new(),
         sealed_classes: Vec::new(),
+        async_funcs: Vec::new(),
     })
 }

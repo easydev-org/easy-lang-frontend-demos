@@ -653,6 +653,7 @@ pub fn parse(src: &str, d: &'static Dialect) -> Result<Ast, String> {
         enums: Vec::new(),
         consts: Vec::new(),
         sealed_classes: Vec::new(),
+        async_funcs: Vec::new(),
     })
 }
 
