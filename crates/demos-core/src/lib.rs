@@ -584,6 +584,27 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         idx += 1;
     }
 
+    // JavaScript Promise `.then` / `.catch`: real microtask scheduling (the runtime's
+    // `Schedule` instruction + event-loop drain) instead of synchronous callbacks. Rewrite
+    // `Promise.resolve(v).then(cb)` etc. into `__promise_then(box, cb)` / `__promise_catch`, where
+    // a promise is a 2-element box `[state, value]` (state 1 = fulfilled, 0 = rejected) and the
+    // callback runs from the microtask queue after synchronous code, in FIFO registration order.
+    let mut has_promise_cb = false;
+    for f in ordered.iter_mut() {
+        // `async function` bodies with top-level `await` statements: run the prefix
+        // synchronously, then continue the remaining statements as a microtask (matching the JS
+        // event loop: synchronous code after the call runs before the continuation resumes).
+        // Must run before promise rewriting, which also unwraps `__await` inside expressions.
+        if body_has_await(&f.body) {
+            let b = core::mem::take(&mut f.body);
+            f.body = split_await_body(b, &mut has_promise_cb);
+        }
+        rewrite_promises_stmts(&mut f.body, &mut has_promise_cb);
+    }
+    if has_promise_cb {
+        for h in promise_helper_funcs() { ordered.push(h); }
+    }
+
     // Emit every function.
     // Lift lambdas: each `Expr::Lambda` becomes a top-level function `__lambda_N` whose leading
     // params are its captured free variables; the lambda expression becomes a `ClosureRef`.
@@ -600,7 +621,11 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 // Box outer locals that a nested lambda assigns, so mutations are visible to the
                 // enclosing function: `var s = 0; xs.forEach { s += it }`.
                 box_lambda_mutated_locals(&mut body);
-                lift_lambdas_in_stmts(&mut body, &mut lifted, &mut counter, &mut changed);
+                // Variables visible in this function (params + locals) so that calls like `cb(x)`
+                // inside a nested lambda capture `cb` when it is a local closure variable.
+                let mut scope: alloc::collections::BTreeSet<String> = f.params.iter().map(|(n, _)| n.clone()).collect();
+                collect_bound(&body, &mut scope);
+                lift_lambdas_in_stmts(&mut body, &mut lifted, &mut counter, &mut changed, &scope);
                 f.body = body;
                 ordered[idx] = f;
                 idx += 1;
@@ -804,10 +829,17 @@ fn pack_varargs(em: &Emitter, b: &mut FnBuilder, fi: u16, av: Vec<u32>) -> Vec<u
 /// the captures. Approximation: any `Expr::Var(n)` in the body not in the local-bound set and not
 /// a known function name.
 fn lambda_free_vars(params: &[String], body: &[Stmt], fns: &mut Vec<String>) {
+    lambda_free_vars_scoped(params, body, &alloc::collections::BTreeSet::new(), fns)
+}
+
+/// Free variables of a lambda body. `enclosing` is the set of variable names declared in the
+/// enclosing function: a call `f(...)` is treated as a use of a captured variable when `f` is in
+/// that set (calling a closure captured from the enclosing scope, e.g. `cb(x)`).
+fn lambda_free_vars_scoped(params: &[String], body: &[Stmt], enclosing: &alloc::collections::BTreeSet<String>, fns: &mut Vec<String>) {
     let mut bound: alloc::collections::BTreeSet<String> = params.iter().cloned().collect();
     collect_bound(body, &mut bound);
     let mut used: alloc::collections::BTreeSet<String> = alloc::collections::BTreeSet::new();
-    for st in body { collect_used(st, &mut used); }
+    for st in body { collect_used_scoped(st, &mut used, enclosing); }
     for u in used {
         if !bound.contains(&u) && !fns.contains(&u) { fns.push(u); }
     }
@@ -829,73 +861,86 @@ fn collect_bound(body: &[Stmt], bound: &mut alloc::collections::BTreeSet<String>
 }
 
 fn collect_used(st: &Stmt, used: &mut alloc::collections::BTreeSet<String>) {
+    collect_used_scoped(st, used, &alloc::collections::BTreeSet::new())
+}
+
+fn collect_used_scoped(st: &Stmt, used: &mut alloc::collections::BTreeSet<String>, enclosing: &alloc::collections::BTreeSet<String>) {
     match st {
         Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e)
-        | Stmt::Throw(e) => collect_used_expr(e, used),
-        Stmt::IndexAssign(a, i, v) => { collect_used_expr(a, used); collect_used_expr(i, used); collect_used_expr(v, used); }
-        Stmt::FieldAssign(a, _, v) => { collect_used_expr(a, used); collect_used_expr(v, used); }
-        Stmt::If(c, t, e) => { collect_used_expr(c, used); for x in t { collect_used(x, used); } for x in e { collect_used(x, used); } }
-        Stmt::While(c, b) => { collect_used_expr(c, used); for x in b { collect_used(x, used); } }
-        Stmt::Block(b) => for x in b { collect_used(x, used); },
-        Stmt::Try(t, _, _, h, fin) => { for x in t { collect_used(x, used); } for x in h { collect_used(x, used); } for x in fin { collect_used(x, used); } }
-        Stmt::ForEach(_, c, b) => { collect_used_expr(c, used); for x in b { collect_used(x, used); } }
-        Stmt::Labeled(_, inner) => collect_used(inner, used),
+        | Stmt::Throw(e) => collect_used_expr_scoped(e, used, enclosing),
+        Stmt::IndexAssign(a, i, v) => { collect_used_expr_scoped(a, used, enclosing); collect_used_expr_scoped(i, used, enclosing); collect_used_expr_scoped(v, used, enclosing); }
+        Stmt::FieldAssign(a, _, v) => { collect_used_expr_scoped(a, used, enclosing); collect_used_expr_scoped(v, used, enclosing); }
+        Stmt::If(c, t, e) => { collect_used_expr_scoped(c, used, enclosing); for x in t { collect_used_scoped(x, used, enclosing); } for x in e { collect_used_scoped(x, used, enclosing); } }
+        Stmt::While(c, b) => { collect_used_expr_scoped(c, used, enclosing); for x in b { collect_used_scoped(x, used, enclosing); } }
+        Stmt::Block(b) => for x in b { collect_used_scoped(x, used, enclosing); },
+        Stmt::Try(t, _, _, h, fin) => { for x in t { collect_used_scoped(x, used, enclosing); } for x in h { collect_used_scoped(x, used, enclosing); } for x in fin { collect_used_scoped(x, used, enclosing); } }
+        Stmt::ForEach(_, c, b) => { collect_used_expr_scoped(c, used, enclosing); for x in b { collect_used_scoped(x, used, enclosing); } }
+        Stmt::Labeled(_, inner) => collect_used_scoped(inner, used, enclosing),
         Stmt::Break | Stmt::Continue | Stmt::BreakLabel(_) | Stmt::ContinueLabel(_) => {}
     }
 }
 
 fn collect_used_expr(e: &Expr, used: &mut alloc::collections::BTreeSet<String>) {
+    collect_used_expr_scoped(e, used, &alloc::collections::BTreeSet::new())
+}
+
+fn collect_used_expr_scoped(e: &Expr, used: &mut alloc::collections::BTreeSet<String>, enclosing: &alloc::collections::BTreeSet<String>) {
     match e {
         Expr::Var(n) => { used.insert(n.clone()); }
-        Expr::Bin(_, a, b) => { collect_used_expr(a, used); collect_used_expr(b, used); }
-        Expr::Neg(a) | Expr::Not(a) => collect_used_expr(a, used),
-        Expr::Call(_, a) => for x in a { collect_used_expr(x, used); },
-        Expr::Method(r, _, a) => { collect_used_expr(r, used); for x in a { collect_used_expr(x, used); } }
-        Expr::Index(a, b) => { collect_used_expr(a, used); collect_used_expr(b, used); }
-        Expr::Record(fs) => for (_, v) in fs { collect_used_expr(v, used); },
-        Expr::Dict(kv) => for (k, v) in kv { collect_used_expr(k, used); collect_used_expr(v, used); },
-        Expr::List(xs) => for x in xs { collect_used_expr(x, used); },
-        Expr::Field(a, _) => collect_used_expr(a, used),
+        Expr::Bin(_, a, b) => { collect_used_expr_scoped(a, used, enclosing); collect_used_expr_scoped(b, used, enclosing); }
+        Expr::Neg(a) | Expr::Not(a) => collect_used_expr_scoped(a, used, enclosing),
+        Expr::Call(n, a) => {
+            // A call whose callee is a variable declared in the enclosing function is an
+            // indirect call through a captured closure (`cb(x)`), so it counts as a use.
+            if enclosing.contains(n) { used.insert(n.clone()); }
+            for x in a { collect_used_expr_scoped(x, used, enclosing); }
+        }
+        Expr::Method(r, _, a) => { collect_used_expr_scoped(r, used, enclosing); for x in a { collect_used_expr_scoped(x, used, enclosing); } }
+        Expr::Index(a, b) => { collect_used_expr_scoped(a, used, enclosing); collect_used_expr_scoped(b, used, enclosing); }
+        Expr::Record(fs) => for (_, v) in fs { collect_used_expr_scoped(v, used, enclosing); },
+        Expr::Dict(kv) => for (k, v) in kv { collect_used_expr_scoped(k, used, enclosing); collect_used_expr_scoped(v, used, enclosing); },
+        Expr::List(xs) => for x in xs { collect_used_expr_scoped(x, used, enclosing); },
+        Expr::Field(a, _) => collect_used_expr_scoped(a, used, enclosing),
         Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_) => {}
-        Expr::TryWith(b, arms) => { collect_used_expr(b, used); for (_, _, h) in arms { collect_used_expr(h, used); } }
+        Expr::TryWith(b, arms) => { collect_used_expr_scoped(b, used, enclosing); for (_, _, h) in arms { collect_used_expr_scoped(h, used, enclosing); } }
         _ => {}
     }
 }
 
 /// Replace every `Expr::Lambda` in a statement with a `ClosureRef` to a freshly lifted function.
-fn lift_lambdas_in_stmts(stmts: &mut Vec<Stmt>, lifted: &mut Vec<Func>, counter: &mut usize, changed: &mut bool) {
+fn lift_lambdas_in_stmts(stmts: &mut Vec<Stmt>, lifted: &mut Vec<Func>, counter: &mut usize, changed: &mut bool, scope: &alloc::collections::BTreeSet<String>) {
     for s in stmts.iter_mut() {
         match s {
-            Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => lift_lambdas_in_expr(e, lifted, counter, changed),
-            Stmt::IndexAssign(a, i, v) => { lift_lambdas_in_expr(a, lifted, counter, changed); lift_lambdas_in_expr(i, lifted, counter, changed); lift_lambdas_in_expr(v, lifted, counter, changed); }
-            Stmt::FieldAssign(a, _, v) => { lift_lambdas_in_expr(a, lifted, counter, changed); lift_lambdas_in_expr(v, lifted, counter, changed); }
-            Stmt::If(c, t, e) => { lift_lambdas_in_expr(c, lifted, counter, changed); lift_lambdas_in_stmts(t, lifted, counter, changed); lift_lambdas_in_stmts(e, lifted, counter, changed); }
-            Stmt::While(c, b) => { lift_lambdas_in_expr(c, lifted, counter, changed); lift_lambdas_in_stmts(b, lifted, counter, changed); }
-            Stmt::Block(b) => lift_lambdas_in_stmts(b, lifted, counter, changed),
-            Stmt::Labeled(_, inner) => { let mut v = alloc::vec![core::mem::replace(&mut **inner, Stmt::Break)]; lift_lambdas_in_stmts(&mut v, lifted, counter, changed); **inner = v.remove(0); }
-            Stmt::Try(t, _, _, h, fin) => { lift_lambdas_in_stmts(t, lifted, counter, changed); lift_lambdas_in_stmts(h, lifted, counter, changed); lift_lambdas_in_stmts(fin, lifted, counter, changed); }
-            Stmt::ForEach(_, c, b) => { lift_lambdas_in_expr(c, lifted, counter, changed); lift_lambdas_in_stmts(b, lifted, counter, changed); }
+            Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => lift_lambdas_in_expr(e, lifted, counter, changed, scope),
+            Stmt::IndexAssign(a, i, v) => { lift_lambdas_in_expr(a, lifted, counter, changed, scope); lift_lambdas_in_expr(i, lifted, counter, changed, scope); lift_lambdas_in_expr(v, lifted, counter, changed, scope); }
+            Stmt::FieldAssign(a, _, v) => { lift_lambdas_in_expr(a, lifted, counter, changed, scope); lift_lambdas_in_expr(v, lifted, counter, changed, scope); }
+            Stmt::If(c, t, e) => { lift_lambdas_in_expr(c, lifted, counter, changed, scope); lift_lambdas_in_stmts(t, lifted, counter, changed, scope); lift_lambdas_in_stmts(e, lifted, counter, changed, scope); }
+            Stmt::While(c, b) => { lift_lambdas_in_expr(c, lifted, counter, changed, scope); lift_lambdas_in_stmts(b, lifted, counter, changed, scope); }
+            Stmt::Block(b) => lift_lambdas_in_stmts(b, lifted, counter, changed, scope),
+            Stmt::Labeled(_, inner) => { let mut v = alloc::vec![core::mem::replace(&mut **inner, Stmt::Break)]; lift_lambdas_in_stmts(&mut v, lifted, counter, changed, scope); **inner = v.remove(0); }
+            Stmt::Try(t, _, _, h, fin) => { lift_lambdas_in_stmts(t, lifted, counter, changed, scope); lift_lambdas_in_stmts(h, lifted, counter, changed, scope); lift_lambdas_in_stmts(fin, lifted, counter, changed, scope); }
+            Stmt::ForEach(_, c, b) => { lift_lambdas_in_expr(c, lifted, counter, changed, scope); lift_lambdas_in_stmts(b, lifted, counter, changed, scope); }
             Stmt::Break | Stmt::Continue | Stmt::BreakLabel(_) | Stmt::ContinueLabel(_) => {}
         }
     }
 }
 
-fn lift_lambdas_in_expr(e: &mut Expr, lifted: &mut Vec<Func>, counter: &mut usize, changed: &mut bool) {
+fn lift_lambdas_in_expr(e: &mut Expr, lifted: &mut Vec<Func>, counter: &mut usize, changed: &mut bool, scope: &alloc::collections::BTreeSet<String>) {
     // Recurse into children first.
     match e {
-        Expr::Bin(_, a, b) => { lift_lambdas_in_expr(a, lifted, counter, changed); lift_lambdas_in_expr(b, lifted, counter, changed); }
-        Expr::Neg(a) | Expr::Not(a) => lift_lambdas_in_expr(a, lifted, counter, changed),
+        Expr::Bin(_, a, b) => { lift_lambdas_in_expr(a, lifted, counter, changed, scope); lift_lambdas_in_expr(b, lifted, counter, changed, scope); }
+        Expr::Neg(a) | Expr::Not(a) => lift_lambdas_in_expr(a, lifted, counter, changed, scope),
         Expr::Call(n, a) => {
             if n == "__scope_inline" { /* emitted inline; do not lift */ }
-            else { for x in a { lift_lambdas_in_expr(x, lifted, counter, changed); } }
+            else { for x in a { lift_lambdas_in_expr(x, lifted, counter, changed, scope); } }
         },
-        Expr::Method(r, _, a) => { lift_lambdas_in_expr(r, lifted, counter, changed); for x in a { lift_lambdas_in_expr(x, lifted, counter, changed); } }
-        Expr::Index(a, b) => { lift_lambdas_in_expr(a, lifted, counter, changed); lift_lambdas_in_expr(b, lifted, counter, changed); }
-        Expr::Record(fs) => for (_, v) in fs { lift_lambdas_in_expr(v, lifted, counter, changed); },
-        Expr::Dict(kv) => for (k, v) in kv { lift_lambdas_in_expr(k, lifted, counter, changed); lift_lambdas_in_expr(v, lifted, counter, changed); },
-        Expr::List(xs) => for x in xs { lift_lambdas_in_expr(x, lifted, counter, changed); },
-        Expr::Field(a, _) => lift_lambdas_in_expr(a, lifted, counter, changed),
-        Expr::TryWith(b, arms) => { lift_lambdas_in_expr(b, lifted, counter, changed); for (_, _, h) in arms { lift_lambdas_in_expr(h, lifted, counter, changed); } }
+        Expr::Method(r, _, a) => { lift_lambdas_in_expr(r, lifted, counter, changed, scope); for x in a { lift_lambdas_in_expr(x, lifted, counter, changed, scope); } }
+        Expr::Index(a, b) => { lift_lambdas_in_expr(a, lifted, counter, changed, scope); lift_lambdas_in_expr(b, lifted, counter, changed, scope); }
+        Expr::Record(fs) => for (_, v) in fs { lift_lambdas_in_expr(v, lifted, counter, changed, scope); },
+        Expr::Dict(kv) => for (k, v) in kv { lift_lambdas_in_expr(k, lifted, counter, changed, scope); lift_lambdas_in_expr(v, lifted, counter, changed, scope); },
+        Expr::List(xs) => for x in xs { lift_lambdas_in_expr(x, lifted, counter, changed, scope); },
+        Expr::Field(a, _) => lift_lambdas_in_expr(a, lifted, counter, changed, scope),
+        Expr::TryWith(b, arms) => { lift_lambdas_in_expr(b, lifted, counter, changed, scope); for (_, _, h) in arms { lift_lambdas_in_expr(h, lifted, counter, changed, scope); } }
         _ => {}
     }
     // Then, if this node itself is a lambda, lift it.
@@ -911,7 +956,7 @@ fn lift_lambdas_in_expr(e: &mut Expr, lifted: &mut Vec<Func>, counter: &mut usiz
         for (pat, body) in clauses.iter() {
             if let LambdaPat::Bind(b) = pat { bound.insert(b.clone()); }
             collect_bound(body, &mut bound);
-            for st in body { collect_used(st, &mut used); }
+            for st in body { collect_used_scoped(st, &mut used, scope); }
         }
         let mut caps: Vec<String> = Vec::new();
         for u in used { if !bound.contains(&u) { caps.push(u); } }
@@ -928,7 +973,7 @@ fn lift_lambdas_in_expr(e: &mut Expr, lifted: &mut Vec<Func>, counter: &mut usiz
         for (pat, _) in clauses.iter() { pat_binders(pat, &mut bound); }
         // Recompute captures excluding binders introduced by tuple patterns.
         let mut used2: alloc::collections::BTreeSet<String> = alloc::collections::BTreeSet::new();
-        for (_, body) in clauses.iter() { for st in body { collect_used(st, &mut used2); } }
+        for (_, body) in clauses.iter() { for st in body { collect_used_scoped(st, &mut used2, scope); } }
         let mut caps2: Vec<String> = Vec::new();
         for u in used2 { if !bound.contains(&u) && !caps2.contains(&u) { caps2.push(u); } }
         caps = caps2;
@@ -995,7 +1040,7 @@ fn lift_lambdas_in_expr(e: &mut Expr, lifted: &mut Vec<Func>, counter: &mut usiz
         let lname = fname.clone();
         let lbody = body.clone();
         let mut caps: Vec<String> = Vec::new();
-        lambda_free_vars(params, &lbody, &mut caps);
+        lambda_free_vars_scoped(params, &lbody, scope, &mut caps);
         // The function's own name is a known function (not a captured outer variable).
         caps.retain(|c| c != &lname);
         let mut lp: Vec<(String, Ty)> = caps.iter().map(|c| (c.clone(), Ty::I64)).collect();
@@ -1015,7 +1060,7 @@ fn lift_lambdas_in_expr(e: &mut Expr, lifted: &mut Vec<Func>, counter: &mut usiz
         // Known function names should not be treated as captures; approximate with the emit-time
         // set (we only have `lifted` names here, which is fine — user functions resolve by name at
         // emit and a bare name that's a function becomes a closure value, not a capture).
-        lambda_free_vars(params, body, &mut caps);
+        lambda_free_vars_scoped(params, body, scope, &mut caps);
         // Mutable captures: a captured outer variable that the lambda assigns (`s += 1`) must
         // mutate the caller's variable, not a local copy. Box such captures in a 1-element list:
         // at the closure site pass `[s]`, and inside the lambda rewrite reads `s` -> `s[0]` and
@@ -3718,6 +3763,351 @@ fn emit_type_test(em: &Emitter, b: &mut FnBuilder, x: u32, tyname: &str) -> Resu
     Ok(acc.unwrap_or_else(|| b.const_bool(false)))
 }
 
+/// Rewrite JS `Promise.resolve(v).then(cb)` / `.catch(cb)` into `__promise_then` /
+/// `__promise_catch` calls with explicit promise boxes so the emitter can schedule real
+/// microtasks. Returns whether any promise callback was found.
+fn promise_box_expr(recv: &Expr) -> Expr {
+    if let Expr::Call(n, a) = recv {
+        if n == "Promise.resolve" {
+            return Expr::Call(String::from("__promise_make"), alloc::vec![Expr::Int(1), a.first().cloned().unwrap_or(Expr::Int(0))]);
+        }
+        if n == "Promise.reject" {
+            return Expr::Call(String::from("__promise_make"), alloc::vec![Expr::Int(0), a.first().cloned().unwrap_or(Expr::Int(0))]);
+        }
+    }
+    recv.clone()
+}
+
+/// Does a statement body contain an `__await(...)` expression (outside nested lambdas)?
+fn body_has_await(body: &[Stmt]) -> bool {
+    body.iter().any(stmt_has_await)
+}
+fn stmt_has_await(s: &Stmt) -> bool {
+    match s {
+        Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => expr_has_await(e),
+        Stmt::IndexAssign(a, i, v) => expr_has_await(a) || expr_has_await(i) || expr_has_await(v),
+        Stmt::FieldAssign(a, _, v) => expr_has_await(a) || expr_has_await(v),
+        Stmt::If(c, t, e) => expr_has_await(c) || body_has_await(t) || body_has_await(e),
+        Stmt::While(c, b) => expr_has_await(c) || body_has_await(b),
+        Stmt::Block(b) => body_has_await(b),
+        Stmt::Labeled(_, inner) => stmt_has_await(inner),
+        Stmt::Try(t, _, _, h, fin) => body_has_await(t) || body_has_await(h) || body_has_await(fin),
+        Stmt::ForEach(_, c, b) => expr_has_await(c) || body_has_await(b),
+        _ => false,
+    }
+}
+fn expr_has_await(e: &Expr) -> bool {
+    match e {
+        Expr::Call(n, a) => n == "__await" || a.iter().any(expr_has_await),
+        Expr::Bin(_, a, b) => expr_has_await(a) || expr_has_await(b),
+        Expr::Neg(a) | Expr::Not(a) => expr_has_await(a),
+        Expr::Method(r, _, a) => expr_has_await(r) || a.iter().any(expr_has_await),
+        Expr::Index(a, b) => expr_has_await(a) || expr_has_await(b),
+        Expr::Record(fs) => fs.iter().any(|(_, v)| expr_has_await(v)),
+        Expr::Dict(kv) => kv.iter().any(|(k, v)| expr_has_await(k) || expr_has_await(v)),
+        Expr::List(xs) => xs.iter().any(expr_has_await),
+        Expr::Field(a, _) => expr_has_await(a),
+        _ => false,
+    }
+}
+
+/// Rewrite a body containing a top-level `await` statement: the statements before the await run
+/// synchronously; the awaited promise drives a continuation lambda scheduled as a microtask when
+/// the promise settles (the JS async-function protocol).
+fn split_await_body(body: Vec<Stmt>, found: &mut bool) -> Vec<Stmt> {
+    let Some(pos) = body.iter().position(stmt_has_await) else { return body; };
+    let mut body = body;
+    let mut rest = body.split_off(pos);
+    let mut await_stmt = rest.remove(0);
+    // Replace the awaited sub-expression in place with `__av`; the continuation binds `__av`.
+    let awaited: Expr = take_await_stmt(&mut await_stmt).unwrap_or(Expr::Int(0));
+    let _ = &awaited;
+    // We need the argument of the replaced __await; recover by re-scanning the original statement
+    // is not possible, so instead handle both forms: for a direct `__await(x)` statement, the
+    // take above yields x. For nested, yields x too. Good.
+    // Handle `__await` markers wrapped: await_to_box expects a box; build box from awaited value.
+    let box_e = promise_box_of(&awaited);
+    let param = String::from("__av");
+    let mut cont_body: Vec<Stmt> = alloc::vec![await_stmt];
+    if body_has_await(&rest) {
+        cont_body.extend(split_await_nested(rest, found));
+    } else {
+        cont_body.extend(rest);
+    }
+    let cont = Expr::Lambda(alloc::vec![param], cont_body);
+    body.push(Stmt::ExprStmt(Expr::Call(String::from("__promise_await"), alloc::vec![box_e, cont])));
+    *found = true;
+    body
+}
+
+/// Convert the inner expression of an await into a promise box expression.
+fn promise_box_of(inner: &Expr) -> Expr {
+    match inner {
+        Expr::Call(cn, ca) if cn == "Promise.resolve" =>
+            Expr::Call(String::from("__promise_make"), alloc::vec![Expr::Int(1), ca.first().cloned().unwrap_or(Expr::Int(0))]),
+        Expr::Call(cn, ca) if cn == "Promise.reject" =>
+            Expr::Call(String::from("__promise_make"), alloc::vec![Expr::Int(0), ca.first().cloned().unwrap_or(Expr::Int(0))]),
+        other => Expr::Call(String::from("__promise_coerce"), alloc::vec![other.clone()]),
+    }
+}
+
+/// Convert an awaited expression to a promise box: `Promise.resolve(v)` / `Promise.reject(v)`
+/// construct a settled box; any other expression is already a promise box/value.
+fn await_to_box(e: &Expr) -> Expr {
+    if let Expr::Call(n, a) = e {
+        if n == "__await" && a.len() == 1 {
+            return match &a[0] {
+                Expr::Call(cn, ca) if cn == "Promise.resolve" =>
+                    Expr::Call(String::from("__promise_make"), alloc::vec![Expr::Int(1), ca.first().cloned().unwrap_or(Expr::Int(0))]),
+                Expr::Call(cn, ca) if cn == "Promise.reject" =>
+                    Expr::Call(String::from("__promise_make"), alloc::vec![Expr::Int(0), ca.first().cloned().unwrap_or(Expr::Int(0))]),
+                other => Expr::Call(String::from("__promise_coerce"), alloc::vec![other.clone()]),
+            };
+        }
+    }
+    e.clone()
+}
+
+/// Swap the first `__await(inner)` found in `e` for `__av`, returning the inner expression.
+fn take_await_expr(e: &mut Expr) -> Option<Expr> {
+    match e {
+        Expr::Call(n, a) => {
+            if n == "__await" && a.len() == 1 {
+                let inner = a.remove(0);
+                *e = Expr::Var(String::from("__av"));
+                return Some(inner);
+            }
+            for x in a.iter_mut() { if let Some(r) = take_await_expr(x) { return Some(r); } }
+            None
+        }
+        Expr::Bin(_, a, b) => take_await_expr(a).or_else(|| take_await_expr(b)),
+        Expr::Neg(a) | Expr::Not(a) => take_await_expr(a),
+        Expr::Method(r, _, a) => take_await_expr(r).or_else(|| a.iter_mut().find_map(take_await_expr)),
+        Expr::Index(a, b) => take_await_expr(a).or_else(|| take_await_expr(b)),
+        Expr::Record(fs) => fs.iter_mut().find_map(|(_, v)| take_await_expr(v)),
+        Expr::Dict(kv) => kv.iter_mut().find_map(|(k, v)| take_await_expr(k).or_else(|| take_await_expr(v))),
+        Expr::List(xs) => xs.iter_mut().find_map(take_await_expr),
+        Expr::Field(a, _) => take_await_expr(a),
+        _ => None,
+    }
+}
+
+fn take_await_stmt(st: &mut Stmt) -> Option<Expr> {
+    match st {
+        Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => take_await_expr(e),
+        Stmt::IndexAssign(a, i, v) => take_await_expr(a).or_else(|| take_await_expr(i)).or_else(|| take_await_expr(v)),
+        Stmt::FieldAssign(a, _, v) => take_await_expr(a).or_else(|| take_await_expr(v)),
+        Stmt::If(c, t, e) => take_await_expr(c).or_else(|| t.iter_mut().find_map(take_await_stmt)).or_else(|| e.iter_mut().find_map(take_await_stmt)),
+        Stmt::While(c, b) => take_await_expr(c).or_else(|| b.iter_mut().find_map(take_await_stmt)),
+        Stmt::Block(b) => b.iter_mut().find_map(take_await_stmt),
+        Stmt::Labeled(_, inner) => take_await_stmt(inner),
+        Stmt::Try(t, _, _, h, fin) => t.iter_mut().find_map(take_await_stmt).or_else(|| h.iter_mut().find_map(take_await_stmt)).or_else(|| fin.iter_mut().find_map(take_await_stmt)),
+        Stmt::ForEach(_, c, b) => take_await_expr(c).or_else(|| b.iter_mut().find_map(take_await_stmt)),
+        _ => None,
+    }
+}
+
+/// Transform statements inside an await continuation: same protocol as `split_await_body` but
+/// returns plain statements (continuation body).
+fn split_await_nested(body: Vec<Stmt>, found: &mut bool) -> Vec<Stmt> {
+    let Some(pos) = body.iter().position(stmt_has_await) else { return body; };
+    let mut body = body;
+    let mut rest = body.split_off(pos);
+    let mut await_stmt = rest.remove(0);
+    // The continuation parameter name must match what take_await_expr substituted (`__av`).
+    let awaited = take_await_stmt(&mut await_stmt).unwrap_or(Expr::Int(0));
+    let box_e = promise_box_of(&awaited);
+    let param = String::from("__av");
+    let mut cont_tail: Vec<Stmt> = alloc::vec![await_stmt];
+    if body_has_await(&rest) {
+        cont_tail.extend(split_await_nested(rest, found));
+    } else {
+        cont_tail.extend(rest);
+    }
+    let cont = Expr::Lambda(alloc::vec![param], cont_tail);
+    body.push(Stmt::ExprStmt(Expr::Call(String::from("__promise_await"), alloc::vec![box_e, cont])));
+    *found = true;
+    body
+}
+
+/// Helper functions implementing the JS promise protocol on boxes `[state, value, reactions]`
+/// where state 0 = rejected, 1 = fulfilled, 2 = pending. Reactions are 0-arg closures queued and
+/// run as microtasks when a promise settles (FIFO), so chained `.then` callbacks schedule only
+/// after their source promise settles — matching the real JS event loop.
+fn promise_helper_funcs() -> Vec<Func> {
+    let int = |n: i64| Expr::Int(n);
+    let v = |n: &str| Expr::Var(String::from(n));
+    let idx = |e: Expr, i: i64| Expr::Index(Box::new(e), Box::new(Expr::Int(i)));
+    let assign_idx = |name: &str, i: i64, val: Expr| Stmt::IndexAssign(v(name), Expr::Int(i), val);
+    let mut out: Vec<Func> = Vec::new();
+
+    // __promise_make(st, val) => [st, val, []]
+    out.push(Func {
+        name: String::from("__promise_make"), tparams: Vec::new(),
+        params: alloc::vec![(String::from("st"), Ty::I64), (String::from("val"), Ty::I64)], ret: Ty::I64,
+        body: alloc::vec![Stmt::Return(Expr::List(alloc::vec![v("st"), v("val"), Expr::List(Vec::new())]))],
+        is_static: false, is_export: false, defaults: Vec::new(),
+    });
+
+    // __promise_coerce(x): a promise box has 3 slots; anything else is a plain awaited value.
+    out.push(Func {
+        name: String::from("__promise_coerce"), tparams: Vec::new(),
+        params: alloc::vec![(String::from("x"), Ty::I64)], ret: Ty::I64,
+        body: alloc::vec![
+            Stmt::If(
+                Expr::Bin(BinOp::Eq, Box::new(Expr::Call(String::from("len"), alloc::vec![v("x")])), Box::new(int(3))),
+                alloc::vec![Stmt::Return(v("x"))],
+                alloc::vec![Stmt::Return(Expr::Call(String::from("__promise_make"), alloc::vec![int(1), v("x")]))],
+            ),
+        ],
+        is_static: false, is_export: false, defaults: Vec::new(),
+    });
+
+    // __promise_settle(box, st, val): set state/value, then schedule every queued reaction.
+    {
+        let mut b: Vec<Stmt> = Vec::new();
+        b.push(assign_idx("box", 0, v("st")));
+        b.push(assign_idx("box", 1, v("val")));
+        b.push(Stmt::Let(String::from("rs"), None, idx(v("box"), 2)));
+        b.push(assign_idx("box", 2, Expr::List(Vec::new())));
+        b.push(Stmt::Let(String::from("i"), None, int(0)));
+        let cond = Expr::Bin(BinOp::Lt, Box::new(v("i")), Box::new(Expr::Call(String::from("len"), alloc::vec![v("rs")])));
+        let body_loop = alloc::vec![
+            Stmt::ExprStmt(Expr::Call(String::from("__schedule"), alloc::vec![Expr::Index(Box::new(v("rs")), Box::new(v("i")))])),
+            Stmt::Assign(String::from("i"), Expr::Bin(BinOp::Add, Box::new(v("i")), Box::new(int(1)))),
+        ];
+        b.push(Stmt::While(cond, body_loop));
+        b.push(Stmt::Return(int(0)));
+        out.push(Func { name: String::from("__promise_settle"), tparams: Vec::new(), params: alloc::vec![(String::from("box"), Ty::I64), (String::from("st"), Ty::I64), (String::from("val"), Ty::I64)], ret: Ty::I64, body: b, is_static: false, is_export: false, defaults: Vec::new() });
+    }
+
+    // __promise_react(src, cb, flag, out): run cb on a fulfilled/rejected source or propagate.
+    {
+        let run_cond = Expr::Bin(BinOp::Or,
+            Box::new(Expr::Bin(BinOp::And,
+                Box::new(Expr::Bin(BinOp::Eq, Box::new(idx(v("src"), 0)), Box::new(int(1)))),
+                Box::new(Expr::Bin(BinOp::Eq, Box::new(v("flag")), Box::new(int(0)))))),
+            Box::new(Expr::Bin(BinOp::And,
+                Box::new(Expr::Bin(BinOp::Eq, Box::new(idx(v("src"), 0)), Box::new(int(0)))),
+                Box::new(Expr::Bin(BinOp::Eq, Box::new(v("flag")), Box::new(int(1)))))));
+        let call_cb = Expr::Call(String::from("cb"), alloc::vec![idx(v("src"), 1)]);
+        let run_branch = alloc::vec![
+            Stmt::Let(String::from("__v"), None, call_cb),
+            Stmt::ExprStmt(Expr::Call(String::from("__promise_settle"), alloc::vec![v("out"), int(1), v("__v")])),
+        ];
+        let prop_branch = alloc::vec![
+            Stmt::ExprStmt(Expr::Call(String::from("__promise_settle"), alloc::vec![v("out"), idx(v("src"), 0), idx(v("src"), 1)])),
+        ];
+        let b = alloc::vec![Stmt::If(run_cond, run_branch, prop_branch), Stmt::Return(int(0))];
+        out.push(Func { name: String::from("__promise_react"), tparams: Vec::new(), params: alloc::vec![(String::from("src"), Ty::I64), (String::from("cb"), Ty::I64), (String::from("flag"), Ty::I64), (String::from("out"), Ty::I64)], ret: Ty::I64, body: b, is_static: false, is_export: false, defaults: Vec::new() });
+    }
+
+    // __promise_then / __promise_catch: create the chained promise, register a reaction closure
+    // (scheduled now if box is settled, else queued on box until it settles), and return it.
+    for (name, flag) in [("__promise_then", 0i64), ("__promise_catch", 1i64)] {
+        let out_box = Expr::Call(String::from("__promise_make"), alloc::vec![int(2), int(0)]);
+        let react_lam = Expr::Lambda(Vec::new(), alloc::vec![Stmt::ExprStmt(Expr::Call(
+            String::from("__promise_react"),
+            alloc::vec![v("box"), v("cb"), int(flag), v("out")],
+        ))]);
+        let queue_stmt = Stmt::Let(
+            String::from("__q"),
+            None,
+            Expr::Call(String::from("__list_push"), alloc::vec![idx(v("box"), 2), react_lam.clone()]),
+        );
+        let set_q = Stmt::IndexAssign(v("box"), Expr::Int(2), v("__q"));
+        let pending_branch = alloc::vec![queue_stmt, set_q];
+        let settled_branch = alloc::vec![Stmt::ExprStmt(Expr::Call(String::from("__schedule"), alloc::vec![react_lam]))];
+        let b = alloc::vec![
+            Stmt::Let(String::from("out"), None, out_box),
+            Stmt::If(Expr::Bin(BinOp::Eq, Box::new(idx(v("box"), 0)), Box::new(int(2))), pending_branch, settled_branch),
+            Stmt::Return(v("out")),
+        ];
+        out.push(Func { name: String::from(name), tparams: Vec::new(), params: alloc::vec![(String::from("box"), Ty::I64), (String::from("cb"), Ty::I64)], ret: Ty::I64, body: b, is_static: false, is_export: false, defaults: Vec::new() });
+    }
+
+    // __promise_await(box, cont): when box settles, schedule `cont(box[1])` as a microtask.
+    {
+        let react_lam = Expr::Lambda(Vec::new(), alloc::vec![Stmt::ExprStmt(Expr::Call(
+            String::from("cont"),
+            alloc::vec![idx(v("box"), 1)],
+        ))]);
+        let queue_stmt = Stmt::Let(
+            String::from("__q"),
+            None,
+            Expr::Call(String::from("__list_push"), alloc::vec![idx(v("box"), 2), react_lam.clone()]),
+        );
+        let set_q = Stmt::IndexAssign(v("box"), Expr::Int(2), v("__q"));
+        let pending_branch = alloc::vec![queue_stmt, set_q];
+        let settled_branch = alloc::vec![Stmt::ExprStmt(Expr::Call(String::from("__schedule"), alloc::vec![react_lam]))];
+        let b = alloc::vec![
+            Stmt::If(Expr::Bin(BinOp::Eq, Box::new(idx(v("box"), 0)), Box::new(int(2))), pending_branch, settled_branch),
+            Stmt::Return(int(0)),
+        ];
+        out.push(Func { name: String::from("__promise_await"), tparams: Vec::new(), params: alloc::vec![(String::from("box"), Ty::I64), (String::from("cont"), Ty::I64)], ret: Ty::I64, body: b, is_static: false, is_export: false, defaults: Vec::new() });
+    }
+    out
+}
+
+fn rewrite_promises_stmt(s: &mut Stmt, found: &mut bool) {
+    match s {
+        Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => rewrite_promises_expr(e, found),
+        Stmt::IndexAssign(a, i, v) => { rewrite_promises_expr(a, found); rewrite_promises_expr(i, found); rewrite_promises_expr(v, found); }
+        Stmt::FieldAssign(a, _, v) => { rewrite_promises_expr(a, found); rewrite_promises_expr(v, found); }
+        Stmt::If(c, t, e) => { rewrite_promises_expr(c, found); rewrite_promises_stmts(t, found); rewrite_promises_stmts(e, found); }
+        Stmt::While(c, b) => { rewrite_promises_expr(c, found); rewrite_promises_stmts(b, found); }
+        Stmt::Block(b) => rewrite_promises_stmts(b, found),
+        Stmt::Labeled(_, inner) => rewrite_promises_stmt(inner, found),
+        Stmt::Try(t, _, _, h, fin) => { rewrite_promises_stmts(t, found); rewrite_promises_stmts(h, found); rewrite_promises_stmts(fin, found); }
+        Stmt::ForEach(_, c, b) => { rewrite_promises_expr(c, found); rewrite_promises_stmts(b, found); }
+        Stmt::Break | Stmt::Continue | Stmt::BreakLabel(_) | Stmt::ContinueLabel(_) => {}
+    }
+}
+fn rewrite_promises_stmts(body: &mut Vec<Stmt>, found: &mut bool) {
+    for s in body.iter_mut() { rewrite_promises_stmt(s, found); }
+}
+fn rewrite_promises_expr(e: &mut Expr, found: &mut bool) {
+    match e {
+        Expr::Bin(_, a, b) => { rewrite_promises_expr(a, found); rewrite_promises_expr(b, found); }
+        Expr::Neg(a) | Expr::Not(a) => rewrite_promises_expr(a, found),
+        Expr::Call(n, a) => {
+            for x in a.iter_mut() { rewrite_promises_expr(x, found); }
+            if n == "__await" && a.len() == 1 {
+                // `await Promise.resolve(v)` / `await Promise.reject(v)` unwrap the promise box
+                // to its value; `await <other>` is the evaluated value itself (subset).
+                let arg = a[0].clone();
+                let val = match &arg {
+                    Expr::Call(cn, ca) if (cn == "Promise.resolve" || cn == "Promise.reject") => ca.first().cloned().unwrap_or(Expr::Int(0)),
+                    other => other.clone(),
+                };
+                *e = val;
+            }
+        }
+        Expr::Method(r, m, a) => {
+            rewrite_promises_expr(r, found);
+            for x in a.iter_mut() { rewrite_promises_expr(x, found); }
+            if (m == "then" || m == "catch") && a.len() == 1 {
+                let recv = promise_box_expr(r);
+                let cb = a[0].clone();
+                let helper = if m == "then" { "__promise_then" } else { "__promise_catch" };
+                *e = Expr::Call(String::from(helper), alloc::vec![recv, cb]);
+                *found = true;
+            }
+        }
+        Expr::Index(a, b) => { rewrite_promises_expr(a, found); rewrite_promises_expr(b, found); }
+        Expr::Record(fs) => for (_, v) in fs { rewrite_promises_expr(v, found); },
+        Expr::Dict(kv) => for (k, v) in kv { rewrite_promises_expr(k, found); rewrite_promises_expr(v, found); },
+        Expr::List(xs) => for x in xs { rewrite_promises_expr(x, found); },
+        Expr::Field(a, _) => rewrite_promises_expr(a, found),
+        Expr::TryWith(b, arms) => { rewrite_promises_expr(b, found); for (_, _, h) in arms { rewrite_promises_expr(h, found); } }
+        Expr::Lambda(_, body) => rewrite_promises_stmts(body, found),
+        Expr::NamedLambda(_, _, body) => rewrite_promises_stmts(body, found),
+        Expr::LambdaCases(cases) => for (_, body) in cases { rewrite_promises_stmts(body, found); },
+        Expr::ClosureRef(..) | Expr::FnRef(_) => {}
+        _ => {}
+    }
+}
+
 fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
     Ok(match e {
         Expr::Int(n) => b.const_i64(*n),
@@ -4192,6 +4582,24 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // in this demo subset; kept as an explicit node so template deduction can see `T*`.
             if name == "__addr_of" && args.len() == 1 {
                 return emit_expr(em, b, &args[0]);
+            }
+            // Promise box `[state, value, reactions]` (state 0 rejected, 1 fulfilled, 2 pending)
+            // and microtask scheduling for JS `.then` / `.catch` / `await`.
+            if name == "__promise_make" && args.len() == 2 {
+                let st = emit_expr(em, b, &args[0])?;
+                let v = emit_expr(em, b, &args[1])?;
+                let rs = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[st, v, rs]));
+            }
+            if name == "__list_push" && args.len() == 2 {
+                let lst = emit_expr(em, b, &args[0])?;
+                let val = emit_expr(em, b, &args[1])?;
+                return Ok(b.builtin(easy_lang_ir::B::Append, &[lst, val], Ty::Unit));
+            }
+            if name == "__schedule" && args.len() == 1 {
+                let fv = emit_expr(em, b, &args[0])?;
+                b.schedule(fv);
+                return Ok(b.const_i64(0));
             }
             // `__cast(ty, e)` — Java cast `(int) x`: numeric truncation/float conversion.
             if name == "__cast" && args.len() == 2 {
@@ -4941,19 +5349,14 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let args2: Vec<Expr> = args.to_vec();
                 return emit_expr(em, b, &Expr::Call(alloc::format!("__new_{}", target), args2));
             }
-            // `Promise.resolve(v)` — a Promise is its resolved value in the demo subset.
-            if target == "resolve" && args.len() == 2 && matches!(args[0], Expr::Var(ref pv) if pv == "Promise") {
-                return emit_expr(em, b, &args[1]);
-            }
-            // `Promise.reject(v)` / `Promise.resolve(v)` lowered as static calls.
-            if (target == "Promise.resolve" || target == "Promise.reject") && args.len() == 1 {
-                return emit_expr(em, b, &args[0]);
-            }
-            // `p.then(cb)` — apply the callback to the resolved value.
-            if target == "then" && args.len() == 2 {
-                let v = emit_expr(em, b, &args[0])?;
-                let cb = emit_expr(em, b, &args[1])?;
-                return Ok(b.call_ind(cb, v));
+            // `Promise.resolve(v)` / `Promise.reject(v)` reached outside a `.then`/`.catch`
+            // receiver position (e.g. assigned to a variable): a promise box `[state, value]`.
+            if (target == "Promise.resolve" || target == "Promise.reject") && args.len() <= 1 {
+                let st = if target == "Promise.resolve" { 1 } else { 0 };
+                let v = if let Some(a0) = args.first() { emit_expr(em, b, a0)? } else { b.const_i64(0) };
+                let sreg = b.const_i64(st);
+                let rs = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[sreg, v, rs]));
             }
             // Class-qualified call `P.f(1, 2)`: the receiver is the class name, not a value — do
             // not try to evaluate it as a variable; remember it for the static-method branch.
@@ -5943,37 +6346,6 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         _ => Ty::Unit,
                     };
                     return Ok(b.call_extern(&sym, &av, ty));
-                }
-            }
-            // `Promise.reject(v).catch(cb)` / `Promise.resolve(v).then(cb)` where the receiver is a
-            // Call("Promise.reject", [v]) node.
-            if let Expr::Call(cn, ca) = &**recv {
-                if (cn == "Promise.reject" || cn == "Promise.resolve") && ca.len() == 1 && margs.len() == 1 && (mname == "catch" || mname == "then") {
-                    let v = emit_expr(em, b, &ca[0])?;
-                    let f = emit_expr(em, b, &margs[0])?;
-                    return Ok(b.call_ind(f, v));
-                }
-            }
-            // JS `Promise.reject(msg).catch(cb)` / `Promise.resolve(v).then(cb)`: the demo subset
-            // delivers the value/error synchronously.
-            if matches!(&**recv, Expr::Method(r2, m2, a2) if m2 == "reject" && matches!(&**r2, Expr::Var(v) if v == "Promise") && a2.len() == 1) {
-                if let Expr::Method(_, _, a2) = &**recv {
-                    let f = if margs.len() == 1 { emit_expr(em, b, &margs[0])? } else { 0 };
-                    if f != 0 {
-                        let v = emit_expr(em, b, &a2[0])?;
-                        return Ok(b.call_ind(f, v));
-                    }
-                    let _ = a2;
-                }
-            }
-            if matches!(&**recv, Expr::Method(r2, m2, a2) if m2 == "resolve" && matches!(&**r2, Expr::Var(v) if v == "Promise") && a2.len() == 1) {
-                if let Expr::Method(_, _, a2) = &**recv {
-                    let f = if margs.len() == 1 { emit_expr(em, b, &margs[0])? } else { 0 };
-                    if f != 0 {
-                        let v = emit_expr(em, b, &a2[0])?;
-                        return Ok(b.call_ind(f, v));
-                    }
-                    let _ = a2;
                 }
             }
             // Dart `Future.value(x)` / `Future<int> f() async`: futures are synchronous values.
