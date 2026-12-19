@@ -3135,13 +3135,15 @@ impl P {
     fn cmp(&mut self) -> Result<Expr, String> {
         let mut l = self.add()?;
         loop {
-            // C# `x is T` / `x as T` (type tests / casts; the demo subset is statically typed).
-            if self.at_kw("is") && matches!(self.peek_n(1), Tk::Id(_)) && !matches!(self.peek_n(1), Tk::Id(w) if w == "A" && false) {
-                // Avoid stealing Kotlin `when (s) { is A -> ... }`: only inside cmp when not followed by `->`.
+            // Kotlin/C# `x is T`: real runtime type test against the object's class tag.
+            if self.at_kw("is") && matches!(self.peek_n(1), Tk::Id(_)) {
+                // Do not steal `when (s) { is A -> ... }` arms.
                 let is_when_arm = matches!(self.t.get(self.i + 2), Some(Tk::Op(o)) if *o == "->");
-                if !is_when_arm && !self.syn.kotlin {
-                    self.i += 2;
-                    l = Expr::Call(alloc::string::String::from("__instanceof"), alloc::vec![l, Expr::Str(String::new())]);
+                if !is_when_arm {
+                    self.i += 1;
+                    let tyname = self.ident()?;
+                    if self.at_op("?") { self.i += 1; }
+                    l = Expr::Call(alloc::string::String::from("__is_type"), alloc::vec![l, Expr::Str(tyname)]);
                     continue;
                 }
             }
@@ -3152,7 +3154,7 @@ impl P {
             // Java `x instanceof T` / pattern matching `x instanceof T s`.
             if self.at_kw("instanceof") {
                 self.i += 1;
-                let _ty = self.ident()?;
+                let ty = self.ident()?;
                 if self.at_op("<") {
                     let mut depth = 0i32;
                     while !matches!(self.peek(), Tk::Eof) {
@@ -3163,7 +3165,7 @@ impl P {
                 let bind = if let Tk::Id(n) = self.peek().clone() {
                     if !matches!(n.as_str(), "and" | "or" | "else") && !self.at_op(")") { self.i += 1; n } else { String::new() }
                 } else { String::new() };
-                l = Expr::Call(alloc::string::String::from("__instanceof"), alloc::vec![l, Expr::Str(bind)]);
+                l = Expr::Call(alloc::string::String::from("__instanceof"), alloc::vec![l, Expr::Str(ty), Expr::Str(bind)]);
                 continue;
             }
             let op = if self.at_op("==") { BinOp::Eq } else if self.at_op("!=") { BinOp::Ne }

@@ -337,6 +337,12 @@ struct Emitter {
     list_lits: core::cell::RefCell<BTreeMap<String, Vec<Expr>>>,
     /// Top-level constant names.
     consts: Vec<String>,
+    /// class name -> ancestors (self + base chain + ifaces), for runtime `is` / type checks.
+    class_chain: BTreeMap<String, Vec<String>>,
+    /// class name -> small integer runtime class tag stored in the hidden `__class` field.
+    class_ids: BTreeMap<String, i64>,
+    /// Function templates by bare name (for C++ template argument deduction at call sites).
+    templates: BTreeMap<String, Func>,
     /// Names of abstract/interface methods (empty body) — calls on a closure variable go indirect.
     abstract_methods: alloc::collections::BTreeSet<String>,
     memory: MemoryModel,
@@ -394,6 +400,9 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         rec_fields: core::cell::RefCell::new(BTreeMap::new()),
         list_lits: core::cell::RefCell::new(BTreeMap::new()),
         consts: ast.consts.clone(),
+        class_chain: BTreeMap::new(),
+        class_ids: BTreeMap::new(),
+        templates: BTreeMap::new(),
     };
     // Register structs with BASE FIELDS FLATTENED IN (single inheritance), so a subclass object
     // stores its superclass's fields too. Base-before-derived order keeps offsets/field names sane.
@@ -444,6 +453,38 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         }
     }
 
+    // Ancestor chains (self + transitive base classes) for runtime `is` checks on class handles.
+    for s in &ast.structs {
+        let mut chain: Vec<String> = alloc::vec![s.name.clone()];
+        let mut cur = s.base.clone();
+        let mut guard = 0;
+        while let Some(b) = cur {
+            if guard > 48 || chain.iter().any(|x| x == &b) { break; }
+            guard += 1;
+            chain.push(b.clone());
+            cur = by_name.get(&b).and_then(|bs| bs.base.clone());
+        }
+        for ifc in &s.ifaces {
+            if !chain.iter().any(|x| x == ifc) { chain.push(ifc.clone()); }
+            // interfaces may extend other interfaces via `base`
+            let mut ic = by_name.get(ifc).and_then(|bs| bs.base.clone());
+            let mut ig = 0;
+            while let Some(b) = ic {
+                if ig > 48 || chain.iter().any(|x| x == &b) { break; }
+                ig += 1;
+                chain.push(b.clone());
+                ic = by_name.get(&b).and_then(|bs| bs.base.clone());
+            }
+        }
+        em.class_chain.insert(s.name.clone(), chain);
+    }
+    {
+        let mut names: Vec<String> = em.class_chain.keys().cloned().collect();
+        names.sort();
+        for (k, n) in names.into_iter().enumerate() {
+            em.class_ids.insert(n, (k as i64) + 1);
+        }
+    }
     // Seed: non-template functions keep their names; template declarations are recorded for later.
     let mut templates: BTreeMap<String, Func> = BTreeMap::new();
     let mut ordered: Vec<Func> = Vec::new();
@@ -460,6 +501,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
             }
         }
     }
+    em.templates = templates.clone();
     // Struct methods: become free functions `Struct__method` whose FIRST parameter is the
     // receiver, bound as `this` (methods are just functions with a receiver param — the IR needs
     // no special notion; this is exactly how Kael lowers `fun Recv.name`).
@@ -1094,17 +1136,44 @@ fn mangle(name: &str, targs: &[String]) -> String {
 
 fn collect_template_calls(body: &[Stmt], templates: &BTreeMap<String, Func>, out: &mut Vec<(String, Vec<String>)>) {
     // A mock template-call convention: a call whose callee text is `f<A,B>` (demangles to a name +
-    // explicit type args). Also allow `f_of_T` by convention. We keep it simple and explicit.
+    // explicit type args).
     for s in body {
         walk_stmts_for_calls(s, &mut |name, args| {
             if let Some((base, targs)) = demangle_call(name) {
                 if templates.contains_key(&base) && !targs.is_empty() {
                     out.push((base, targs));
                 }
+                return;
             }
-            let _ = args;
+            // C++ template argument deduction: calling a template function without explicit
+            // `<...>` substitutes each template parameter with the argument type at the same
+            // position (`T` -> Int/Float/Str/Bool for scalar literals).
+            if let Some(tmpl) = templates.get(name) {
+                if let Some(deduced) = deduce_template_args(tmpl, args) {
+                    out.push((name.to_string(), deduced));
+                }
+            }
         });
     }
+}
+
+/// C++ template argument deduction: map each template parameter to the type of the argument at
+/// the same parameter position (literal-driven; non-literal arguments fall back to the template
+/// parameter name, which still instantiates a valid concrete copy).
+fn deduce_template_args(tmpl: &Func, args: &[Expr]) -> Option<Vec<String>> {
+    if tmpl.tparams.is_empty() || tmpl.tparams.len() > tmpl.params.len() { return None; }
+    let mut deduced: Vec<String> = Vec::new();
+    for (k, tp) in tmpl.tparams.iter().enumerate() {
+        let tyname = match args.get(k) {
+            Some(Expr::Int(_)) => "i64",
+            Some(Expr::Float(_)) => "f64",
+            Some(Expr::Str(_)) => "str",
+            Some(Expr::Bool(_)) => "bool",
+            _ => tp.as_str(),
+        };
+        deduced.push(if tp == "T" { String::from(tyname) } else { tp.clone() });
+    }
+    Some(deduced)
 }
 
 /// `"max<T>"` -> Some(("max", ["T"])). Plain names -> None.
@@ -2933,6 +3002,32 @@ fn ref_objects(m: MemoryModel) -> bool {
     matches!(m, MemoryModel::Arc | MemoryModel::Tracing | MemoryModel::Dynamic)
 }
 
+/// Hidden runtime class-tag field on identity objects (used by `is` / `when-is` / instanceof).
+pub const CLASS_TAG_FIELD: &str = "__class";
+
+/// Attach the runtime class tag to a freshly-allocated object handle. The tag is a small integer
+/// class id (not a string handle: string handles are scarce on hosted backends), stored in a real
+/// field on the object so every backend's field union carries it and variable copies/arguments
+/// preserve it because handles alias the same object.
+fn tag_object(em: &Emitter, b: &mut FnBuilder, obj: u32, class: &str) -> u32 {
+    let id = em.class_ids.get(class).copied().unwrap_or(0);
+    let cv = b.const_i64(id);
+    b.obj_set(obj, CLASS_TAG_FIELD, cv);
+    obj
+}
+
+/// Field list for a struct allocation: declared fields plus the hidden class tag.
+fn obj_fields_with_tag(sd: &StructDecl) -> Vec<&str> {
+    let mut ns: Vec<&str> = sd.fields.iter().map(|(n, _)| n.as_str()).collect();
+    ns.push(CLASS_TAG_FIELD);
+    ns
+}
+
+/// True if `class` is `target` or derives from it (walking `class_chain`).
+fn class_is(em: &Emitter, class: &str, target: &str) -> bool {
+    em.class_chain.get(class).map(|cs| cs.iter().any(|c| c == target)).unwrap_or(class == target)
+}
+
 /// Lower `for (x : coll) body` to an index loop `i = 0; while i < len(coll) { x = coll[i]; body; i++ }`
 /// using only `while_loop` (i and the element are ordinary variables threaded through the loop).
 /// All class names that are `ty` itself or transitively derive from it (for exception-subtype
@@ -3230,6 +3325,37 @@ fn when_chain(em: &Emitter, b: &mut FnBuilder, items: &[Expr], default: &Expr, r
             .map_err(|e| easy_lang_ir::SsaError::Msg(e))
     }).map_err(|e| alloc::format!("{}", e))?;
     Ok(())
+}
+
+/// Runtime type test `x is T`: reads the hidden `__class` tag stored on every class instance and
+/// checks whether it names `T` or any subclass/implementor of `T`. For non-class targets (`String`,
+/// interface-less standard types) falls back to a non-null check on the value.
+fn emit_type_test(em: &Emitter, b: &mut FnBuilder, x: u32, tyname: &str) -> Result<u32, String> {
+    let mut cands: Vec<String> = em.class_chain.iter()
+        .filter(|(c, chain)| c.as_str() == tyname || chain.iter().any(|a| a == tyname))
+        .map(|(c, _)| c.clone())
+        .collect();
+    cands.sort();
+    if cands.is_empty() {
+        // `String` / standard or unknown type: receiver is non-null.
+        if tyname == "String" {
+            let z = b.const_i64(0);
+            return Ok(b.bin(BinOp::Ne, x, z));
+        }
+        let z = b.const_i64(0);
+        return Ok(b.bin(BinOp::Ne, x, z));
+    }
+    let tag = b.obj_get(x, CLASS_TAG_FIELD);
+    let mut acc: Option<u32> = None;
+    for c in &cands {
+        if let Some(&id) = em.class_ids.get(c) {
+            let cv = b.const_i64(id);
+            let eq = b.bin(BinOp::Eq, tag, cv);
+            acc = Some(match acc { None => eq, Some(prev) => b.bin(BinOp::Or, prev, eq) });
+        }
+    }
+    // An object with an unknown tag (e.g. a plain record literal) is not an instance of a class.
+    Ok(acc.unwrap_or_else(|| b.const_bool(false)))
 }
 
 fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
@@ -3681,15 +3807,19 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 }
                 return Ok(emit_expr(em, b, &args[0])?);
             }
-            // `null` — a zero value that is type-compatible with references (Any in the checker).
-            if name == "__instanceof" && args.len() == 2 {
+            // Java `x instanceof T [bind]` — runtime type test against the object's class tag;
+            // binds the narrowed variable when the test succeeds.
+            if name == "__instanceof" && (args.len() == 2 || args.len() == 3) {
                 let x = emit_expr(em, b, &args[0])?;
-                if let Expr::Str(bind) = &args[1] {
+                let tyname = if let Expr::Str(t) = &args[1] { t.clone() } else { String::new() };
+                if let Some(Expr::Str(bind)) = args.get(2) {
                     if !bind.is_empty() { b.define(bind, x); }
+                } else if args.len() == 2 {
+                    if let Expr::Str(bind) = &args[1] {
+                        if !bind.is_empty() { b.define(bind, x); }
+                    }
                 }
-                let z = b.const_i64(0);
-                let is_null = b.bin(BinOp::Eq, x, z);
-                return Ok(b.not(is_null));
+                return emit_type_test(em, b, x, &tyname);
             }
             if name == "__do" && args.len() == 1 {
                 let fv = emit_expr(em, b, &args[0])?;
@@ -4020,12 +4150,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 }
                 return Ok(b.const_i64(0));
             }
-            // Kotlin `is Type` in `when`: approximate with a non-null check (demo objects carry no
-            // runtime class tag); `s.x` is resolved statically.
+            // Kotlin `x is Type` / `when (s) { is A -> ... }`: real runtime type test against the
+            // hidden class tag stored on every class instance (walks subclass/interface chains).
             if name == "__is_type" && args.len() == 2 {
                 let v = emit_expr(em, b, &args[0])?;
-                let z = b.const_i64(0);
-                return Ok(b.bin(BinOp::Ne, v, z));
+                let tyname = if let Expr::Str(t) = &args[1] { t.clone() } else { String::new() };
+                return emit_type_test(em, b, v, &tyname);
             }
             // Kotlin coroutine builders: run the block synchronously (demo subset).
             if em.kotlin && (name == "runBlocking" || name == "launch" || name == "async" || name == "coroutineScope") {
@@ -4286,7 +4416,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     let field_refs: Vec<(&str, u32)> = sd.fields.iter().map(|(n, _)| (n.as_str(), zero)).collect();
                     for (n, _) in &sd.fields { let _ = n; }
                     let obj = match em.memory {
-                        _ if ref_objects(em.memory) => { let ns: Vec<&str> = sd.fields.iter().map(|(n,_)| n.as_str()).collect(); let o = b.new_obj(&ns); for (n,_) in &sd.fields { b.obj_set(o, n, zero); } o }
+                        _ if ref_objects(em.memory) => { let ns = obj_fields_with_tag(sd); let o = b.new_obj(&ns); for (n,_) in &sd.fields { b.obj_set(o, n, zero); } tag_object(em, b, o, tyname) }
                         _ => b.new_rec(&field_refs),
                     };
                     // Field initializers (`class P { x = 1; }`) run first, then the constructor.
@@ -4338,6 +4468,17 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     // Mono: a distinct function per instantiation.
                     _ => if em.fns.contains_key(&mangle(&base, &targs)) { mangle(&base, &targs) } else { name_full.clone() },
                 }
+            } else if !em.fns.contains_key(name) && matches!(em.generics, GenericsStrategy::Mono) {
+                // C++ template argument deduction for a bare call `id(42)` where `id` is a function
+                // template: find the monomorphized instance whose mangled name matches.
+                let mut resolved = name_full.clone();
+                if let Some(tmpl) = em.templates.get(name) {
+                    if let Some(deduced) = deduce_template_args(tmpl, args) {
+                        let m = mangle(name, &deduced);
+                        if em.fns.contains_key(&m) { resolved = m; }
+                    }
+                }
+                resolved
             } else { name_full.clone() };
             // Class constructor call `P(args)` where P is a struct/class (not a plain function):
             // emit the same path as `__new_P(args)` so field initializers and `__ctor` run.
@@ -5180,7 +5321,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let zero = b.const_i64(0);
                 let struct_fields: alloc::vec::Vec<(&str, u32)> = fnames.iter().map(|n| (n.as_str(), zero)).collect();
                 let rec = match em.memory {
-                    _ if ref_objects(em.memory) => { let ns: alloc::vec::Vec<&str> = fnames.iter().map(|n| n.as_str()).collect(); let o = b.new_obj(&ns); for n in &fnames { let z = b.const_i64(0); b.obj_set(o, n, z); } o }
+                    _ if ref_objects(em.memory) => { let ns = obj_fields_with_tag(&sd); let o = b.new_obj(&ns); for n in &fnames { let z = b.const_i64(0); b.obj_set(o, n, z); } tag_object(em, b, o, sd.name.as_str()) }
                     _ => b.new_rec(&struct_fields),
                 };
                 let init_name = alloc::format!("{}____fieldinit", target);
@@ -5438,9 +5579,11 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                                 pos.push(a.clone());
                             }
                             let zero = b.const_i64(0);
-                            let ns: Vec<&str> = fnames.iter().map(|x| x.as_str()).collect();
+                            let mut ns: Vec<&str> = fnames.iter().map(|x| x.as_str()).collect();
+                            ns.push(CLASS_TAG_FIELD);
                             let obj = b.new_obj(&ns);
                             for f in &fnames { b.obj_set(obj, f, zero); }
+                            tag_object(em, b, obj, &cls);
                             let mut cav = alloc::vec![obj];
                             for (i, f) in fnames.iter().enumerate() {
                                 let v = if let Some(e) = named.get(f) {
