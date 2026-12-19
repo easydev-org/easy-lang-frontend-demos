@@ -711,16 +711,19 @@ impl P {
         // Skip visibility/modifier keywords (Rust `pub fn`, Zig `export fn`, `async` etc.).
         // `export` additionally marks the function as a foreign-callable export.
         let mut is_export = false;
+        let mut is_async = false;
         let mut skipped = true;
         while skipped {
             skipped = false;
             for m in ["pub", "export", "extern", "static", "inline", "const", "async", "unsafe", "public", "private"] {
                 if m != self.syn.func_keyword && self.at_kw(m) {
                     if m == "export" { is_export = true; }
+                    if m == "async" { is_async = true; }
                     self.i += 1; skipped = true;
                 }
             }
         }
+        let top_async = is_async;
         // Forms:  `func name(params) {..}`  (func_keyword set)   or   `Type name(params) {..}`
         let (mut name, mut ret, mut params);
         let mut tparams: Vec<String> = Vec::new();
@@ -908,6 +911,7 @@ impl P {
             let body = alloc::vec![Stmt::Return(expr)];
             return Ok(Func { name, tparams, params, ret, body, is_static: false, is_export, defaults: defs.clone() });
         }
+        if top_async { self.async_names.push(name.clone()); }
         Ok(Func { name, tparams, params, ret, body, is_static: false, is_export, defaults: defs.clone() })
     }
 
@@ -1211,12 +1215,14 @@ impl P {
             // Skip access/qualifier modifiers (public static final ...), then parse the member.
             // Remember whether `static` appeared: a static method has no `this` receiver.
             let mut is_static = false;
+            let mut is_async = false;
             let mut skipped = true;
             while skipped {
                 skipped = false;
                 for m in ["public", "private", "protected", "static", "final", "abstract", "override", "virtual", "internal", "sealed", "open", "async", "event", "delegate"] {
                     if self.at_kw(m) {
                         if m == "static" { is_static = true; }
+                        if m == "async" { is_async = true; }
                         self.i += 1; skipped = true;
                     }
                 }
@@ -1592,6 +1598,7 @@ impl P {
             }
             if self.at_op("(") {
                 let (params, ret) = self.parse_sig()?;
+                if is_async { self.async_names.push(alloc::format!("{}__{}", name, mname)); }
                 // C# generic constraint clause `where T : IComparable<T>` on a member method.
                 if self.at_kw("where") {
                     self.i += 1;

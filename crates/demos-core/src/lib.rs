@@ -600,7 +600,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         // Dart `async` functions: run the body as an async task returning a Future box: execute
         // the synchronous prefix, schedule the post-`await` continuation as a microtask, settle
         // the returned box when the continuation returns.
-        if ast.async_funcs.iter().any(|n| n == &f.name) {
+        if ast.async_funcs.iter().any(|n| n == &f.name || f.name.ends_with(&alloc::format!("__{}", n))) {
             let b = core::mem::take(&mut f.body);
             f.body = dart_async_transform(b, &mut has_promise_cb);
             // rewrite `.then` / `.catch` on the resulting source too
@@ -617,8 +617,41 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         }
         rewrite_promises_stmts(&mut f.body, &mut has_promise_cb);
     }
+    // C# Task helpers (`Task.Run`/`Task.Delay`/`Task.Yield`/`Task.FromResult`/`Task.CompletedTask`)
+    // use the same promise boxes + microtask scheduling as Promise/Dart futures.
+    if ordered.iter().any(|f| body_has_task_calls(&f.body)) { has_promise_cb = true; }
     if has_promise_cb {
         for h in promise_helper_funcs() { ordered.push(h); }
+        ordered.push(Func {
+            name: String::from("__task_delay"), tparams: Vec::new(), params: Vec::new(), ret: Ty::I64,
+            body: alloc::vec![
+                Stmt::Let(String::from("b"), None, Expr::Call(String::from("__promise_make"), alloc::vec![Expr::Int(2), Expr::Int(0)])),
+                Stmt::ExprStmt(Expr::Call(String::from("__schedule"), alloc::vec![Expr::Lambda(Vec::new(), alloc::vec![
+                    Stmt::ExprStmt(Expr::Call(String::from("__promise_settle"), alloc::vec![Expr::Var(String::from("b")), Expr::Int(1), Expr::Int(0)])),
+                ])])),
+                Stmt::Return(Expr::Var(String::from("b"))),
+            ],
+            is_static: false, is_export: false, defaults: Vec::new(),
+        });
+        ordered.push(Func {
+            name: String::from("__task_result"), tparams: Vec::new(),
+            params: alloc::vec![(String::from("box"), Ty::I64)], ret: Ty::I64,
+            body: alloc::vec![
+                // Blocking `.Result` / `.Wait()`: pump the microtask queue until the box settles
+                // (each pump settles dependent continuations), then return its value.
+                Stmt::Let(String::from("n"), None, Expr::Int(1)),
+                Stmt::While(
+                    Expr::Bin(BinOp::And,
+                        Box::new(Expr::Bin(BinOp::Eq, Box::new(Expr::Index(Box::new(Expr::Var(String::from("box"))), Box::new(Expr::Int(0)))), Box::new(Expr::Int(2)))),
+                        Box::new(Expr::Bin(BinOp::Gt, Box::new(Expr::Var(String::from("n"))), Box::new(Expr::Int(0))))),
+                    alloc::vec![
+                        Stmt::Assign(String::from("n"), Expr::Call(String::from("__drain"), Vec::new())),
+                    ],
+                ),
+                Stmt::Return(Expr::Index(Box::new(Expr::Var(String::from("box"))), Box::new(Expr::Int(1)))),
+            ],
+            is_static: false, is_export: false, defaults: Vec::new(),
+        });
     }
 
     // Emit every function.
@@ -3794,6 +3827,41 @@ fn promise_box_expr(recv: &Expr) -> Expr {
     recv.clone()
 }
 
+/// Does a body reference C# Task.* helpers that need promise-box lowering?
+fn body_has_task_calls(body: &[Stmt]) -> bool {
+    body.iter().any(|s| stmt_task_calls(s))
+}
+fn stmt_task_calls(s: &Stmt) -> bool {
+    match s {
+        Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => expr_task_calls(e),
+        Stmt::IndexAssign(a, i, v) => expr_task_calls(a) || expr_task_calls(i) || expr_task_calls(v),
+        Stmt::FieldAssign(a, _, v) => expr_task_calls(a) || expr_task_calls(v),
+        Stmt::If(c, t, e) => expr_task_calls(c) || body_has_task_calls(t) || body_has_task_calls(e),
+        Stmt::While(c, b) => expr_task_calls(c) || body_has_task_calls(b),
+        Stmt::Block(b) => body_has_task_calls(b),
+        Stmt::Try(t, _, _, h, fin) => body_has_task_calls(t) || body_has_task_calls(h) || body_has_task_calls(fin),
+        Stmt::ForEach(_, c, b) => expr_task_calls(c) || body_has_task_calls(b),
+        _ => false,
+    }
+}
+fn expr_task_calls(e: &Expr) -> bool {
+    match e {
+        Expr::Call(n, a) => n.starts_with("Task.") || a.iter().any(expr_task_calls),
+        Expr::Method(r, m, a) => {
+            if matches!(m.as_str(), "Result" | "Wait") { return true; }
+            expr_task_calls(r) || a.iter().any(expr_task_calls)
+        }
+        Expr::Bin(_, a, b) => expr_task_calls(a) || expr_task_calls(b),
+        Expr::Neg(a) | Expr::Not(a) => expr_task_calls(a),
+        Expr::Index(a, b) => expr_task_calls(a) || expr_task_calls(b),
+        Expr::Field(a, _) => expr_task_calls(a),
+        Expr::Lambda(_, b) | Expr::NamedLambda(_, _, b) => body_has_task_calls(b),
+        Expr::Record(fs) => fs.iter().any(|(_, v)| expr_task_calls(v)),
+        Expr::List(xs) => xs.iter().any(expr_task_calls),
+        _ => false,
+    }
+}
+
 /// Does a statement body contain an `__await(...)` expression (outside nested lambdas)?
 fn body_has_await(body: &[Stmt]) -> bool {
     body.iter().any(stmt_has_await)
@@ -3940,6 +4008,13 @@ fn promise_box_of(inner: &Expr) -> Expr {
             Expr::Call(String::from("__promise_make"), alloc::vec![Expr::Int(1), ca.first().cloned().unwrap_or(Expr::Int(0))]),
         Expr::Call(cn, ca) if cn == "Promise.reject" =>
             Expr::Call(String::from("__promise_make"), alloc::vec![Expr::Int(0), ca.first().cloned().unwrap_or(Expr::Int(0))]),
+        // C# `Task.Delay(...)` / `Task.Yield()` -> pending box completed by a microtask.
+        Expr::Call(cn, _) if cn == "Task.Delay" || cn == "Task.Yield" =>
+            Expr::Call(String::from("__task_delay"), Vec::new()),
+        Expr::Call(cn, ca) if cn == "Task.FromResult" =>
+            Expr::Call(String::from("__promise_make"), alloc::vec![Expr::Int(1), ca.first().cloned().unwrap_or(Expr::Int(0))]),
+        Expr::Call(cn, ca) if cn == "Task.Run" =>
+            Expr::Call(String::from("__promise_then"), alloc::vec![Expr::Call(String::from("__task_delay"), Vec::new()), ca.first().cloned().unwrap_or(Expr::Int(0))]),
         // Dart `Future.value(x)` / `Future.delayed(...)` / `Future.wait([...])`
         Expr::Call(cn, ca) if cn == "Future.value" =>
             Expr::Call(String::from("__promise_make"), alloc::vec![Expr::Int(1), ca.first().cloned().unwrap_or(Expr::Int(0))]),
@@ -4212,6 +4287,10 @@ fn rewrite_promises_expr(e: &mut Expr, found: &mut bool) {
     }
 }
 
+fn helper_index(em: &Emitter, name: &str) -> u16 {
+    em.fns.get(name).copied().unwrap_or_else(|| em.funcs.iter().position(|f| f.name == name).map(|i| i as u16).unwrap_or(0))
+}
+
 fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
     Ok(match e {
         Expr::Int(n) => b.const_i64(*n),
@@ -4372,18 +4451,29 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let r = b.call_extern(sym, &av, Ty::I64);
                 return Ok(r);
             }
-            // C# `Task.Run(fn)` / `Task.FromResult(v)` / `Task.Delay(ms)` / `Task.CompletedTask`:
-            // the demo subset resolves tasks synchronously.
-            if em.host_clr && (name == "Task.Run" || name == "Task.FromResult") && args.len() == 1 {
-                let is_lambda = matches!(&args[0], Expr::Lambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_));
-                let arg = emit_expr(em, b, &args[0])?;
-                if name == "Task.Run" && is_lambda {
-                    return Ok(b.apply(arg, &[]));
-                }
-                return Ok(arg);
+            // C# Task helpers: tasks are promise boxes; `Task.Delay` / `Task.Yield` complete via a
+            // scheduled microtask, `Task.Run(lambda)` runs the lambda as a continuation microtask,
+            // `Task.FromResult(v)` / `Task.CompletedTask` are already-settled boxes.
+            if em.host_clr && name == "Task.Run" && args.len() == 1 {
+                let lam = emit_expr(em, b, &args[0])?;
+                let delay_box = b.call(helper_index(em, "__task_delay"), &[], Ty::I64);
+                let then_fi = helper_index(em, "__promise_then");
+                return Ok(b.call(then_fi, &[delay_box, lam], Ty::I64));
             }
-            if em.host_clr && name == "Task.Delay" {
-                return Ok(b.const_i64(0));
+            if em.host_clr && name == "Task.FromResult" && args.len() == 1 {
+                let v = emit_expr(em, b, &args[0])?;
+                let st = b.const_i64(1);
+                let rs = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[st, v, rs]));
+            }
+            if em.host_clr && (name == "Task.Delay" || name == "Task.Yield") {
+                return Ok(b.call(helper_index(em, "__task_delay"), &[], Ty::I64));
+            }
+            if em.host_clr && name == "Task.CompletedTask" {
+                let st = b.const_i64(1);
+                let z = b.const_i64(0);
+                let rs = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[st, z, rs]));
             }
             // C# hosted .NET static calls: `String.Format`, `String.Concat`, `Array.Sort`,
             // `Console.WriteLine` (only when host_clr).
@@ -4704,6 +4794,9 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let fv = emit_expr(em, b, &args[0])?;
                 b.schedule(fv);
                 return Ok(b.const_i64(0));
+            }
+            if name == "__drain" && args.is_empty() {
+                return Ok(b.builtin(easy_lang_ir::B::MicrotaskDrain, &[], Ty::I64));
             }
             // `__cast(ty, e)` — Java cast `(int) x`: numeric truncation/float conversion.
             if name == "__cast" && args.len() == 2 {
@@ -6395,6 +6488,13 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
         }
         Expr::Method(recv, mname, margs) => {
+            // C# `task.Wait()` blocking wait on a promise box.
+            if em.host_clr && mname == "Wait" && margs.is_empty() {
+                let v = emit_expr(em, b, recv)?;
+                let fi = helper_index(em, "__task_result");
+                let _ = b.call(fi, &[v], Ty::I64);
+                return Ok(b.const_i64(0));
+            }
             // Kotlin `deferred.await()` -> the deferred value itself (synchronous subset).
             if em.kotlin && mname == "await" && margs.is_empty() {
                 return emit_expr(em, b, recv);
@@ -6802,8 +6902,13 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let z = b.const_i64(0);
                 return Ok(b.bin(BinOp::Eq, n, z));
             }
-            // C# `task.Result` / `Task<T>.Value`: async methods return their resolved value
-            // directly in the demo subset, so `.Result` is the value itself.
+            // C# `task.Result` / `Task<T>.Value`: blocking accessor — for a promise box, run queued
+            // reactions until settled and return its value.
+            if fname == "Result" && em.host_clr {
+                let v = emit_expr(em, b, a)?;
+                let fi = helper_index(em, "__task_result");
+                return Ok(b.call(fi, &[v], Ty::I64));
+            }
             if fname == "Result" {
                 return emit_expr(em, b, a);
             }
