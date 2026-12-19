@@ -240,43 +240,52 @@ impl P {
         self.i += 1;
         Ok(Expr::Call(String::from("__apply"), alloc::vec![Expr::LambdaCases(cases), scrut]))
     }
-    /// `receive Pat -> Body; ... end` — pops a message matching the clause tag from the mailbox
-    /// (`__recv_tag_once(tag)`), then runs the clause body. (Single-clause receive is the supported
-    /// demo form; multiple clauses fall through to the first matching tag when present, otherwise
-    /// the first clause body runs.)
+    /// `receive Pat1 -> Body1; Pat2 -> Body2; ... end` — selective receive: scan this process's
+    /// mailbox in FIFO order for the first message matching ANY clause pattern (leaving
+    /// non-matching messages queued), blocking until one arrives; then dispatch to the first
+    /// matching clause and run its body.
     fn parse_receive_expr(&mut self) -> Result<Expr, String> {
         self.i += 1; // receive
-        let mut stmts: Vec<Stmt> = Vec::new();
+        let mut clauses: Vec<(LambdaPat, Vec<Stmt>)> = Vec::new();
         loop {
             if self.at_kw_or_atom("end") { self.i += 1; break; }
-            let (pat, bind): (Expr, Option<String>) = match self.peek().cloned() {
-                Some(Tok::Atom(a)) => { self.i += 1; (Expr::Str(a), None) }
-                Some(Tok::Id(v)) => { self.i += 1; (Expr::Str(String::from("__any")), Some(v)) }
-                _ => { let e = self.expr()?; (e, None) }
-            };
+            let (pat, _binders) = self.parse_arg_pat()?;
             if !self.at_op("->") { return Err("erl: expected -> in receive".into()); }
             self.i += 1;
-            // `receive X -> ...`: receive-any and bind X; `receive tag -> ...`: receive that tag.
-            let recv_call = match &bind {
-                Some(_) => Expr::Call(String::from("__recv_any"), Vec::new()),
-                None => Expr::Call(String::from("__recv_tag_once"), alloc::vec![pat.clone()]),
-            };
-            match bind {
-                Some(v) => stmts.push(Stmt::Let(v, None, recv_call)),
-                None => stmts.push(Stmt::ExprStmt(recv_call)),
-            }
+            let mut body: Vec<Stmt> = Vec::new();
             loop {
-                let e = self.expr()?;
-                if self.at_op(",") { self.i += 1; stmts.push(Stmt::ExprStmt(e)); continue; }
-                stmts.push(Stmt::Return(e));
+                let e = if self.at_kw_or_atom("case") { self.parse_case_expr()? }
+                        else if self.at_kw_or_atom("receive") { self.parse_receive_expr()? }
+                        else { self.expr()? };
+                if self.at_op(",") { self.i += 1; body.push(Stmt::ExprStmt(e)); continue; }
+                body.push(Stmt::Return(e));
                 break;
             }
+            clauses.push((pat, body));
             if self.at_op(";") { self.i += 1; continue; }
             if self.at_kw_or_atom("end") { self.i += 1; }
             break;
         }
-        let lam = Expr::Lambda(Vec::new(), stmts);
-        Ok(Expr::Call(String::from("__apply"), alloc::vec![lam]))
+        // Predicate closure: returns 1 if the message matches any clause pattern, else 0.
+        let arg = Expr::Var(String::from("__m"));
+        let mut any_cond: Option<Expr> = None;
+        for (pat, _) in &clauses {
+            let c = pat_match_cond(pat, &arg);
+            any_cond = Some(match any_cond {
+                None => c,
+                Some(prev) => Expr::Bin(BinOp::Or, Box::new(prev), Box::new(c)),
+            });
+        }
+        let cond = any_cond.unwrap_or(Expr::Bool(true));
+        let pred = Expr::Lambda(
+            alloc::vec![String::from("__m")],
+            alloc::vec![Stmt::Return(Expr::Call(
+                String::from("__ternary"),
+                alloc::vec![cond, Expr::Int(1), Expr::Int(0)],
+            ))],
+        );
+        let dispatch = Expr::LambdaCases(clauses);
+        Ok(Expr::Call(String::from("__receive"), alloc::vec![pred, dispatch]))
     }
 
     fn peek_n(&self, n: usize) -> Option<&Tok> { self.t.get(self.i + n) }
@@ -703,7 +712,7 @@ impl P {
             }
             Some(Tok::Atom(a)) if a == "self" => {
                 if self.at_op("(") { self.i += 1; self.expect_op(")")?; }
-                Ok(Expr::Int(0))
+                Ok(Expr::Call(String::from("__proc_self"), Vec::new()))
             }
             Some(Tok::Atom(a)) if a == "begin" => self.parse_begin(),
             Some(Tok::Atom(a)) if a == "case" => { self.i -= 1; self.parse_case_expr() }
@@ -899,6 +908,25 @@ impl P {
     }
 }
 
+/// Build a boolean expression testing whether `arg` matches `pat` (used by the receive
+/// predicate closure; binders don't matter for matching).
+fn pat_match_cond(pat: &LambdaPat, arg: &Expr) -> Expr {
+    match pat {
+        LambdaPat::Wild | LambdaPat::Bind(_) => Expr::Bool(true),
+        LambdaPat::Lit(lit) => Expr::Bin(BinOp::Eq, Box::new(arg.clone()), Box::new(lit.clone())),
+        LambdaPat::Tuple(ps) => {
+            let len = Expr::Call(String::from("len"), alloc::vec![arg.clone()]);
+            let mut cond = Expr::Bin(BinOp::Eq, Box::new(len), Box::new(Expr::Int(ps.len() as i64)));
+            for (i, q) in ps.iter().enumerate() {
+                let elem = Expr::Index(Box::new(arg.clone()), Box::new(Expr::Int(i as i64)));
+                let sub = pat_match_cond(q, &elem);
+                cond = Expr::Bin(BinOp::And, Box::new(cond), Box::new(sub));
+            }
+            cond
+        }
+    }
+}
+
 /// Encode a clause-head tuple pattern as `{a,B,_}`-style text where literals keep their value
 /// and wildcards/binders are marked. Used only to match/destructure later parameters.
 fn encode_pat(p: &LambdaPat) -> String {
@@ -978,50 +1006,6 @@ pub fn parse(src: &str) -> Result<Ast, String> {
             if !p.at_op("->") { return Err("erl: expected ->".into()); }
             p.i += 1;
             let mut body = p.body()?;
-            // Sequential same-process send/receive peephole: `self() ! E, receive X -> B` becomes
-            // `X = E, B` (the message is delivered synchronously in this demo subset).
-            {
-                let mut out: Vec<Stmt> = Vec::new();
-                let mut bi = 0usize;
-                while bi < body.len() {
-                    let is_self_send = matches!(&body[bi], Stmt::ExprStmt(Expr::Call(n, a)) if n == "__send" && a.len() == 2 && matches!(a[0], Expr::Int(0)));
-                    if is_self_send && bi + 1 < body.len() {
-                        // The receive may be an expression statement or the tail return.
-                        let (ret_tail, apply_call) = match &body[bi + 1] {
-                            Stmt::ExprStmt(c) => (false, Some(c.clone())),
-                            Stmt::Return(c) => (true, Some(c.clone())),
-                            _ => (false, None),
-                        };
-                        let mut done = false;
-                        if let Some(Expr::Call(n2, a2)) = apply_call {
-                            if n2 == "__apply" && !a2.is_empty() {
-                                if let Expr::Lambda(_, lstmts) = &a2[0] {
-                                    if let Some(Stmt::Let(x, None, Expr::Call(rn, ra))) = lstmts.first() {
-                                        if rn == "__recv_any" && ra.is_empty() {
-                                            let msg = if let Stmt::ExprStmt(Expr::Call(_, a)) = &body[bi] { a[1].clone() } else { Expr::Int(0) };
-                                            let mut inner: Vec<Stmt> = alloc::vec![Stmt::Let(x.clone(), None, msg)];
-                                            inner.extend(lstmts[1..].iter().cloned());
-                                            if ret_tail {
-                                                // A tail receive can still be followed by the function's
-                                                // implicit end; keep its statements as the block value.
-                                                out.push(Stmt::Block(inner));
-                                            } else {
-                                                out.push(Stmt::Block(inner));
-                                            }
-                                            bi += 2;
-                                            done = true;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if done { continue; }
-                    }
-                    out.push(body[bi].clone());
-                    bi += 1;
-                }
-                body = out;
-            }
             // Bit-string pattern bindings: param `__binp#A,B` -> A = (packed >> (8*(n-1))) & 0xFF.
             // The packed value is `[value, bitlength]`; bind each field to its byte chunk. The
             // body may reference the parameter by its raw name, so alias it to `__binp` first.

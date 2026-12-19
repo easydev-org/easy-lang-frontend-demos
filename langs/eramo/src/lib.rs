@@ -1,7 +1,7 @@
 //! `eramo` — a real **Erlang** demo frontend. Syntax (`-module(name).`, `f(Args) -> Body.` with
 //! `.`-terminated clauses, comma-sequenced bodies, `io:format`) is parsed by its own Erlang parser —
-//! NOT the brace parser. Core subset: no process spawning (a runtime feature), no guards/bifs beyond
-//! arithmetic.
+//! NOT the brace parser. Core subset: `spawn(fun)`/`self()`/`Pid ! Msg`/selective `receive` run on
+//! the runtime's cooperative process scheduler; guards and a common BIF/stdlib subset are supported.
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
 use alloc::vec::Vec;

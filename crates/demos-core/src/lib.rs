@@ -4850,15 +4850,30 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let i = emit_expr(em, b, &args[1])?;
                 return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[r, i]));
             }
-            // Erlang message passing: `Pid ! Msg` -> mailbox enqueue (tag = Msg, value = Pid as an
-            // integer word; the demo mailbox is tag->i64).
+            // Erlang message passing: `Pid ! Msg` -> enqueue Msg into process Pid's private
+            // mailbox (real multi-process semantics; wake a blocked receiver).
             if name == "__send" && args.len() == 2 {
                 let pid = emit_expr(em, b, &args[0])?;
                 let msg = emit_expr(em, b, &args[1])?;
-                // SendMsg(tag, val): the local mailbox stores (msg-as-tag, pid) so a matching
-                // `receive tag -> ...` (RecvTag) finds the message.
-                b.send_msg(msg, pid);
+                b.proc_send(pid, msg);
                 return Ok(b.const_i64(0));
+            }
+            // `self()` -> current process id.
+            if name == "__proc_self" && args.is_empty() {
+                return Ok(b.proc_self());
+            }
+            // `receive` (selective): `__receive(pred, dispatch)` -> blocking receive-if; the result
+            // is `[clause_index, msg]`; dispatch the message through the multi-clause lambda with
+            // the matched clause selected by the index.
+            if name == "__receive" && args.len() == 2 {
+                let pred = emit_expr(em, b, &args[0])?;
+                let pair = b.proc_recv_if(pred);
+                let one = b.const_i64(1);
+                let msg = b.coll_op(easy_lang_ir::CollOp::ListGet, &[pair, one]);
+                // The multi-clause dispatch lambda runs the first clause whose pattern matches
+                // the message (the predicate already guaranteed at least one clause matches).
+                let dispatch = emit_expr(em, b, &args[1])?;
+                return Ok(b.call_ind(dispatch, msg));
             }
             // ---- OTP `gen_server` behaviour dispatch ----
             // `gen_server:start_link(Mod, Args, Opts)` -> run `init(Args)` and create a stateful
@@ -4930,13 +4945,11 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if name == "__recv_any" && args.is_empty() {
                 return Ok(b.recv_any());
             }
-            // `spawn(fun() -> ... end)` — run the fun and discard its result (demo subset: no
-            // real concurrency).
+            // `spawn(fun() -> ... end)` — start a new lightweight process running the closure
+            // asynchronously with its own mailbox; returns its pid.
             if name == "spawn" && args.len() == 1 {
                 let f = emit_expr(em, b, &args[0])?;
-                let r = b.apply(f, &[]);
-                let _ = r;
-                return Ok(b.const_i64(0));
+                return Ok(b.proc_spawn(f));
             }
             if (name.starts_with("greater") || name.starts_with("less")) && args.is_empty() {
                 return Ok(b.const_i64(0));
