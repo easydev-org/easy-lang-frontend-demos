@@ -93,6 +93,9 @@ pub enum LambdaPat {
     Bind(String),
     /// `_` — matches anything, binds nothing.
     Wild,
+    /// A tuple/list pattern `{a, B, _}` / `{add, N}`: matches an aggregate whose elements match
+    /// the sub-patterns positionally; nested binders are bound in the clause body.
+    Tuple(Vec<LambdaPat>),
 }
 
 #[derive(Clone, Debug)]
@@ -913,6 +916,22 @@ fn lift_lambdas_in_expr(e: &mut Expr, lifted: &mut Vec<Func>, counter: &mut usiz
         let mut caps: Vec<String> = Vec::new();
         for u in used { if !bound.contains(&u) { caps.push(u); } }
         // Build the dispatch body: chain of `if __arg == lit { bind; body } else { next }`.
+        // Tuple patterns assign binder variables in the clause body; make sure those names are
+        // not treated as free captures of the enclosing function.
+        fn pat_binders(p: &LambdaPat, out: &mut alloc::collections::BTreeSet<String>) {
+            match p {
+                LambdaPat::Bind(b) => { out.insert(b.clone()); }
+                LambdaPat::Tuple(ps) => { for q in ps { pat_binders(q, out); } }
+                _ => {}
+            }
+        }
+        for (pat, _) in clauses.iter() { pat_binders(pat, &mut bound); }
+        // Recompute captures excluding binders introduced by tuple patterns.
+        let mut used2: alloc::collections::BTreeSet<String> = alloc::collections::BTreeSet::new();
+        for (_, body) in clauses.iter() { for st in body { collect_used(st, &mut used2); } }
+        let mut caps2: Vec<String> = Vec::new();
+        for u in used2 { if !bound.contains(&u) && !caps2.contains(&u) { caps2.push(u); } }
+        caps = caps2;
         let mut else_branch: Vec<Stmt> = alloc::vec![Stmt::Return(Expr::Int(0))];
         let owned_clauses = core::mem::take(clauses);
         for (pat, body) in owned_clauses.into_iter().rev() {
@@ -925,6 +944,40 @@ fn lift_lambdas_in_expr(e: &mut Expr, lifted: &mut Vec<Func>, counter: &mut usiz
                 LambdaPat::Lit(lit) => {
                     let cond = Expr::Bin(BinOp::Eq, Box::new(Expr::Var(String::from("__arg"))), Box::new(lit));
                     alloc::vec![Stmt::If(cond, body, core::mem::take(&mut else_branch))]
+                }
+                LambdaPat::Tuple(sub) => {
+                    // Build: `if __match_tuple(__arg, [pat...]) { bind...; body } else { next }`.
+                    // Conditions are nested `if`s with `&&` of equality/length tests; bindings are
+                    // reads `__arg[i]` (or nested element reads for nested tuples).
+                    let mut conds: Vec<Expr> = Vec::new();
+                    let mut binds: Vec<Stmt> = Vec::new();
+                    // length check: len(__arg) == n
+                    let len_call = Expr::Call(String::from("len"), alloc::vec![Expr::Var(String::from("__arg"))]);
+                    conds.push(Expr::Bin(BinOp::Eq, Box::new(len_call), Box::new(Expr::Int(sub.len() as i64))));
+                    fn build(pat: &LambdaPat, access: Expr, conds: &mut Vec<Expr>, binds: &mut Vec<Stmt>) {
+                        match pat {
+                            LambdaPat::Wild => {}
+                            LambdaPat::Bind(b) => binds.push(Stmt::Let(b.clone(), None, access)),
+                            LambdaPat::Lit(lit) => conds.push(Expr::Bin(BinOp::Eq, Box::new(access), Box::new(lit.clone()))),
+                            LambdaPat::Tuple(ps) => {
+                                let len_call = Expr::Call(String::from("len"), alloc::vec![access.clone()]);
+                                conds.push(Expr::Bin(BinOp::Eq, Box::new(len_call), Box::new(Expr::Int(ps.len() as i64))));
+                                for (i, q) in ps.iter().enumerate() {
+                                    let idx = Expr::Index(Box::new(access.clone()), Box::new(Expr::Int(i as i64)));
+                                    build(q, idx, conds, binds);
+                                }
+                            }
+                        }
+                    }
+                    for (i, q) in sub.iter().enumerate() {
+                        let idx = Expr::Index(Box::new(Expr::Var(String::from("__arg"))), Box::new(Expr::Int(i as i64)));
+                        build(q, idx, &mut conds, &mut binds);
+                    }
+                    let mut cond = conds.remove(0);
+                    for c in conds { cond = Expr::Bin(BinOp::And, Box::new(cond), Box::new(c)); }
+                    let mut then_b = binds;
+                    then_b.extend(body);
+                    alloc::vec![Stmt::If(cond, then_b, core::mem::take(&mut else_branch))]
                 }
             };
         }
@@ -4201,6 +4254,67 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 // `receive tag -> ...` (RecvTag) finds the message.
                 b.send_msg(msg, pid);
                 return Ok(b.const_i64(0));
+            }
+            // ---- OTP `gen_server` behaviour dispatch ----
+            // `gen_server:start_link(Mod, Args, Opts)` -> run `init(Args)` and create a stateful
+            // server handle holding the new state; returns `{ok, Handle}`.
+            if name == "__gs_start" && args.len() >= 2 {
+                let init_args = emit_expr(em, b, &args[1])?;
+                let state = if let Some(&fi) = em.fns.get("init") {
+                    let rt = ret_ty_of(em, fi);
+                    let res = b.call(fi, &[init_args], rt);
+                    let one = b.const_i64(1);
+                    b.coll_op(easy_lang_ir::CollOp::ListGet, &[res, one])
+                } else { init_args };
+                let srv = b.new_obj(&["state"]);
+                b.obj_set(srv, "state", state);
+                let ok = b.const_str("ok");
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[ok, srv]));
+            }
+            // `gen_server:call(Handle, Req)` -> `handle_call(Req, From, State)`; a `{reply, R, S}`
+            // result replies with R and stores S, `{noreply, S}` just stores S.
+            if name == "__gs_call" && args.len() >= 2 {
+                let srv = emit_expr(em, b, &args[0])?;
+                let req = emit_expr(em, b, &args[1])?;
+                let state = b.obj_get(srv, "state");
+                let from = b.const_i64(0);
+                if let Some(&fi) = em.fns.get("handle_call") {
+                    let rt = ret_ty_of(em, fi);
+                    let res = b.call(fi, &[req, from, state], rt);
+                    let two = b.const_i64(2);
+                    let reply = b.coll_op(easy_lang_ir::CollOp::ListGet, &[res, two]);
+                    let one = b.const_i64(1);
+                    let new_state = b.coll_op(easy_lang_ir::CollOp::ListGet, &[res, one]);
+                    b.obj_set(srv, "state", new_state);
+                    return Ok(reply);
+                }
+                return Ok(b.const_i64(0));
+            }
+            // `gen_server:cast(Handle, Msg)` -> `handle_cast(Msg, State)` updates the state and
+            // returns the atom `ok` (the message is delivered synchronously in this subset).
+            if name == "__gs_cast" && args.len() >= 2 {
+                let srv = emit_expr(em, b, &args[0])?;
+                let msg = emit_expr(em, b, &args[1])?;
+                let state = b.obj_get(srv, "state");
+                if let Some(&fi) = em.fns.get("handle_cast") {
+                    let rt = ret_ty_of(em, fi);
+                    let res = b.call(fi, &[msg, state], rt);
+                    let one = b.const_i64(1);
+                    let new_state = b.coll_op(easy_lang_ir::CollOp::ListGet, &[res, one]);
+                    b.obj_set(srv, "state", new_state);
+                }
+                return Ok(b.const_str("ok"));
+            }
+            // `gen_server:stop(Handle)` -> optional `terminate(Reason, State)`, then `ok`.
+            if name == "__gs_stop" && !args.is_empty() {
+                let srv = emit_expr(em, b, &args[0])?;
+                let state = b.obj_get(srv, "state");
+                if let Some(&fi) = em.fns.get("terminate") {
+                    let rt = ret_ty_of(em, fi);
+                    let reason = b.const_str("normal");
+                    b.call(fi, &[reason, state], rt);
+                }
+                return Ok(b.const_str("ok"));
             }
             // `receive` helper: pop a message with this tag from the mailbox (result unused when
             // the clause body does not bind it).

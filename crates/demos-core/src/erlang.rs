@@ -9,6 +9,7 @@
 #![allow(dead_code)]
 
 use alloc::boxed::Box;
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -86,6 +87,39 @@ impl P {
     fn at_kw_or_atom(&self, s: &str) -> bool { self.at_atom(s) || matches!(self.peek(), Some(Tok::Id(x)) if x == s) }
     /// Parse `(...)` clause parameters; returns the parameter list and, for the FIRST
     /// parameter, the pattern (`0` literal, `_` wildcard, `N` binder, `"s"` string literal).
+    /// Parse a clause-head argument pattern into `LambdaPat`: variables -> Bind, `_` -> Wild,
+    /// atoms/numbers/strings -> Lit, `{...}` tuples -> Tuple (element-wise), `[...]` lists are
+    /// approximated as Bind of a fresh name when not a simple head.
+    fn parse_arg_pat(&mut self) -> Result<(LambdaPat, Vec<String>), String> {
+        let mut binders: Vec<String> = Vec::new();
+        if self.at_op("{") {
+            self.i += 1;
+            let mut subs = Vec::new();
+            while !self.at_op("}") && self.peek().is_some() {
+                let (p, mut b) = self.parse_arg_pat()?;
+                binders.append(&mut b);
+                subs.push(p);
+                if self.at_op(",") { self.i += 1; } else { break; }
+            }
+            self.expect_op("}")?;
+            return Ok((LambdaPat::Tuple(subs), binders));
+        }
+        match self.bump() {
+            Some(Tok::Id(v)) => {
+                if v == "_" { return Ok((LambdaPat::Wild, binders)); }
+                binders.push(v.clone());
+                Ok((LambdaPat::Bind(v), binders))
+            }
+            Some(Tok::Atom(a)) => {
+                if a == "_" { return Ok((LambdaPat::Wild, binders)); }
+                Ok((LambdaPat::Lit(Expr::Str(a)), binders))
+            }
+            Some(Tok::Num(n)) => Ok((LambdaPat::Lit(Expr::Int(n)), binders)),
+            Some(Tok::Str(t)) => Ok((LambdaPat::Lit(Expr::Str(t)), binders)),
+            _ => Err("erl: bad arg pattern".into()),
+        }
+    }
+
     fn parse_clause_params(&mut self) -> Result<(Vec<(String, Ty)>, Option<LambdaPat>), String> {
         let mut params: Vec<(String, Ty)> = Vec::new();
         let mut pat0: Option<LambdaPat> = None;
@@ -112,6 +146,36 @@ impl P {
                 // Param name encodes its pattern fields after `#`: `__binp#A,B`.
                 let pname = alloc::format!("__binp#{}", fields.join(","));
                 params.push((pname, Ty::I64));
+                k += 1;
+                if self.at_op(",") { self.i += 1; } else { break; }
+                continue;
+            }
+            if self.at_op("{") {
+                // Tuple pattern argument: `{add, N}` / `{reply, R, S}` / `{ok, Pid}`. Only the
+                // first clause-head parameter selects clauses; later params match positionally
+                // and their binders are made available to the body via `__patN`.
+                let (p, binders) = self.parse_arg_pat()?;
+                if k == 0 {
+                    pat0 = Some(p);
+                    params.push((String::from("__arg0"), Ty::I64));
+                } else {
+                    let fresh = alloc::format!("__arg{}", k);
+                    // Store the pattern + binders on the param via the special name encoding
+                    // `__tuplepat#<binder,...>` so the clause body can unpack from the parameter.
+                    let mut bs: Vec<String> = Vec::new();
+                    fn collect_bs(p: &LambdaPat, out: &mut Vec<String>) {
+                        match p {
+                            LambdaPat::Bind(b) => out.push(b.clone()),
+                            LambdaPat::Tuple(ps) => for q in ps { collect_bs(q, out); },
+                            _ => {}
+                        }
+                    }
+                    collect_bs(&p, &mut bs);
+                    // Encode pattern elements so clause-body unpacking can test literals:
+                    // `__tuplepat#binder,...` (literal positions use `L:<lit>` tokens).
+                    let enc = encode_pat(&p);
+                    params.push((alloc::format!("{}#{}#{}", fresh, enc, bs.join(",")), Ty::I64));
+                }
                 k += 1;
                 if self.at_op(",") { self.i += 1; } else { break; }
                 continue;
@@ -324,11 +388,14 @@ impl P {
             if self.at_op("{") {
                 let save = self.i;
                 self.i += 1;
-                let mut names: Vec<String> = Vec::new();
+                // Each element is either a binding variable (`Pid`) or a literal atom (`ok`),
+                // which matches positionally but binds nothing (`{ok, Pid} = ...`).
+                let mut names: Vec<Option<String>> = Vec::new();
                 let mut ok = true;
                 while !self.at_op("}") && self.peek().is_some() {
                     match self.peek().cloned() {
-                        Some(Tok::Id(v)) => { names.push(v); self.i += 1; }
+                        Some(Tok::Id(v)) => { names.push(Some(v)); self.i += 1; }
+                        Some(Tok::Atom(_)) => { names.push(None); self.i += 1; }
                         _ => { ok = false; break; }
                     }
                     if self.at_op(",") { self.i += 1; } else { break; }
@@ -341,9 +408,11 @@ impl P {
                         let src = self.expr()?;
                         out.push(Stmt::Let(name.clone(), None, src));
                         for (k, v) in names.iter().enumerate() {
-                            let idx = Expr::Int(k as i64);
-                            let get = Expr::Call(String::from("__tuple_get"), alloc::vec![idx, Expr::Var(name.clone())]);
-                            out.push(Stmt::Let(v.clone(), None, get));
+                            if let Some(v) = v {
+                                let idx = Expr::Int(k as i64);
+                                let get = Expr::Call(String::from("__tuple_get"), alloc::vec![idx, Expr::Var(name.clone())]);
+                                out.push(Stmt::Let(v.clone(), None, get));
+                            }
                         }
                         if self.at_op(",") { self.i += 1; continue; }
                         break;
@@ -400,7 +469,9 @@ impl P {
                 }
                 self.i = save;
             }
-            // simple `var = expr` binding
+            // simple `var = expr` binding; also atom match `ok = expr` / `error = expr`
+            // (Erlang pattern-match assertion: evaluates expr and fails if it differs; in this
+            // subset it evaluates the expression and discards the matched atom).
             if let Some(Tok::Id(v)) = self.peek().cloned() {
                 if matches!(self.peek_n(1), Some(Tok::Op(o)) if o == "=") {
                     self.i += 2;
@@ -409,6 +480,13 @@ impl P {
                     if self.at_op(",") { self.i += 1; continue; }
                     break;
                 }
+            }
+            if matches!(self.peek(), Some(Tok::Atom(_))) && matches!(self.peek_n(1), Some(Tok::Op(o)) if o == "=") {
+                self.i += 2;
+                let e = self.expr()?;
+                out.push(Stmt::ExprStmt(e));
+                if self.at_op(",") { self.i += 1; continue; }
+                break;
             }
             let e = if self.at_kw_or_atom("case") { self.parse_case_expr()? }
                     else if self.at_kw_or_atom("receive") { self.parse_receive_expr()? }
@@ -665,6 +743,16 @@ impl P {
                         }
                     }
                     self.expect_op(")")?;
+                    // OTP `gen_server` API: lowered to synchronous behaviour dispatch helpers
+                    // (start_link -> init/1, call -> handle_call/3, cast -> handle_cast/2,
+                    // stop -> terminate/2); an instance holds its state in a mutable handle.
+                    match a.as_str() {
+                        "gen_server:start_link" => return Ok(Expr::Call(String::from("__gs_start"), args)),
+                        "gen_server:call" => return Ok(Expr::Call(String::from("__gs_call"), args)),
+                        "gen_server:cast" => return Ok(Expr::Call(String::from("__gs_cast"), args)),
+                        "gen_server:stop" => return Ok(Expr::Call(String::from("__gs_stop"), args)),
+                        _ => {}
+                    }
                     // `io:format(Format, Args)` / `io:puts(V)` / `io:fwrite(F, Args)`: print EVERY
                     // argument in order (matching Erlang, where `~p` repeated prints each value).
                     let is_print = a == "io:format" || a == "io:puts" || a == "io:fwrite"
@@ -808,6 +896,19 @@ impl P {
             }
             _ => Err("erl: bad primary".into()),
         }
+    }
+}
+
+/// Encode a clause-head tuple pattern as `{a,B,_}`-style text where literals keep their value
+/// and wildcards/binders are marked. Used only to match/destructure later parameters.
+fn encode_pat(p: &LambdaPat) -> String {
+    match p {
+        LambdaPat::Wild => String::from("_"),
+        LambdaPat::Bind(b) => format!("V{}", b),
+        LambdaPat::Lit(Expr::Str(s)) => format!("A{}", s),
+        LambdaPat::Lit(Expr::Int(n)) => format!("N{}", n),
+        LambdaPat::Tuple(ps) => format!("T({})", ps.iter().map(encode_pat).collect::<Vec<_>>().join(";")),
+        _ => String::from("_"),
     }
 }
 
@@ -959,7 +1060,49 @@ pub fn parse(src: &str) -> Result<Ast, String> {
         let is_export = exported.iter().any(|e| e == &name);
         let params = clauses[0].0.clone();
         let body = if clauses.len() == 1 {
-            clauses.into_iter().next().unwrap().2
+            let (ps0, pat_opt, mut b0) = clauses.into_iter().next().unwrap();
+            let mut pre: Vec<Stmt> = Vec::new();
+            if let Some(LambdaPat::Tuple(sub)) = &pat_opt {
+                for (i, q) in sub.iter().enumerate() {
+                    if let LambdaPat::Bind(name) = q {
+                        let idx = Expr::Index(Box::new(Expr::Var(String::from("__arg0"))), Box::new(Expr::Int(i as i64)));
+                        pre.push(Stmt::Let(name.clone(), None, idx));
+                    }
+                }
+            }
+            for pn in ps0.iter().map(|(n, _)| n.clone()).skip(1) {
+                if let Some(rest) = pn.strip_prefix("__arg") {
+                    if let Some((_idx, tail)) = rest.split_once('#') {
+                        if let Some((enc, _b)) = tail.split_once('#') {
+                            fn unpack(enc: &str, value: Expr, binds: &mut Vec<Stmt>) {
+                                if let Some(inner) = enc.strip_prefix("T(").and_then(|x| x.strip_suffix(")")) {
+                                    let mut parts: Vec<String> = Vec::new();
+                                    let mut depth = 0i32;
+                                    let mut cur = String::new();
+                                    for ch in inner.chars() {
+                                        match ch {
+                                            '(' => { depth += 1; cur.push(ch); }
+                                            ')' => { depth -= 1; cur.push(ch); }
+                                            ';' if depth == 0 => { parts.push(core::mem::take(&mut cur)); }
+                                            _ => cur.push(ch),
+                                        }
+                                    }
+                                    if !cur.is_empty() { parts.push(cur); }
+                                    for (i, part) in parts.iter().enumerate() {
+                                        let idx = Expr::Index(Box::new(value.clone()), Box::new(Expr::Int(i as i64)));
+                                        unpack(part, idx, binds);
+                                    }
+                                } else if let Some(name) = enc.strip_prefix('V') {
+                                    binds.push(Stmt::Let(name.to_string(), None, value));
+                                }
+                            }
+                            unpack(enc, Expr::Var(pn.clone()), &mut pre);
+                        }
+                    }
+                }
+            }
+            pre.append(&mut b0);
+            pre
         } else {
             let arg0 = params.first().map(|(v, _)| v.clone()).unwrap_or_else(|| String::from("__arg"));
             // Every clause's bodies reference their own parameter names. Bind the extra params
@@ -970,13 +1113,52 @@ pub fn parse(src: &str) -> Result<Ast, String> {
                 let mut binds: Vec<Stmt> = Vec::new();
                 for (k, (pn, _)) in ps.iter().enumerate() {
                     if k == 0 {
-                        // The lifted multi-clause lambda binds its argument as `__arg`; copy it
-                        // into this clause's parameter name (skipping literals / wildcards).
-                        if !pn.starts_with("__lit") && pn != "_" {
+                        // The tuple/other pattern of the first parameter is matched against
+                        // `__arg`; binder variables (for tuple patterns) are assigned here.
+                        if let Some(LambdaPat::Tuple(sub)) = &pat {
+                            for (i, q) in sub.iter().enumerate() {
+                                if let LambdaPat::Bind(name) = q {
+                                    let idx = Expr::Index(Box::new(Expr::Var(String::from("__arg"))), Box::new(Expr::Int(i as i64)));
+                                    binds.push(Stmt::Let(name.clone(), None, idx));
+                                }
+                            }
+                        } else if !pn.starts_with("__lit") && pn != "_" && pn != "__arg0" {
                             binds.push(Stmt::Let(pn.clone(), None, Expr::Var(String::from("__arg"))));
                         }
+                    } else if let Some(rest) = pn.strip_prefix("__arg") {
+                        if let Some((_idx, tail)) = rest.split_once('#') {
+                            if let Some((enc, _binders)) = tail.split_once('#') {
+                                // Unpack tuple pattern from the clause's outer parameter into the
+                                // clause body's binder names (nested tuples unpack recursively).
+                                fn unpack(enc: &str, value: Expr, binds: &mut Vec<Stmt>) {
+                                    if let Some(inner) = enc.strip_prefix("T(").and_then(|x| x.strip_suffix(")")) {
+                                        // Split on top-level ';'
+                                        let mut parts: Vec<String> = Vec::new();
+                                        let mut depth = 0i32;
+                                        let mut cur = String::new();
+                                        for ch in inner.chars() {
+                                            match ch {
+                                                '(' => { depth += 1; cur.push(ch); }
+                                                ')' => { depth -= 1; cur.push(ch); }
+                                                ';' if depth == 0 => { parts.push(core::mem::take(&mut cur)); }
+                                                _ => cur.push(ch),
+                                            }
+                                        }
+                                        if !cur.is_empty() { parts.push(cur); }
+                                        for (i, part) in parts.iter().enumerate() {
+                                            let idx = Expr::Index(Box::new(value.clone()), Box::new(Expr::Int(i as i64)));
+                                            unpack(part, idx, binds);
+                                        }
+                                    } else if let Some(name) = enc.strip_prefix('V') {
+                                        binds.push(Stmt::Let(name.to_string(), None, value));
+                                    }
+                                }
+                                unpack(enc, Expr::Var(pn.clone()), &mut binds);
+                            }
+                        }
                     } else {
-                        binds.push(Stmt::Let(pn.clone(), None, Expr::Var(pn.clone())));
+                        // Plain extra parameters are ordinary outer variables (captured by the
+                        // lifted lambda); no binder needed.
                     }
                 }
                 let mut body2 = binds;
