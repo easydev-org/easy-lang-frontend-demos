@@ -1924,10 +1924,17 @@ impl P {
             };
             let val = match def {
                 Some(d) => {
-                    // default when missing/undefined: select(val != 0, val, default)
-                    let z = Expr::Int(0);
-                    let isnz = Expr::Bin(BinOp::Ne, Box::new(val.clone()), Box::new(z));
-                    Expr::Call(alloc::string::String::from("__ternary"), alloc::vec![isnz, val, d])
+                    if let Some(idx) = key.strip_prefix('#') {
+                        // Array destructuring: a missing element is undefined in JS -> default.
+                        let i: i64 = idx.parse().unwrap_or(0);
+                        let len = Expr::Call(alloc::string::String::from("len"), alloc::vec![src.clone()]);
+                        let present = Expr::Bin(BinOp::Lt, Box::new(Expr::Int(i)), Box::new(len));
+                        Expr::Call(alloc::string::String::from("__ternary"), alloc::vec![present, val, d])
+                    } else {
+                        let z = Expr::Int(0);
+                        let isnz = Expr::Bin(BinOp::Ne, Box::new(val.clone()), Box::new(z));
+                        Expr::Call(alloc::string::String::from("__ternary"), alloc::vec![isnz, val, d])
+                    }
                 }
                 None => val,
             };
@@ -3253,6 +3260,45 @@ impl P {
                 self.i += 1;
                 continue;
             }
+            if self.at_op("?.") && self.syn.host_js {
+                // JS optional chaining `o?.k` / `o?.m(args)` / `o?.[i]`: evaluate the receiver, and
+                // when it is null the whole access yields 0 (no evaluation of the rest).
+                self.i += 1;
+                if self.at_op("[") {
+                    self.i += 1;
+                    let idx = self.expr()?;
+                    self.eat_op("]")?;
+                    let idx_name = alloc::format!("__si_{}", self.i);
+                    let body = Expr::Lambda(
+                        alloc::vec![String::from("__v")],
+                        alloc::vec![Stmt::Return(Expr::Index(Box::new(Expr::Var(String::from("__v"))), Box::new(Expr::Var(idx_name.clone()))))],
+                    );
+                    // Bind the index once, then safely evaluate the access with it in scope.
+                    let wrap = Expr::Lambda(
+                        alloc::vec![idx_name.clone()],
+                        alloc::vec![Stmt::Return(Expr::Call(alloc::string::String::from("__safe"), alloc::vec![e, body]))],
+                    );
+                    e = Expr::Call(alloc::string::String::from("__apply"), alloc::vec![wrap, idx]);
+                    continue;
+                }
+                let f = self.ident()?;
+                if self.at_op("(") {
+                    self.i += 1;
+                    let args = self.parse_call_args()?;
+                    let call = Expr::Method(Box::new(Expr::Var(String::from("__v"))), f, args);
+                    let body = Expr::Lambda(alloc::vec![String::from("__v")], alloc::vec![Stmt::Return(call)]);
+                    e = Expr::Call(alloc::string::String::from("__safe"), alloc::vec![e, body]);
+                } else {
+                    let prop = if (f == "length" || f == "size") && self.syn.memory == MemoryModel::Dynamic {
+                        Expr::Call(alloc::string::String::from("len"), alloc::vec![Expr::Var(String::from("__v"))])
+                    } else {
+                        Expr::Field(Box::new(Expr::Var(String::from("__v"))), f.clone())
+                    };
+                    let body = Expr::Lambda(alloc::vec![String::from("__v")], alloc::vec![Stmt::Return(prop)]);
+                    e = Expr::Call(alloc::string::String::from("__safe"), alloc::vec![e, body]);
+                }
+                continue;
+            }
             if self.at_op("?.") && (self.syn.kotlin || self.syn.dart) {
                 // Kotlin safe call `s?.length` / `s?.f()`: evaluate receiver, if null result is 0,
                 // else property/method. Lowered as `__safe(recv, __lambda)`.
@@ -3525,12 +3571,19 @@ impl P {
                 self.eat_op("}")?;
                 Ok(Expr::Record(fs))
             }
-            Tk::Id(w) if w == "function" && self.at_op("(") => {
-                // JS function expression `function(a) { return a; }` -> lambda.
+            Tk::Id(w) if w == "function" && (self.at_op("(") || matches!(self.peek(), Tk::Id(_))) => {
+                // JS function expression `function(a) { return a; }` -> lambda. A *named* function
+                // expression `function g(n) { ... g(n-1) ... }` binds `g` inside its body
+                // (self-recursion), represented as NamedLambda to be lifted as a top-level fn.
+                let fname = if matches!(self.peek(), Tk::Id(_)) { Some(self.ident()?) } else { None };
                 let (params, _ret) = self.parse_sig()?;
                 self.eat_op("{")?;
                 let body = self.parse_block_body()?;
-                Ok(Expr::Lambda(params.iter().map(|(p, _)| p.clone()).collect(), body))
+                let pnames: Vec<String> = params.iter().map(|(p, _)| p.clone()).collect();
+                if let Some(fname) = fname {
+                    return Ok(Expr::NamedLambda(fname, pnames, body));
+                }
+                Ok(Expr::Lambda(pnames, body))
             }
             Tk::Id(w) if w == "true" || w == "True" => Ok(Expr::Bool(true)),
             Tk::Id(w) if w == "false" || w == "False" => Ok(Expr::Bool(false)),

@@ -79,6 +79,9 @@ pub enum Expr {
     /// A multi-clause anonymous function (Elixir `fn 0 -> a; n -> b end`): the first pattern that
     /// matches the single argument selects the clause body. Patterns are literals, a binder, or `_`.
     LambdaCases(Vec<(LambdaPat, Vec<Stmt>)>),
+    /// A *named* function expression (JS `function g(n) { ... g(n-1) ... }`): behaves like a
+    /// lambda but `name` is bound inside the body, enabling self-recursion.
+    NamedLambda(String, Vec<String>, Vec<Stmt>),
 }
 
 /// A pattern head of a multi-clause lambda clause.
@@ -836,7 +839,7 @@ fn collect_used_expr(e: &Expr, used: &mut alloc::collections::BTreeSet<String>) 
         Expr::Dict(kv) => for (k, v) in kv { collect_used_expr(k, used); collect_used_expr(v, used); },
         Expr::List(xs) => for x in xs { collect_used_expr(x, used); },
         Expr::Field(a, _) => collect_used_expr(a, used),
-        Expr::Lambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_) => {}
+        Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_) => {}
         Expr::TryWith(b, arms) => { collect_used_expr(b, used); for (_, _, h) in arms { collect_used_expr(h, used); } }
         _ => {}
     }
@@ -917,6 +920,25 @@ fn lift_lambdas_in_expr(e: &mut Expr, lifted: &mut Vec<Func>, counter: &mut usiz
         *changed = true;
         lifted.push(lf);
         *e = Expr::ClosureRef(name, caps);
+        return;
+    }
+    if let Expr::NamedLambda(fname, params, body) = e {
+        // Lift as a lambda function under its own source name `fname` (so recursive calls inside
+        // the body resolve to the lifted function) and rewrite the expression to a closure ref.
+        let lname = fname.clone();
+        let lbody = body.clone();
+        let mut caps: Vec<String> = Vec::new();
+        lambda_free_vars(params, &lbody, &mut caps);
+        // The function's own name is a known function (not a captured outer variable).
+        caps.retain(|c| c != &lname);
+        let mut lp: Vec<(String, Ty)> = caps.iter().map(|c| (c.clone(), Ty::I64)).collect();
+        for p in params { lp.push((p.clone(), Ty::I64)); }
+        // Strip the name from the body only if it's assigned to a local of the same name — not
+        // needed: the lifted function is registered globally under `lname`.
+        let lf = Func { name: lname.clone(), tparams: Vec::new(), params: lp, ret: Ty::I64, body: lbody, is_static: false, is_export: false, defaults: Vec::new() };
+        *changed = true;
+        lifted.push(lf);
+        *e = Expr::ClosureRef(lname, caps);
         return;
     }
     if let Expr::Lambda(params, body) = e {
@@ -3546,7 +3568,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             for c in caps { cregs.push(b.load(c).map_err(|e| alloc::format!("{}", e))?); }
             b.make_closure(fi, &cregs)
         }
-        Expr::Lambda(..) | Expr::LambdaCases(..) => return Err("demo: lambda reached emit un-lifted (internal error)".into()),
+        Expr::Lambda(..) | Expr::LambdaCases(..) | Expr::NamedLambda(..) => return Err("demo: lambda reached emit un-lifted (internal error)".into()),
         // Expression-position `raise E`: throw with tag E (terminates the current block), then
         // yield a placeholder for the unreachable continuation.
         Expr::Raise(tag) => {
