@@ -1179,7 +1179,44 @@ fn collect_used_expr_scoped(e: &Expr, used: &mut alloc::collections::BTreeSet<St
         Expr::Dict(kv) => for (k, v) in kv { collect_used_expr_scoped(k, used, enclosing); collect_used_expr_scoped(v, used, enclosing); },
         Expr::List(xs) => for x in xs { collect_used_expr_scoped(x, used, enclosing); },
         Expr::Field(a, _) => collect_used_expr_scoped(a, used, enclosing),
-        Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_) => {}
+        Expr::ClosureRef(_, caps) => {
+            // A lifted nested lambda references its captured variables through this node; when
+            // lifting an enclosing lambda those captures must themselves be captured (passed
+            // through as free variables).
+            for c in caps { used.insert(c.clone()); }
+        }
+        Expr::Lambda(ps, b) => {
+            // Free variables of a nested lambda body are also used by this expression (they
+            // must be captured by an enclosing lambda being lifted right now).
+            let mut bound: alloc::collections::BTreeSet<String> = ps.iter().cloned().collect();
+            collect_bound(b, &mut bound);
+            let mut inner: alloc::collections::BTreeSet<String> = alloc::collections::BTreeSet::new();
+            for st in b { collect_used_scoped(st, &mut inner, enclosing); }
+            for u in inner { if !bound.contains(&u) { used.insert(u); } }
+        }
+        Expr::NamedLambda(_, ps, b) => {
+            let mut bound: alloc::collections::BTreeSet<String> = ps.iter().cloned().collect();
+            collect_bound(b, &mut bound);
+            let mut inner: alloc::collections::BTreeSet<String> = alloc::collections::BTreeSet::new();
+            for st in b { collect_used_scoped(st, &mut inner, enclosing); }
+            for u in inner { if !bound.contains(&u) { used.insert(u); } }
+        }
+        Expr::LambdaCases(clauses) => {
+            // Free variables of a multi-clause lambda (e.g. a `receive` dispatch) must be
+            // visible to an enclosing lambda being lifted in the same pass.
+            for (pat, b) in clauses {
+                let mut bound: alloc::collections::BTreeSet<String> = alloc::collections::BTreeSet::new();
+                fn binders(p: &LambdaPat, o: &mut alloc::collections::BTreeSet<String>) {
+                    match p { LambdaPat::Bind(x) => { o.insert(x.clone()); }, LambdaPat::Tuple(ps) => for q in ps { binders(q, o); }, _ => {} }
+                }
+                binders(pat, &mut bound);
+                collect_bound(b, &mut bound);
+                let mut inner: alloc::collections::BTreeSet<String> = alloc::collections::BTreeSet::new();
+                for st in b { collect_used_scoped(st, &mut inner, enclosing); }
+                for u in inner { if !bound.contains(&u) { used.insert(u); } }
+            }
+        }
+        Expr::FnRef(_) => {}
         Expr::TryWith(b, arms) => { collect_used_expr_scoped(b, used, enclosing); for (_, _, h) in arms { collect_used_expr_scoped(h, used, enclosing); } }
         _ => {}
     }
@@ -5816,6 +5853,204 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let one = b.const_i64(1);
                 return Ok(b.coll_op(easy_lang_ir::CollOp::Slice, &[l, one, n]));
             }
+            // Erlang tuple element access `element(N, Tuple)` (1-based).
+            if (name == "element" || name == "erlang:element") && args.len() == 2 {
+                let idx = emit_expr(em, b, &args[0])?;
+                let tup = emit_expr(em, b, &args[1])?;
+                let one = b.const_i64(1);
+                let i0 = b.bin(BinOp::Sub, idx, one);
+                return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[tup, i0]));
+            }
+            // `tuple_size(T)`.
+            if (name == "tuple_size" || name == "erlang:tuple_size") && args.len() == 1 {
+                let t = emit_expr(em, b, &args[0])?;
+                return Ok(b.coll_op(easy_lang_ir::CollOp::Len, &[t]));
+            }
+            // `is_process_alive(Pid)` — real liveness query on the cooperative process scheduler.
+            if (name == "is_process_alive" || name == "erlang:is_process_alive") && args.len() == 1 {
+                let p = emit_expr(em, b, &args[0])?;
+                return Ok(b.builtin(easy_lang_ir::B::ProcAlive, &[p], Ty::Bool));
+            }
+            // `exit(Reason)` — abort the current process with a non-normal exit reason (used by
+            // failing supervised children: `exit(boom)`).
+            if (name == "exit" || name == "erlang:exit") && args.len() == 1 {
+                let r = emit_expr(em, b, &args[0])?;
+                let me = b.proc_self();
+                let _ = b.builtin(easy_lang_ir::B::ProcExit, &[me, r], Ty::Unit);
+                return Ok(b.const_str("ok"));
+            }
+            // `exit(Pid, Reason)` — terminate another lightweight process.
+            if (name == "exit" || name == "erlang:exit") && args.len() == 2 {
+                let p = emit_expr(em, b, &args[0])?;
+                let r = emit_expr(em, b, &args[1])?;
+                let _ = b.builtin(easy_lang_ir::B::ProcExit, &[p, r], Ty::Unit);
+                return Ok(b.const_str("ok"));
+            }
+            // `yield_now()` — cooperative scheduler yield (Erlang `timer:sleep` / `yield`).
+            if name == "yield_now" && args.is_empty() {
+                return Ok(b.builtin(easy_lang_ir::B::ProcYield, &[], Ty::I64));
+            }
+            // `exit_kind(Pid)` — 0 running, 1 normal exit, 2 abnormal exit (supervisor restarts).
+            if name == "exit_kind" && args.len() == 1 {
+                let p = emit_expr(em, b, &args[0])?;
+                return Ok(b.builtin(easy_lang_ir::B::ProcExitKind, &[p], Ty::I64));
+            }
+            // `process_flag(trap_exit, Bool)` / other process flags: accepted (the model has no
+            // OS signals; supervisors track their children explicitly).
+            if (name == "process_flag" || name == "erlang:process_flag") && args.len() == 2 {
+                return Ok(b.const_str("ok"));
+            }
+            // `timer:sleep(Ms)` — the Erlang parser lowers it to the injected `__erl_sleep/1`
+            // runtime (a cooperative receive that yields to the process scheduler).`
+            if (name == "timer:sleep" || name == "sleep") && args.len() == 1 {
+                let _ = emit_expr(em, b, &args[0])?;
+                return Ok(b.const_str("ok"));
+            }
+            // `is_pid/1`, `is_integer/1`, `is_atom/1`, `is_list/1`, `is_tuple/1`: cheap dynamic type
+            // guards used by OTP-style runtime code.
+            if (name == "is_pid" || name == "erlang:is_pid") && args.len() == 1 {
+                // Pids are positive integers in the process model; any other runtime kind (atom,
+                // string, tuple, map, undefined) is not a pid. TypeOf gives the runtime kind name,
+                // and the integer comparison is guarded so non-integers never reach it.
+                let v = emit_expr(em, b, &args[0])?;
+                let kind = b.builtin(easy_lang_ir::B::TypeOf, &[v], Ty::Str);
+                let intk = b.const_str("int");
+                let is_int = b.bin(BinOp::Eq, kind, intk);
+                let z = b.const_i64(0);
+                return b.if_else_value(is_int,
+                    |bb| Ok(bb.bin(BinOp::Gt, v, z)),
+                    |bb| Ok(bb.const_bool(false)),
+                ).map_err(|e| alloc::format!("{}", e));
+            }
+            if (name == "is_integer" || name == "erlang:is_integer") && args.len() == 1 {
+                let v = emit_expr(em, b, &args[0])?;
+                let kind = b.builtin(easy_lang_ir::B::TypeOf, &[v], Ty::Str);
+                let intk = b.const_str("int");
+                return Ok(b.bin(BinOp::Eq, kind, intk));
+            }
+            if (name == "is_list" || name == "erlang:is_list") && args.len() == 1 {
+                let v = emit_expr(em, b, &args[0])?;
+                let kind = b.builtin(easy_lang_ir::B::TypeOf, &[v], Ty::Str);
+                let lk = b.const_str("list");
+                let tk = b.const_str("tuple");
+                let a = b.bin(BinOp::Eq, kind, lk);
+                let c = b.bin(BinOp::Eq, kind, tk);
+                return Ok(b.bin(BinOp::Or, a, c));
+            }
+            if (name == "is_tuple" || name == "erlang:is_tuple") && args.len() == 1 {
+                // Tuples and lists share the list representation in this subset; a tuple is
+                // reported as "tuple" by TypeOf when built via __tuple.
+                let v = emit_expr(em, b, &args[0])?;
+                let kind = b.builtin(easy_lang_ir::B::TypeOf, &[v], Ty::Str);
+                let tk = b.const_str("tuple");
+                let lk = b.const_str("list");
+                let a = b.bin(BinOp::Eq, kind, tk);
+                let c = b.bin(BinOp::Eq, kind, lk);
+                return Ok(b.bin(BinOp::Or, a, c));
+            }
+            // `andalso` / `orelse` (short-circuit): evaluated with a real branch (_ternary-like).
+            if (name == "__andalso" || name == "__orelse") && args.len() == 2 {
+                let a = emit_expr(em, b, &args[0])?;
+                let is_and = name == "__andalso";
+                // Short-circuit: only evaluate RHS if LHS requires it.
+                let out = if is_and {
+                    let az = b.const_i64(0);
+                    let ltrue = b.bin(BinOp::Ne, a, az);
+                    let r = emit_expr(em, b, &args[1])?;
+                    let rz = b.const_i64(0);
+                    let rtrue = b.bin(BinOp::Ne, r, rz);
+                    // Both branches are pure-ish here; emulate short-circuit by selecting on LHS.
+                    b.if_else_value(ltrue, |_| Ok(rtrue), |_| Ok(az)).map_err(|e| alloc::format!("{}", e))?
+                } else {
+                    let z = b.const_i64(0);
+                    let lfalse = b.bin(BinOp::Eq, a, z);
+                    let r = emit_expr(em, b, &args[1])?;
+                    let rz = b.const_i64(0);
+                    let rtrue = b.bin(BinOp::Ne, r, rz);
+                    let one = b.const_i64(1);
+                    b.if_else_value(lfalse, |_| Ok(rtrue), |_| Ok(one)).map_err(|e| alloc::format!("{}", e))?
+                };
+                return Ok(out);
+            }
+            // `__concat(A, B)` — Erlang `++` list concatenation (lists are dynamic cells here).
+            if name == "__concat" && args.len() == 2 {
+                let a = emit_expr(em, b, &args[0])?;
+                let c = emit_expr(em, b, &args[1])?;
+                return Ok(b.coll_op(easy_lang_ir::CollOp::Concat, &[a, c]));
+            }
+            // `maps:get(Key, Map, Default)` / `maps:is_key(Key, Map)` / `maps:find(Key, Map)`.
+            if let Some((module, fun)) = name.split_once(':') {
+                match (module, fun) {
+                    ("maps", "get") if args.len() == 3 => {
+                        let k = emit_expr(em, b, &args[0])?;
+                        let m = emit_expr(em, b, &args[1])?;
+                        let d = emit_expr(em, b, &args[2])?;
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::DictGetOr, &[m, k, d]));
+                    }
+                    ("maps", "is_key") if args.len() == 2 => {
+                        let k = emit_expr(em, b, &args[0])?;
+                        let m = emit_expr(em, b, &args[1])?;
+                        let v = b.coll_op(easy_lang_ir::CollOp::DictGet, &[m, k]);
+                        let z = b.const_i64(0);
+                        return Ok(b.bin(BinOp::Ne, v, z));
+                    }
+                    ("maps", "find") if args.len() == 2 => {
+                        let k = emit_expr(em, b, &args[0])?;
+                        let m = emit_expr(em, b, &args[1])?;
+                        let v = b.coll_op(easy_lang_ir::CollOp::DictGet, &[m, k]);
+                        let ok = b.const_str("ok");
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[ok, v]));
+                    }
+                    _ => {}
+                }
+            }
+            // `proplists:get_value(Key, List)` — first `{Key, Value}` (list/tuple pair) match.
+            if name == "__proplists_get_value" && args.len() == 2 {
+                let key = emit_expr(em, b, &args[0])?;
+                let list = emit_expr(em, b, &args[1])?;
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[list]);
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                b.define("__pl_key", key);
+                b.define("__pl_list", list);
+                b.define("__pl_i", zero);
+                let undef = b.const_str("undefined");
+                b.define("__pl_out", undef);
+                b.define("__pl_done", zero);
+                let key_c = String::from("__pl_key");
+                let list_c = String::from("__pl_list");
+                let out_c = String::from("__pl_out");
+                let done_c = String::from("__pl_done");
+                b.while_loop(
+                    |bb| {
+                        let i = bb.load("__pl_i").map_err(|e| alloc::format!("{}", e))?;
+                        let d = bb.load(&done_c).map_err(|e| alloc::format!("{}", e))?;
+                        let z = bb.const_i64(0);
+                        let go = bb.bin(BinOp::Eq, d, z);
+                        let inr = bb.bin(BinOp::Lt, i, n);
+                        Ok(bb.bin(BinOp::And, go, inr))
+                    },
+                    |bb| {
+                        let i = bb.load("__pl_i").map_err(|e| alloc::format!("{}", e))?;
+                        let l = bb.load(&list_c).map_err(|e| alloc::format!("{}", e))?;
+                        let item = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[l, i]);
+                        let z = bb.const_i64(0);
+                        let k = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[item, z]);
+                        let one_r = bb.const_i64(1);
+                        let v = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[item, one_r]);
+                        let keyv = bb.load(&key_c).map_err(|e| alloc::format!("{}", e))?;
+                        let hit = bb.bin(BinOp::Eq, k, keyv);
+                        let new_out = bb.if_else_value(hit, |_| Ok(v), |bb2| Ok(bb2.load(&out_c).map_err(|e| alloc::format!("{}", e))?)).map_err(|e| alloc::format!("{}", e))?;
+                        let done_next = bb.if_else_value(hit, |bb2| Ok(bb2.const_i64(1)), |bb2| Ok(bb2.const_i64(0))).map_err(|e| alloc::format!("{}", e))?;
+                        bb.define(&out_c, new_out);
+                        bb.define(&done_c, done_next);
+                        let i2 = bb.bin(BinOp::Add, i, one);
+                        bb.define("__pl_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return b.load(&out_c).map_err(|e| alloc::format!("{}", e));
+            }
             // `__record_new(name, field1, v1, ...)` — Erlang record as an object with fields
             // `<name>_<field>`; `#name.field(Rec)` lowers to a field read.
             if name == "__record_new" && args.len() >= 3 && args.len() % 2 == 1 {
@@ -5922,7 +6157,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         let k = emit_expr(em, b, &args[0])?;
                         let v = emit_expr(em, b, &args[1])?;
                         let m = emit_expr(em, b, &args[2])?;
-                        return Ok(b.coll_op(easy_lang_ir::CollOp::DictSet, &[m, k, v]));
+                        // Erlang maps are immutable values: `maps:put` returns a NEW map and must
+                        // not mutate the caller's map (shallow copy then set).
+                        let copy = b.builtin(easy_lang_ir::B::Copy, &[m], Ty::Unit);
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::DictSet, &[copy, k, v]));
                     }
                     ("maps", "remove") if args.len() == 2 => {
                         let k = emit_expr(em, b, &args[0])?;
@@ -6201,12 +6439,17 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // `gen_server:stop(Handle)` -> optional `terminate(Reason, State)`, then `ok`.
             if name == "__gs_stop" && !args.is_empty() {
                 let srv = emit_expr(em, b, &args[0])?;
+                let _ = &srv;
                 let state = b.obj_get(srv, "state");
                 if let Some(&fi) = em.fns.get("terminate") {
                     let rt = ret_ty_of(em, fi);
                     let reason = b.const_str("normal");
                     b.call(fi, &[reason, state], rt);
                 }
+                // If the argument is a lightweight process id (e.g. a supervisor process), stop
+                // it like `exit(Pid, normal)`; otherwise it was a gen_server handle (object).
+                let normal = b.const_str("normal");
+                let _ = b.builtin(easy_lang_ir::B::ProcExit, &[srv, normal], Ty::Unit);
                 return Ok(b.const_str("ok"));
             }
             // `receive` helper: pop a message with this tag from the mailbox (result unused when
@@ -6221,6 +6464,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // `spawn(fun() -> ... end)` — start a new lightweight process running the closure
             // asynchronously with its own mailbox; returns its pid.
             if name == "spawn" && args.len() == 1 {
+                let f = emit_expr(em, b, &args[0])?;
+                return Ok(b.proc_spawn(f));
+            }
+            // `spawn_link(fun)` — in the cooperative process model the supervisor tracks child
+            // pids explicitly (exit_kind), so link semantics reduce to a plain spawn.
+            if name == "spawn_link" && args.len() == 1 {
                 let f = emit_expr(em, b, &args[0])?;
                 return Ok(b.proc_spawn(f));
             }

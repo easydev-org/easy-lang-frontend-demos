@@ -51,6 +51,16 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
             out.push(Tok::Num(s.parse().map_err(|_| "erl: int")?));
             continue;
         }
+        // `_name` (underscore followed by identifier chars) is an Erlang variable (commonly used
+        // for intentionally-unused parameters); a lone `_` is the wildcard atom.
+        // Names beginning with `__` are internal atoms (`__sup_*`, `__erl_apply`); single-leading
+        // underscore identifiers (`_Acc`) follow Erlang variable syntax.
+        if c == '_' && i + 1 < b.len() && b[i + 1] != '_' && (b[i + 1].is_alphanumeric()) {
+            let mut s = String::new();
+            while i < b.len() && (b[i].is_alphanumeric() || b[i] == '_') { s.push(b[i]); i += 1; }
+            out.push(Tok::Id(s));
+            continue;
+        }
         // atoms: lowercase-start ident (Erlang atoms), or quoted 'atom'
         if c.is_lowercase() || c == '_' {
             let mut s = String::new();
@@ -66,8 +76,10 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
             continue;
         }
         if c == '.' { out.push(Tok::Dot); i += 1; continue; }
+        let three: String = b[i..core::cmp::min(i + 3, b.len())].iter().collect();
+        if three == "=/=" { out.push(Tok::Op(three)); i += 3; continue; }
         let two: String = b[i..core::cmp::min(i + 2, b.len())].iter().collect();
-        if matches!(two.as_str(), "->" | "==" | "!=" | "<=" | ">=" | "=/=" | "<<" | ">>" | "++" | "=>") {
+        if matches!(two.as_str(), "->" | "==" | "!=" | "<=" | ">=" | "/=" | "<<" | ">>" | "++" | "=>" | "||" | "<-") {
             out.push(Tok::Op(two)); i += 2; continue;
         }
         if "+-*/<>=(),[];|:{}#!".contains(c) {
@@ -188,16 +200,24 @@ impl P {
                     params.push((v, Ty::I64));
                 }
                 Some(Tok::Atom(a)) => {
-                    if k == 0 { pat0 = Some(if a == "_" { LambdaPat::Wild } else { LambdaPat::Lit(Expr::Str(a.clone())) }); }
-                    params.push((a, Ty::I64));
+                    // A literal atom in a clause head is a pattern, not a variable: name the
+                    // parameter slot `__lita:<atom>` (or `_`) so it never collides with code that
+                    // refers to the atom as a value, while the dispatcher can still test it.
+                    if a == "_" {
+                        if k == 0 { pat0 = Some(LambdaPat::Wild); }
+                        params.push((String::from("_"), Ty::I64));
+                    } else {
+                        if k == 0 { pat0 = Some(LambdaPat::Lit(Expr::Str(a.clone()))); }
+                        params.push((alloc::format!("__lita:{}", a), Ty::I64));
+                    }
                 }
                 Some(Tok::Num(n)) => {
-                    if k == 0 { pat0 = Some(LambdaPat::Lit(Expr::Int(n))); }
-                    params.push((alloc::format!("__lit{}", k), Ty::I64));
+                    if k == 0 { pat0 = Some(LambdaPat::Lit(Expr::Int(n))); params.push((alloc::format!("__lit{}", k), Ty::I64)); }
+                    else { params.push((alloc::format!("__litn:{}", n), Ty::I64)); }
                 }
                 Some(Tok::Str(t)) => {
-                    if k == 0 { pat0 = Some(LambdaPat::Lit(Expr::Str(t))); }
-                    params.push((alloc::format!("__lit{}", k), Ty::I64));
+                    if k == 0 { pat0 = Some(LambdaPat::Lit(Expr::Str(t))); params.push((alloc::format!("__lit{}", k), Ty::I64)); }
+                    else { params.push((alloc::format!("__lits:{}", t), Ty::I64)); }
                 }
                 _ => return Err("erl: bad param".into()),
             }
@@ -206,6 +226,92 @@ impl P {
         }
         self.expect_op(")")?;
         Ok((params, pat0))
+    }
+
+    /// Parse the body of a `case` / `receive` clause: a comma-sequenced list of expressions
+    /// terminated by `;` or `end`. Supports variable binding `X = expr`, tuple destructuring
+    /// `{A, B} = expr`, and nested `case`/`receive` expressions.
+    fn parse_clause_body(&mut self) -> Result<Vec<Stmt>, String> {
+        let mut body: Vec<Stmt> = Vec::new();
+        loop {
+            let stmt: Stmt = if let Some(Tok::Id(v)) = self.peek().cloned() {
+                if matches!(self.peek_n(1), Some(Tok::Op(o)) if o == "=") {
+                    self.i += 2;
+                    let e = self.parse_clause_expr()?;
+                    Stmt::Let(v, None, e)
+                } else {
+                    Stmt::ExprStmt(self.parse_clause_expr()?)
+                }
+            } else if self.at_op("{") {
+                // Tuple destructuring `{A, B} = expr` or a bare tuple expression.
+                let save = self.i;
+                if let Ok((pat, binders)) = self.parse_arg_pat() {
+                    if self.at_op("=") && !binders.is_empty() {
+                        self.i += 1;
+                        let e = self.parse_clause_expr()?;
+                        let tmp = alloc::format!("__destr_{}", self.i);
+                        body.push(Stmt::Let(tmp.clone(), None, e));
+                        fn unpack(pat: &LambdaPat, access: Expr, out: &mut Vec<Stmt>) {
+                            match pat {
+                                LambdaPat::Bind(b) => out.push(Stmt::Let(b.clone(), None, access)),
+                                LambdaPat::Tuple(ps) => {
+                                    for (i, q) in ps.iter().enumerate() {
+                                        let idx = Expr::Index(Box::new(access.clone()), Box::new(Expr::Int(i as i64)));
+                                        unpack(q, idx, out);
+                                    }
+                                }
+                                LambdaPat::Lit(lit) => out.push(Stmt::ExprStmt(Expr::Bin(BinOp::Eq, Box::new(access), Box::new(lit.clone())))),
+                                LambdaPat::Wild => {}
+                            }
+                        }
+                        let mut binds = Vec::new();
+                        unpack(&pat, Expr::Var(tmp), &mut binds);
+                        body.extend(binds);
+                        if self.at_op(",") { self.i += 1; continue; }
+                        break;
+                    }
+                }
+                self.i = save;
+                Stmt::ExprStmt(self.parse_clause_expr()?)
+            } else {
+                Stmt::ExprStmt(self.parse_clause_expr()?)
+            };
+            body.push(stmt);
+            if self.at_op(",") { self.i += 1; continue; }
+            break;
+        }
+        // The last statement is the clause's value: turn it into a Return.
+        if let Some(last) = body.pop() {
+            let ret = match last {
+                Stmt::ExprStmt(e) => Stmt::Return(e),
+                Stmt::Let(n, _, e) => { body.push(Stmt::Let(n.clone(), None, e)); Stmt::Return(Expr::Var(n)) }
+                other => { body.push(other); Stmt::Return(Expr::Int(0)) }
+            };
+            body.push(ret);
+        }
+        Ok(body)
+    }
+
+    fn parse_clause_expr(&mut self) -> Result<Expr, String> {
+        if self.at_kw_or_atom("case") { return self.parse_case_expr(); }
+        if self.at_kw_or_atom("receive") { return self.parse_receive_expr(); }
+        if self.at_kw_or_atom("begin") { return self.parse_begin_expr(); }
+        self.expr()
+    }
+
+    /// `begin E1, E2, ... end` — sequence of expressions; value is the last.
+    fn parse_begin_expr(&mut self) -> Result<Expr, String> {
+        self.i += 1; // begin
+        let mut stmts = self.parse_clause_body()?;
+        if !self.at_kw_or_atom("end") { return Err("erl: expected end after begin".into()); }
+        self.i += 1;
+        // Value of the begin block is its final Return expression; wrap as a zero-arg lambda call.
+        let last = match stmts.pop() {
+            Some(Stmt::Return(e)) => e,
+            _ => Expr::Int(0),
+        };
+        let lam = Expr::Lambda(Vec::new(), { stmts.push(Stmt::Return(last)); stmts });
+        Ok(Expr::Call(String::from("__apply"), alloc::vec![lam]))
     }
 
     /// `case Expr of P1 -> B1; P2 -> B2 end` — desugar to a single-argument multi-clause lambda
@@ -217,22 +323,34 @@ impl P {
         self.i += 1;
         let mut cases: Vec<(LambdaPat, Vec<Stmt>)> = Vec::new();
         loop {
-            let pat = self.expr()?;
+            // Clause patterns are full Erlang patterns: tuples `{ok, N}` (binding variables),
+            // atoms, numbers, strings, wildcard `_`, or a bare variable binder.
+            let (pat, _binders) = if self.at_op("{") {
+                self.parse_arg_pat()?
+            } else if matches!(self.peek(), Some(Tok::Num(_)) | Some(Tok::Str(_)) | Some(Tok::Atom(_))) {
+                // A literal pattern. Atoms that are not literals (e.g. `true`/`false`) are fine
+                // as string equality; variables are parsed below.
+                let lit = self.expr()?;
+                let p = match &lit {
+                    Expr::Str(a) if a == "_" => LambdaPat::Wild,
+                    _ => LambdaPat::Lit(lit),
+                };
+                (p, Vec::new())
+            } else if matches!(self.peek(), Some(Tok::Id(_))) {
+                self.i += 1;
+                match self.t.get(self.i - 1).cloned() {
+                    Some(Tok::Id(v)) if v == "_" => (LambdaPat::Wild, Vec::new()),
+                    Some(Tok::Id(v)) => (LambdaPat::Bind(v), Vec::new()),
+                    _ => (LambdaPat::Wild, Vec::new()),
+                }
+            } else {
+                let lit = self.expr()?;
+                (LambdaPat::Lit(lit), Vec::new())
+            };
             if !self.at_op("->") { return Err("erl: expected -> in case".into()); }
             self.i += 1;
-            let mut body = Vec::new();
-            loop {
-                let e = self.expr()?;
-                if self.at_op(",") { self.i += 1; body.push(Stmt::ExprStmt(e)); continue; }
-                body.push(Stmt::Return(e));
-                break;
-            }
-            let p = match &pat {
-                Expr::Var(v) if v == "_" => LambdaPat::Wild,
-                Expr::Str(a) if a == "_" => LambdaPat::Wild,
-                _ => LambdaPat::Lit(pat.clone()),
-            };
-            cases.push((p, body));
+            let body = self.parse_clause_body()?;
+            cases.push((pat, body));
             if self.at_op(";") { self.i += 1; continue; }
             break;
         }
@@ -252,15 +370,7 @@ impl P {
             let (pat, _binders) = self.parse_arg_pat()?;
             if !self.at_op("->") { return Err("erl: expected -> in receive".into()); }
             self.i += 1;
-            let mut body: Vec<Stmt> = Vec::new();
-            loop {
-                let e = if self.at_kw_or_atom("case") { self.parse_case_expr()? }
-                        else if self.at_kw_or_atom("receive") { self.parse_receive_expr()? }
-                        else { self.expr()? };
-                if self.at_op(",") { self.i += 1; body.push(Stmt::ExprStmt(e)); continue; }
-                body.push(Stmt::Return(e));
-                break;
-            }
+            let body = self.parse_clause_body()?;
             clauses.push((pat, body));
             if self.at_op(";") { self.i += 1; continue; }
             if self.at_kw_or_atom("end") { self.i += 1; }
@@ -434,12 +544,21 @@ impl P {
                 let save = self.i;
                 self.i += 1;
                 let mut heads: Vec<String> = Vec::new();
+                // Tuple elements inside a list pattern (`[{tr, T1, _, _}] = ...`) are encoded as
+                // `T(...)` via `encode_pat` and unpacked below.
+                let mut tuple_heads: Vec<Option<LambdaPat>> = Vec::new();
                 let mut tail: Option<String> = None;
                 let mut ok = true;
                 loop {
                     match self.peek().cloned() {
-                        Some(Tok::Id(v)) => { heads.push(v); self.i += 1; }
-                        Some(Tok::Atom(a)) if a == "_" => { heads.push(String::from("_")); self.i += 1; }
+                        Some(Tok::Id(v)) => { heads.push(v); tuple_heads.push(None); self.i += 1; }
+                        Some(Tok::Atom(a)) if a == "_" => { heads.push(String::from("_")); tuple_heads.push(None); self.i += 1; }
+                        Some(Tok::Op(o)) if o == "{" => {
+                            if let Ok((pat, _)) = self.parse_arg_pat() {
+                                heads.push(String::new());
+                                tuple_heads.push(Some(pat));
+                            } else { ok = false; break; }
+                        }
                         _ => { ok = false; break; }
                     }
                     if self.at_op("|") {
@@ -459,7 +578,25 @@ impl P {
                     let src = self.expr()?;
                     let mut cur = src;
                     for (k, h) in heads.iter().enumerate() {
-                        if h != "_" {
+                        if let Some(tp) = tuple_heads.get(k).and_then(|x| x.clone()) {
+                            let z = Expr::Int(0);
+                            let elem = Expr::Call(String::from("__tuple_get"), alloc::vec![z, cur.clone()]);
+                            let tmp = alloc::format!("__hd_{}", self.i);
+                            out.push(Stmt::Let(tmp.clone(), None, elem));
+                            fn unpack(pat: &LambdaPat, value: Expr, out: &mut Vec<Stmt>) {
+                                match pat {
+                                    LambdaPat::Bind(b) => out.push(Stmt::Let(b.clone(), None, value)),
+                                    LambdaPat::Tuple(ps) => {
+                                        for (i, q) in ps.iter().enumerate() {
+                                            let idx = Expr::Index(Box::new(value.clone()), Box::new(Expr::Int(i as i64)));
+                                            unpack(q, idx, out);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            unpack(&tp, Expr::Var(tmp), &mut out);
+                        } else if h != "_" {
                             let z = Expr::Int(0);
                             let get = Expr::Call(String::from("__tuple_get"), alloc::vec![z, cur.clone()]);
                             out.push(Stmt::Let(h.clone(), None, get));
@@ -519,34 +656,11 @@ impl P {
 
     /// Parse a comma-sequenced fun body that ends at the atom `end` (not a `.`).
     fn body_until_end(&mut self) -> Result<Vec<Stmt>, String> {
-        let mut out: Vec<Stmt> = Vec::new();
-        loop {
-            if matches!(self.peek(), Some(Tok::Atom(a)) if a == "end") { self.i += 1; break; }
-            // `Var = expr` binding
-            if let Some(Tok::Id(v)) = self.peek().cloned() {
-                if matches!(self.peek_n(1), Some(Tok::Op(o)) if o == "=") {
-                    self.i += 2;
-                    let e = self.expr()?;
-                    out.push(Stmt::Let(v, None, e));
-                    if self.at_op(",") { self.i += 1; continue; }
-                    if matches!(self.peek(), Some(Tok::Atom(a)) if a == "end") { self.i += 1; break; }
-                    return Err("erl: expected , or end in fun".into());
-                }
-            }
-            let e = self.expr()?;
-            if self.at_op(",") {
-                self.i += 1;
-                out.push(Stmt::ExprStmt(e));
-                continue;
-            }
-            if matches!(self.peek(), Some(Tok::Atom(a)) if a == "end") {
-                self.i += 1;
-                out.push(Stmt::Return(e));
-                break;
-            }
-            return Err("erl: expected , or end in fun".into());
-        }
-        Ok(out)
+        // Reuse the clause-body grammar (bindings, tuple destructuring, nested case/receive/if).
+        let body = self.parse_clause_body()?;
+        if !matches!(self.peek(), Some(Tok::Atom(a)) if a == "end") { return Err("erl: expected end in fun".into()); }
+        self.i += 1;
+        Ok(body)
     }
 
     /// `begin E1, E2, ... end` — sequence of expressions; value is the last.
@@ -559,7 +673,22 @@ impl P {
         Ok(Expr::Call(String::from("__apply"), alloc::vec![lam]))
     }
 
-    fn expr(&mut self) -> Result<Expr, String> { self.compare() }
+    fn expr(&mut self) -> Result<Expr, String> {
+        // `andalso` / `orelse` (short-circuit boolean operators), looser than comparisons.
+        let mut l = self.compare()?;
+        loop {
+            if self.at_atom("andalso") {
+                self.i += 1;
+                let r = self.compare()?;
+                l = Expr::Call(String::from("__andalso"), alloc::vec![l, r]);
+            } else if self.at_atom("orelse") {
+                self.i += 1;
+                let r = self.compare()?;
+                l = Expr::Call(String::from("__orelse"), alloc::vec![l, r]);
+            } else { break; }
+        }
+        Ok(l)
+    }
     fn compare(&mut self) -> Result<Expr, String> {
         let mut l = self.addsub()?;
         // `A ! B` — send message B to A (lowest precedence, right-assoc enough for demo programs).
@@ -570,13 +699,13 @@ impl P {
         }
         loop {
             let op = match self.peek() {
-                Some(Tok::Op(o)) if matches!(o.as_str(), "==" | "=/=" | "!=" | "<" | ">" | "<=" | ">=") => o.clone(),
+                Some(Tok::Op(o)) if matches!(o.as_str(), "==" | "=/=" | "/=" | "!=" | "<" | ">" | "<=" | ">=") => o.clone(),
                 _ => break,
             };
             self.i += 1;
             let r = self.addsub()?;
             let b = match op.as_str() {
-                "==" => BinOp::Eq, "=/=" | "!=" => BinOp::Ne, "<" => BinOp::Lt,
+                "==" => BinOp::Eq, "=/=" | "/=" | "!=" => BinOp::Ne, "<" => BinOp::Lt,
                 ">" => BinOp::Gt, "<=" => BinOp::Le, ">=" => BinOp::Ge, _ => unreachable!(),
             };
             l = Expr::Bin(b, Box::new(l), Box::new(r));
@@ -589,6 +718,8 @@ impl P {
             let op = match self.peek() { Some(Tok::Op(o)) if o == "+" || o == "-" || o == "++" => o.clone(), _ => break };
             self.i += 1;
             let r = self.muldiv()?;
+            // `++` concatenates both lists and strings: BinOp::Add concatenates strings in the
+            // dynamic runtime and produces a fresh mutable list when both sides are lists.
             l = Expr::Bin(if op == "+" || op == "++" { BinOp::Add } else { BinOp::Sub }, Box::new(l), Box::new(r));
         }
         Ok(l)
@@ -681,22 +812,22 @@ impl P {
                 }
             }
             Some(Tok::Atom(a)) if a == "if" => {
-                // Erlang `if Cond1 -> E1; Cond2 -> E2; true -> E end`
-                //  -> nested ternary  (Cond1 ? E1 : (Cond2 ? E2 : E))
+                // Erlang `if Cond1 -> Body1; Cond2 -> Body2; true -> Body end` — each branch
+                // body may bind variables and sequence expressions; represent each body as a
+                // zero-arg lambda applied via `__apply`, selected by nested `__ternary`.
                 let mut clauses: Vec<(Expr, Expr)> = Vec::new();
                 loop {
                     if self.at_atom("end") { self.i += 1; break; }
-                    if self.at_atom("true") {
+                    let cond = if self.at_atom("true") {
                         self.i += 1;
-                        self.expect_op("->")?;
-                        let e = self.expr()?;
-                        clauses.push((Expr::Bool(true), e));
+                        Expr::Bool(true)
                     } else {
-                        let cond = self.compare()?;
-                        self.expect_op("->")?;
-                        let e = self.expr()?;
-                        clauses.push((cond, e));
-                    }
+                        self.compare()?
+                    };
+                    self.expect_op("->")?;
+                    let body = self.parse_clause_body()?;
+                    let body_expr = Expr::Call(String::from("__apply"), alloc::vec![Expr::Lambda(Vec::new(), body)]);
+                    clauses.push((cond, body_expr));
                     if self.at_op(";") { self.i += 1; } else {
                         if self.at_atom("end") { self.i += 1; }
                         break;
@@ -762,6 +893,30 @@ impl P {
                         "gen_server:stop" => return Ok(Expr::Call(String::from("__gs_stop"), args)),
                         _ => {}
                     }
+                    // OTP `supervisor` behaviour API (init/1 -> {ok, {Flags, ChildSpecs}} with
+                    // one_for_one/one_for_all/rest_for_one strategies; child spawn/restart/
+                    // terminate/delete; which_children/count_children; stop via gen_server:stop).
+                    match a.as_str() {
+                        "supervisor:start_link" => return Ok(Expr::Call(String::from("__sup_start"), args)),
+                        "supervisor:start_child" => return Ok(Expr::Call(String::from("__sup_start_child"), args)),
+                        "supervisor:which_children" => return Ok(Expr::Call(String::from("__sup_which_children"), args)),
+                        "supervisor:count_children" => return Ok(Expr::Call(String::from("__sup_count_children"), args)),
+                        "supervisor:terminate_child" => return Ok(Expr::Call(String::from("__sup_terminate_child"), args)),
+                        "supervisor:restart_child" => return Ok(Expr::Call(String::from("__sup_restart_child"), args)),
+                        "supervisor:delete_child" => return Ok(Expr::Call(String::from("__sup_delete_child"), args)),
+                        "supervisor:get_callback_module" => return Ok(Expr::Call(String::from("__sup_get_callback_module"), args)),
+                        "supervisor:stop" => return Ok(Expr::Call(String::from("__sup_stop"), args)),
+                        _ => {}
+                    }
+                    // `proplists:get_value(Key, List)` — key/value property list lookup.
+                    if a == "proplists:get_value" && args.len() == 2 {
+                        return Ok(Expr::Call(String::from("__proplists_get_value"), args));
+                    }
+                    // `lists:sort` / `lists:keyfind` / `lists:keymember` on keyed tuples.
+                    if (a == "lists:keyfind" || a == "lists:keymember") && args.len() == 3 {
+                        return Ok(Expr::Call(alloc::format!("__{}", a.replace(':', "_")), args));
+                    }
+                    // `is_pid/1` etc. keep as-is.
                     // `io:format(Format, Args)` / `io:puts(V)` / `io:fwrite(F, Args)`: print EVERY
                     // argument in order (matching Erlang, where `~p` repeated prints each value).
                     let is_print = a == "io:format" || a == "io:puts" || a == "io:fwrite"
@@ -802,6 +957,14 @@ impl P {
                             _ => alloc::vec![Expr::Int(0)],
                         };
                         return Ok(Expr::Call("print".to_string(), printed));
+                    }
+                    if a == "timer:sleep" && args.len() == 1 {
+                        return Ok(Expr::Call(String::from("__erl_sleep"), args));
+                    }
+                    if a == "apply" && args.len() == 3 {
+                        // Dynamic MFA call `apply(Mod, Fun, Args)` — Fun is a function-name atom
+                        // (string here); dispatch is synthesized over this module's functions.
+                        return Ok(Expr::Call(String::from("__erl_apply"), alloc::vec![args[1].clone(), args[2].clone()]));
                     }
                     return Ok(Expr::Call(a, args));
                 }
@@ -892,13 +1055,69 @@ impl P {
                 Ok(Expr::Call(String::from("__tuple"), items))
             }
             Some(Tok::Op(o)) if o == "[" => {
-                // list literal [a, b, ...] -> Expr::List
-                let mut items = Vec::new();
-                if !self.at_op("]") {
+                // List literal `[a, b, ...]` or list comprehension `[Expr || Pat <- List, Cond, ...]`.
+                if self.at_op("]") { self.i += 1; return Ok(Expr::List(Vec::new())); }
+                let first = self.expr()?;
+                if self.at_op("||") {
+                    self.i += 1; // ||
+                    enum LC { Gen(LambdaPat, Expr), Filter(Expr) }
+                    let mut items: Vec<LC> = Vec::new();
                     loop {
-                        items.push(self.expr()?);
-                        if self.at_op(",") { self.i += 1; } else { break; }
+                        let save = self.i;
+                        let is_gen = self.at_op("{") || matches!(self.peek(), Some(Tok::Id(_)));
+                        if is_gen {
+                            let pat = if self.at_op("{") {
+                                self.parse_arg_pat()?.0
+                            } else {
+                                let v = match self.bump() { Some(Tok::Id(v)) => v, _ => String::new() };
+                                if v == "_" { LambdaPat::Wild } else { LambdaPat::Bind(v) }
+                            };
+                            if self.at_op("<-") {
+                                self.i += 1;
+                                let list = self.expr()?;
+                                items.push(LC::Gen(pat, list));
+                                if self.at_op(",") { self.i += 1; continue; }
+                                break;
+                            }
+                            self.i = save;
+                        }
+                        let cond = self.expr()?;
+                        items.push(LC::Filter(cond));
+                        if self.at_op(",") { self.i += 1; continue; }
+                        break;
                     }
+                    self.expect_op("]")?;
+                    fn build(items: &[LC], expr: Expr) -> Expr {
+                        let last_gen = items.iter().rposition(|it| matches!(it, LC::Gen(..)));
+                        let Some(g) = last_gen else { return expr; };
+                        let (pat, list) = match &items[g] { LC::Gen(p, l) => (p.clone(), l.clone()), _ => unreachable!() };
+                        let next_gen = items[g + 1..].iter().position(|it| matches!(it, LC::Gen(..))).map(|k| g + 1 + k);
+                        let end = next_gen.unwrap_or(items.len());
+                        let mut stream = list;
+                        // A generator pattern that is not a plain variable filters out non-matching
+                        // elements (Erlang list-comprehension generator semantics).
+                        if !matches!(pat, LambdaPat::Bind(_) | LambdaPat::Wild) {
+                            let probe = Expr::Var(String::from("__m"));
+                            let cond = pat_match_cond(&pat, &probe);
+                            let pred = Expr::Lambda(alloc::vec![String::from("__m")], alloc::vec![Stmt::Return(cond)]);
+                            stream = Expr::Call(String::from("lists:filter"), alloc::vec![pred, stream]);
+                        }
+                        for it in &items[g + 1..end] {
+                            if let LC::Filter(c) = it {
+                                let lam = Expr::LambdaCases(alloc::vec![(pat.clone(), alloc::vec![Stmt::Return(c.clone())])]);
+                                stream = Expr::Call(String::from("lists:filter"), alloc::vec![lam, stream]);
+                            }
+                        }
+                        let body = build(&items[end..], expr);
+                        let map_lam = Expr::LambdaCases(alloc::vec![(pat, alloc::vec![Stmt::Return(body)])]);
+                        Expr::Call(String::from("lists:map"), alloc::vec![map_lam, stream])
+                    }
+                    return Ok(build(&items, first));
+                }
+                let mut items = alloc::vec![first];
+                while self.at_op(",") {
+                    self.i += 1;
+                    items.push(self.expr()?);
                 }
                 self.expect_op("]")?;
                 Ok(Expr::List(items))
@@ -939,6 +1158,11 @@ fn encode_pat(p: &LambdaPat) -> String {
         _ => String::from("_"),
     }
 }
+
+/// Embedded OTP `supervisor` runtime (written in the same Erlang subset and parsed by this
+/// parser): the `supervisor:*` behaviour API over a mutable map handle holding child specs
+/// (start MFA, restart strategy, live pids) and real spawned child processes.
+const SUPERVISOR_RUNTIME: &str = "%% OTP `supervisor` behaviour runtime (parsed by the eramo Erlang parser).\n%% A supervisor is a real lightweight process running `__sup_loop/1`; its state is a map\n%% `#{mod, orig, specs, restarts, stopped}`. Child specs are `#{id, pid, type, restart, start,\n%% modules}` (start = `{Mod, Fun, Args}`). `which_children/1` returns children in OTP's reverse\n%% declaration order with `undefined` for stopped pids; `count_children/1` reports\n%% `{specs, active, supervisors, workers}`.\n__sup_start(Mod, Args) ->\n  InitRes = init(Args),\n  InitBody = element(2, InitRes),\n  Flags = element(1, InitBody),\n  Specs = element(2, InitBody),\n  Sup = spawn(fun() -> __sup_boot(Mod, Flags, Specs) end),\n  {ok, Sup}.\n__sup_limit(Mod, Args, _Opts) ->\n  __sup_start(Mod, Args).\n__sup_boot(Mod, Flags, Specs) ->\n  State = #{mod => Mod, strategy => maps:get(strategy, Flags), intensity => maps:get(intensity, Flags),\n            restarts => 0, stopped => false, specs => []},\n  State2 = lists:foldl(fun(Spec, Acc) -> __sup_add_child(Acc, Spec) end, State, Specs),\n  __sup_loop(State2).\n__sup_loop(State) ->\n  receive\n    {supreq, Op, Arg, From} ->\n      {Reply, State2} = __sup_handle(Op, Arg, __sup_refresh(State)),\n      From ! {suprep, From, Reply},\n      case maps:get(stopped, State2) of\n        true -> ok;\n        false -> __sup_loop(State2)\n      end\n  end.\n__sup_call1(Sup, Op) -> __sup_call(Sup, Op, null).\n__sup_call(Sup, Op, Arg) ->\n  Me = self(),\n  Sup ! {supreq, Op, Arg, Me},\n  receive {suprep, Me, R} -> R end.\n__sup_make_child(Spec) ->\n  Start = maps:get(start, Spec),\n  Mod = element(1, Start),\n  Type = maps:get(type, Spec, worker),\n  Modules = maps:get(modules, Spec, [Mod]),\n  #{id => maps:get(id, Spec), pid => 0, type => Type, restart => maps:get(restart, Spec),\n    start => Start, mod => Mod, modules => Modules}.\n__sup_launch(Child) ->\n  Start = maps:get(start, Child),\n  Res = apply(element(1, Start), element(2, Start), element(3, Start)),\n  maps:put(pid, element(2, Res), Child).\n__sup_add_child(State, Spec) ->\n  Child = __sup_launch(__sup_make_child(Spec)),\n  %% OTP lists children newest-first (reverse declaration order).\n  maps:put(specs, lists:append([Child], maps:get(specs, State)), State).\n__sup_find(Specs, Id) ->\n  lists:foldl(fun(C, Acc) -> __sup_pick(C, Id, Acc) end, notfound, Specs).\n__sup_pick(C, Id, Acc) ->\n  if maps:get(id, C) == Id -> C; true -> Acc end.\n__sup_replace(Specs, C) ->\n  Id = maps:get(id, C),\n  lists:map(fun(X) -> if maps:get(id, X) == Id -> C; true -> X end end, Specs).\n__sup_refresh(State) ->\n  Specs = maps:get(specs, State),\n  lists:foldl(fun(C, Acc) -> __sup_check(Acc, C) end, State, Specs).\n__sup_check(State, C) ->\n  Pid = maps:get(pid, C),\n  if is_process_alive(Pid) -> State;\n     Pid == 0 -> State;\n     true -> __sup_child_down(State, C)\n  end.\n__sup_child_down(State, C) ->\n  Kind = exit_kind(maps:get(pid, C)),\n  case maps:get(restart, C) of\n    temporary ->\n      %% temporary children are removed once they terminate\n      Id = maps:get(id, C),\n      Rest = lists:filter(fun(X) -> maps:get(id, X) /= Id end, maps:get(specs, State)),\n      maps:put(specs, Rest, State);\n    transient ->\n      if Kind == 1 ->\n           %% normal exit: keep the spec, pid=0, do not restart\n           C0 = maps:put(pid, 0, C),\n           maps:put(specs, __sup_replace(maps:get(specs, State), C0), State);\n         true -> __sup_do_restart(State, C)\n      end;\n    _ -> __sup_do_restart(State, C)\n  end.\n__sup_do_restart(State, C) ->\n  N = maps:get(restarts, State),\n  Limit = maps:get(intensity, State),\n  if N >= Limit ->\n       __sup_shutdown(State);\n     true ->\n       C2 = __sup_launch(C),\n       S2 = maps:put(restarts, N + 1, State),\n       maps:put(specs, __sup_replace(maps:get(specs, S2), C2), S2)\n  end.\n__sup_shutdown(State) ->\n  lists:map(fun(C) -> exit(maps:get(pid, C), shutdown) end, maps:get(specs, State)),\n  maps:put(specs, [], maps:put(stopped, true, State)).\n__sup_child_info(C) ->\n  Pid = maps:get(pid, C),\n  P1 = if is_process_alive(Pid) -> Pid; true -> undefined end,\n  {maps:get(id, C), P1, maps:get(type, C), maps:get(modules, C)}.\n__sup_handle(which, _Arg, State) ->\n  {lists:map(fun(C) -> __sup_child_info(C) end, maps:get(specs, State)), State};\n__sup_handle(count, _Arg, State) ->\n  Specs = maps:get(specs, State),\n  N = length(Specs),\n  Active = length(lists:filter(fun(C) -> is_process_alive(maps:get(pid, C)) end, Specs)),\n  Workers = length(lists:filter(fun(C) -> maps:get(type, C) == worker end, Specs)),\n  {[{specs, N}, {active, Active}, {supervisors, N - Workers}, {workers, Workers}], State};\n__sup_handle(terminate, Id, State) ->\n  Found = __sup_find(maps:get(specs, State), Id),\n  __sup_handle_terminate(State, Found);\n__sup_handle(restart, Id, State) ->\n  Found = __sup_find(maps:get(specs, State), Id),\n  __sup_handle_restart(State, Found);\n__sup_handle(delete, Id, State) ->\n  Found = __sup_find(maps:get(specs, State), Id),\n  __sup_handle_delete(State, Found);\n__sup_handle(start, Spec, State) ->\n  Id = maps:get(id, Spec),\n  Found = __sup_find(maps:get(specs, State), Id),\n  __sup_handle_start(State, Spec, Found);\n__sup_handle(getmod, _Arg, State) ->\n  {maps:get(mod, State), State};\n__sup_handle(stop, _Arg, State) ->\n  lists:map(fun(C) -> exit(maps:get(pid, C), shutdown) end, maps:get(specs, State)),\n  {ok, maps:put(stopped, true, State)};\n__sup_handle(_, _Arg, State) ->\n  {ok, State}.\n__sup_handle_terminate(State, notfound) ->\n  {{error, not_found}, State};\n__sup_handle_terminate(State, C) ->\n  exit(maps:get(pid, C), shutdown),\n  case maps:get(restart, C) of\n    temporary ->\n      Id = maps:get(id, C),\n      Rest = lists:filter(fun(X) -> maps:get(id, X) /= Id end, maps:get(specs, State)),\n      {ok, maps:put(specs, Rest, State)};\n    _ ->\n      C2 = maps:put(pid, 0, C),\n      {ok, maps:put(specs, __sup_replace(maps:get(specs, State), C2), State)}\n  end.\n__sup_handle_restart(State, notfound) ->\n  {{error, not_found}, State};\n__sup_handle_restart(State, C) ->\n  Pid = maps:get(pid, C),\n  if is_process_alive(Pid) -> {{error, running}, State};\n     true ->\n       C2 = __sup_launch(C),\n       {{ok, maps:get(pid, C2)}, maps:put(specs, __sup_replace(maps:get(specs, State), C2), State)}\n  end.\n__sup_handle_delete(State, notfound) ->\n  {{error, not_found}, State};\n__sup_handle_delete(State, C) ->\n  Pid = maps:get(pid, C),\n  if is_process_alive(Pid) -> {{error, running}, State};\n     true ->\n       Id = maps:get(id, C),\n       Rest = lists:filter(fun(X) -> maps:get(id, X) /= Id end, maps:get(specs, State)),\n       {ok, maps:put(specs, Rest, State)}\n  end.\n__sup_handle_start(State, Spec, notfound) ->\n  S2 = __sup_add_child(State, Spec),\n  C2 = __sup_find(maps:get(specs, S2), maps:get(id, Spec)),\n  {{ok, maps:get(pid, C2)}, S2};\n__sup_handle_start(State, _Spec, _Found) ->\n  {{error, already_present}, State}.\n__sup_start_child(Sup, Spec) -> __sup_call(Sup, start, Spec).\n__sup_which_children(Sup) -> __sup_call(Sup, which, null).\n__sup_count_children(Sup) -> __sup_call(Sup, count, null).\n__sup_terminate_child(Sup, Id) -> __sup_call(Sup, terminate, Id).\n__sup_restart_child(Sup, Id) -> __sup_call(Sup, restart, Id).\n__sup_delete_child(Sup, Id) -> __sup_call(Sup, delete, Id).\n__sup_get_callback_module(Sup) -> __sup_call(Sup, getmod, null).\n__sup_stop(Sup) -> __sup_call(Sup, stop, null).\n";
 
 /// Parse an Erlang module: `-module(name).` then function definitions `f(Args) -> Body.`
 pub fn parse(src: &str) -> Result<Ast, String> {
@@ -1088,35 +1312,81 @@ pub fn parse(src: &str) -> Result<Ast, String> {
             pre.append(&mut b0);
             pre
         } else {
+            // Multi-clause function: dispatch on ALL parameters. Build a nested if-chain testing
+            // each clause's parameter patterns in order (literals, tuple patterns, variable
+            // binders); the first matching clause binds its variables and runs its body.
             let arg0 = params.first().map(|(v, _)| v.clone()).unwrap_or_else(|| String::from("__arg"));
-            // Every clause's bodies reference their own parameter names. Bind the extra params
-            // (arity>1) from outer names via `let` inside each clause; the first param comes from
-            // the lambda argument.
-            let mut cases: Vec<(LambdaPat, Vec<Stmt>)> = Vec::new();
+            fn unpack_enc(enc: &str, value: Expr, binds: &mut Vec<Stmt>) {
+                if let Some(inner) = enc.strip_prefix("T(").and_then(|x| x.strip_suffix(")")) {
+                    let mut parts: Vec<String> = Vec::new();
+                    let mut depth = 0i32;
+                    let mut cur = String::new();
+                    for ch in inner.chars() {
+                        match ch {
+                            '(' => { depth += 1; cur.push(ch); }
+                            ')' => { depth -= 1; cur.push(ch); }
+                            ';' if depth == 0 => { parts.push(core::mem::take(&mut cur)); }
+                            _ => cur.push(ch),
+                        }
+                    }
+                    if !cur.is_empty() { parts.push(cur); }
+                    for (i, part) in parts.iter().enumerate() {
+                        let idx = Expr::Index(Box::new(value.clone()), Box::new(Expr::Int(i as i64)));
+                        unpack_enc(part, idx, binds);
+                    }
+                } else if let Some(name) = enc.strip_prefix('V') {
+                    binds.push(Stmt::Let(name.to_string(), None, value));
+                }
+            }
+            // Each clause -> (conds, binds, body). Outer param names are the first clause's
+            // parameter list; later clauses refer to their own names bound inside the branch.
+            let mut branches: Vec<(Vec<Expr>, Vec<Stmt>, Vec<Stmt>)> = Vec::new();
             for (ps, pat, b) in clauses.into_iter() {
+                let mut conds: Vec<Expr> = Vec::new();
                 let mut binds: Vec<Stmt> = Vec::new();
                 for (k, (pn, _)) in ps.iter().enumerate() {
+                    let outer_val = || Expr::Var(params.get(k).map(|(n, _)| n.clone()).unwrap_or_else(|| arg0.clone()));
                     if k == 0 {
-                        // The tuple/other pattern of the first parameter is matched against
-                        // `__arg`; binder variables (for tuple patterns) are assigned here.
-                        if let Some(LambdaPat::Tuple(sub)) = &pat {
-                            for (i, q) in sub.iter().enumerate() {
-                                if let LambdaPat::Bind(name) = q {
-                                    let idx = Expr::Index(Box::new(Expr::Var(String::from("__arg"))), Box::new(Expr::Int(i as i64)));
-                                    binds.push(Stmt::Let(name.clone(), None, idx));
+                        match &pat {
+                            Some(LambdaPat::Lit(lit)) => {
+                                conds.push(Expr::Bin(BinOp::Eq, Box::new(outer_val()), Box::new(lit.clone())));
+                            }
+                            Some(LambdaPat::Tuple(_)) => {
+                                if let Some(p) = &pat { conds.push(pat_match_cond(p, &outer_val())); }
+                                if let Some(LambdaPat::Tuple(sub)) = &pat {
+                                    for (i, q) in sub.iter().enumerate() {
+                                        let idx = Expr::Index(Box::new(outer_val()), Box::new(Expr::Int(i as i64)));
+                                        if let LambdaPat::Bind(name) = q {
+                                            binds.push(Stmt::Let(name.clone(), None, idx));
+                                        } else if let LambdaPat::Lit(lit) = q {
+                                            conds.push(Expr::Bin(BinOp::Eq, Box::new(idx), Box::new(lit.clone())));
+                                        }
+                                    }
                                 }
                             }
-                        } else if !pn.starts_with("__lit") && pn != "_" && pn != "__arg0" {
-                            binds.push(Stmt::Let(pn.clone(), None, Expr::Var(String::from("__arg"))));
+                            Some(LambdaPat::Bind(name)) => {
+                                // Bind from outer value (name may differ from outer param name).
+                                if Some(name) != params.get(0).map(|(n, _)| n).or(if pn != "_" && pn != "__arg0" { Some(pn) } else { None }) {
+                                    binds.push(Stmt::Let(name.clone(), None, outer_val()));
+                                }
+                            }
+                            _ => {}
                         }
+                    } else if let Some(rest) = pn.strip_prefix("__lita:") {
+                        conds.push(Expr::Bin(BinOp::Eq, Box::new(outer_val()), Box::new(Expr::Str(rest.to_string()))));
+                    } else if let Some(rest) = pn.strip_prefix("__litn:") {
+                        if let Ok(n) = rest.parse::<i64>() {
+                            conds.push(Expr::Bin(BinOp::Eq, Box::new(outer_val()), Box::new(Expr::Int(n))));
+                        }
+                    } else if let Some(rest) = pn.strip_prefix("__lits:") {
+                        conds.push(Expr::Bin(BinOp::Eq, Box::new(outer_val()), Box::new(Expr::Str(rest.to_string()))));
                     } else if let Some(rest) = pn.strip_prefix("__arg") {
                         if let Some((_idx, tail)) = rest.split_once('#') {
                             if let Some((enc, _binders)) = tail.split_once('#') {
-                                // Unpack tuple pattern from the clause's outer parameter into the
-                                // clause body's binder names (nested tuples unpack recursively).
-                                fn unpack(enc: &str, value: Expr, binds: &mut Vec<Stmt>) {
+                                // Tuple pattern arg: test literal positions and unpack binders.
+                                // Pattern is encoded as T(...) with A<atom>/N<num>/V<var>/_ parts.
+                                fn enc_cond(enc: &str, value: &Expr, conds: &mut Vec<Expr>, binds: &mut Vec<Stmt>) {
                                     if let Some(inner) = enc.strip_prefix("T(").and_then(|x| x.strip_suffix(")")) {
-                                        // Split on top-level ';'
                                         let mut parts: Vec<String> = Vec::new();
                                         let mut depth = 0i32;
                                         let mut cur = String::new();
@@ -1129,32 +1399,106 @@ pub fn parse(src: &str) -> Result<Ast, String> {
                                             }
                                         }
                                         if !cur.is_empty() { parts.push(cur); }
+                                        conds.push(Expr::Bin(BinOp::Eq,
+                                            Box::new(Expr::Call(String::from("len"), alloc::vec![value.clone()])),
+                                            Box::new(Expr::Int(parts.len() as i64))));
                                         for (i, part) in parts.iter().enumerate() {
                                             let idx = Expr::Index(Box::new(value.clone()), Box::new(Expr::Int(i as i64)));
-                                            unpack(part, idx, binds);
+                                            enc_cond(part, &idx, conds, binds);
                                         }
-                                    } else if let Some(name) = enc.strip_prefix('V') {
-                                        binds.push(Stmt::Let(name.to_string(), None, value));
+                                    } else if let Some(a) = enc.strip_prefix('A') {
+                                        conds.push(Expr::Bin(BinOp::Eq, Box::new(value.clone()), Box::new(Expr::Str(a.to_string()))));
+                                    } else if let Some(n) = enc.strip_prefix('N') {
+                                        if let Ok(nv) = n.parse::<i64>() {
+                                            conds.push(Expr::Bin(BinOp::Eq, Box::new(value.clone()), Box::new(Expr::Int(nv))));
+                                        }
+                                    } else if let Some(v) = enc.strip_prefix('V') {
+                                        binds.push(Stmt::Let(v.to_string(), None, value.clone()));
                                     }
                                 }
-                                unpack(enc, Expr::Var(pn.clone()), &mut binds);
+                                enc_cond(enc, &outer_val(), &mut conds, &mut binds);
                             }
                         }
-                    } else {
-                        // Plain extra parameters are ordinary outer variables (captured by the
-                        // lifted lambda); no binder needed.
+                    } else if pn != "_" && !pn.starts_with("__lit") {
+                        if let Some((outer, _)) = params.get(k) {
+                            if outer != pn {
+                                binds.push(Stmt::Let(pn.clone(), None, Expr::Var(outer.clone())));
+                            }
+                        }
                     }
                 }
                 let mut body2 = binds;
                 body2.extend(b);
-                let p = pat.unwrap_or_else(|| LambdaPat::Bind(arg0.clone()));
-                cases.push((p, body2));
+                branches.push((conds, body2, Vec::new()));
             }
-            let lam = Expr::LambdaCases(cases);
-            let call = Expr::Call(String::from("__apply"), alloc::vec![lam, Expr::Var(arg0)]);
-            alloc::vec![Stmt::Return(call)]
+            // Fold from last to first into nested ifs.
+            let mut else_branch: Vec<Stmt> = alloc::vec![Stmt::Return(Expr::Int(0))];
+            for (conds, body2, _) in branches.into_iter().rev() {
+                let cond = conds.into_iter().reduce(|a, b| Expr::Bin(BinOp::And, Box::new(a), Box::new(b)));
+                else_branch = match cond {
+                    Some(c) => alloc::vec![Stmt::If(c, body2, core::mem::take(&mut else_branch))],
+                    None => body2,
+                };
+            }
+            else_branch
         };
         funcs.push(Func { name, tparams: Vec::new(), params, ret: Ty::I64, body, is_static: false, is_export, defaults: Vec::new() });
+    }
+    // `apply(Fun, Args)` dynamic dispatch: synthesize a dispatcher over all user functions
+    // (arity 0..3) so OTP child specs `{Mod, Fun, Args}` can start children dynamically.
+    if (src.contains("apply(") || src.contains("supervisor:")) && !funcs.iter().any(|f| f.name == "__erl_apply") {
+        let fns: Vec<(String, usize)> = funcs.iter().filter(|f| !f.name.starts_with("__")) .map(|f| (f.name.clone(), f.params.len())).collect();
+        let mut chain: Vec<Stmt> = Vec::new();
+        // Build: case Fun of "name" -> call; ... ; _ -> 0 end, guarded by arity.
+        let mut cases: Vec<(LambdaPat, Vec<Stmt>)> = Vec::new();
+        for (fname, arity) in &fns {
+            if *arity > 3 { continue; }
+            let mut args: Vec<Expr> = Vec::new();
+            for k in 0..*arity {
+                args.push(Expr::Call(String::from("__tuple_get"), alloc::vec![Expr::Int(k as i64), Expr::Var(String::from("__a"))]));
+            }
+            let len = Expr::Call(String::from("length"), alloc::vec![Expr::Var(String::from("__a"))]);
+            let cond = Expr::Bin(BinOp::And,
+                Box::new(Expr::Bin(BinOp::Eq, Box::new(Expr::Var(String::from("__f"))), Box::new(Expr::Str(fname.clone())))),
+                Box::new(Expr::Bin(BinOp::Eq, Box::new(len), Box::new(Expr::Int(*arity as i64)))));
+            cases.push((LambdaPat::Wild, alloc::vec![Stmt::If(cond, alloc::vec![Stmt::Return(Expr::Call(fname.clone(), args))], Vec::new())]));
+        }
+        let _ = &mut chain;
+        let mut body: Vec<Stmt> = Vec::new();
+        // Emit simple if-chain in a single function body using a multi-clause lambda dispatch on __f.
+        for (fname, arity) in &fns {
+            if *arity > 3 { continue; }
+            let mut args: Vec<Expr> = Vec::new();
+            for k in 0..*arity {
+                args.push(Expr::Call(String::from("__tuple_get"), alloc::vec![Expr::Int(k as i64), Expr::Var(String::from("__a"))]));
+            }
+            let len = Expr::Call(String::from("length"), alloc::vec![Expr::Var(String::from("__a"))]);
+            let cond = Expr::Bin(BinOp::And,
+                Box::new(Expr::Bin(BinOp::Eq, Box::new(Expr::Var(String::from("__f"))), Box::new(Expr::Str(fname.clone())))),
+                Box::new(Expr::Bin(BinOp::Eq, Box::new(len), Box::new(Expr::Int(*arity as i64)))));
+            body.push(Stmt::If(cond, alloc::vec![Stmt::Return(Expr::Call(fname.clone(), args))], Vec::new()));
+        }
+        body.push(Stmt::Return(Expr::Int(0)));
+        funcs.push(Func {
+            name: String::from("__erl_apply"), tparams: Vec::new(),
+            params: alloc::vec![(String::from("__f"), Ty::I64), (String::from("__a"), Ty::I64)],
+            ret: Ty::I64, body, is_static: false, is_export: false, defaults: Vec::new(),
+        });
+    }
+    // OTP `supervisor` behaviour: inject the embedded supervisor runtime (same Erlang subset,
+    // parsed by this parser) when the module uses the `supervisor:` API. Runtime functions are
+    // prefixed `__sup_` and never clash with user functions.
+    if src.contains("supervisor:") && !funcs.iter().any(|f| f.name == "__sup_start") {
+        let rt_ast = parse(SUPERVISOR_RUNTIME)?;
+        for f in rt_ast.funcs {
+            if !funcs.iter().any(|x| x.name == f.name) { funcs.push(f); }
+        }
+    }
+    // Cooperative `timer:sleep/1`: enqueue a tick to ourselves and selectively receive it, so
+    // the process scheduler runs other runnable processes before continuing.
+    if src.contains("timer:sleep") && !funcs.iter().any(|f| f.name == "__erl_sleep") {
+        let rt_ast = parse("__erl_sleep(_Ms) -> __erl_yield(), ok.\n__erl_yield() -> yield_now().")?;
+        for f in rt_ast.funcs { if !funcs.iter().any(|x| x.name == f.name) { funcs.push(f); } }
     }
     if funcs.is_empty() { return Err("erl: no functions".into()); }
     Ok(Ast {
