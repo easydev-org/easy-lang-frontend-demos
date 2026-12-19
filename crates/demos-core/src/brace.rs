@@ -791,6 +791,45 @@ impl P {
                 return Ok(Func { name, tparams, params, ret, body, is_static: false, is_export, defaults: defs.clone() });
             }
         } else {
+            // Dart generic function `T id<T>(T x) { ... }` / `T id<T>(T x) => ...`: return type
+            // is a (possibly type-parameter) identifier, then the name and its `<T, ...>` list.
+            if self.syn.dart && matches!(self.peek(), Tk::Id(_)) && matches!(self.peek_n(1), Tk::Id(_)) && matches!(self.peek_n(2), Tk::Op("<")) {
+                let rt_name = self.ident()?;
+                let gname = self.ident()?;
+                let mut gp: Vec<String> = Vec::new();
+                if let Some(inner) = self.scan_type_args_text() {
+                    for part in inner.split(',') {
+                        let p = part.trim();
+                        if !p.is_empty() && p != "extends" && p != "super" && !p.contains(' ') { gp.push(String::from(p)); }
+                    }
+                }
+                let (gparams, gret) = self.parse_sig()?;
+                defs = self.cur_defaults.clone();
+                let mut gbody: Vec<Stmt>;
+                if self.syn.dart && self.at_kw("async") {
+                    self.i += 1;
+                    if self.at_op("*") { self.i += 1; }
+                    self.async_names.push(gname.clone());
+                }
+                if self.syn.dart && self.at_op("=>") {
+                    self.i += 1;
+                    let expr = self.expr()?;
+                    self.end_stmt()?;
+                    gbody = alloc::vec![Stmt::Return(expr)];
+                } else {
+                    if self.at_op("=") { self.i += 1; }
+                    self.eat_op("{")?;
+                    gbody = self.parse_block_body()?;
+                }
+                let gty = match rt_name.as_str() {
+                    "int"|"double"|"num" => Ty::I64,
+                    "String" => Ty::Str,
+                    "bool" => Ty::Bool,
+                    "void" => Ty::Unit,
+                    _ => gret,
+                };
+                return Ok(Func { name: gname, tparams: gp, params: gparams, ret: gty, body: gbody, is_static: false, is_export, defaults: defs.clone() });
+            }
             // Generic method type parameters: `<T> T id(T x)` / `<T, U> ...` — erased, but the
             // list must be skipped before the return type.
             if self.at_op("<") {
@@ -930,6 +969,40 @@ impl P {
         Ok(Func { name, tparams, params, ret, body, is_static: false, is_export, defaults: defs.clone() })
     }
 
+    /// Scan a balanced `<...>` type-argument list (current token is `<`). Returns the raw text
+    /// inside the brackets (canonicalized: no spaces, nested `<>` kept) and advances past `>`.
+    fn scan_type_args_text(&mut self) -> Option<String> {
+        if !self.at_op("<") { return None; }
+        let mut j = self.i;
+        let mut depth = 0i32;
+        let start = j + 1;
+        while j < self.t.len() {
+            match &self.t[j] {
+                Tk::Op("<") => depth += 1,
+                Tk::Op(">") => {
+                    depth -= 1;
+                    if depth == 0 { break; }
+                }
+                Tk::Eof => return None,
+                _ => {}
+            }
+            j += 1;
+        }
+        if depth != 0 { return None; }
+        let mut text = String::new();
+        for k in start..j {
+            match &self.t[k] {
+                Tk::Op(",") => text.push(','),
+                Tk::Op("<") => text.push('<'),
+                Tk::Op(">") => text.push('>'),
+                Tk::Id(w) => { if !text.is_empty() && !text.ends_with(',') && !text.ends_with('<') { text.push(' '); } text.push_str(w); }
+                _ => {}
+            }
+        }
+        self.i = j + 1;
+        Some(text)
+    }
+
     /// params `(a: T, b)` and optional `-> T` / `: T` return.
     fn parse_sig(&mut self) -> Result<(Vec<(String, Ty)>, Ty), String> {
         self.eat_op("(")?;
@@ -947,6 +1020,23 @@ impl P {
                 // `name: Type` or `Type name` or bare `name`
                 let save = self.i;
                 let first = self.ident()?;
+                // Dart generic-typed parameter `List<int> xs` / `Map<String, int> m` / `Box<T> b`:
+                // the type name is followed by `<...>` then the parameter name.
+                if self.syn.dart && self.at_op("<") {
+                    let save2 = self.i;
+                    if self.scan_type_args_text().is_some() && matches!(self.peek(), Tk::Id(_)) {
+                        let pn = self.ident()?;
+                        let mut pt = type_of_keyword(&first).unwrap_or(Ty::I64);
+                        if matches!(first.as_str(), "List" | "Iterable" | "Set") { pt = Ty::Unit; }
+                        ps.push((pn, pt));
+                        let mut def: Option<Expr> = None;
+                        if self.at_op("=") { self.i += 1; def = Some(self.expr()?); }
+                        self.cur_defaults.push(def);
+                        if self.at_op(",") { self.i += 1; } else { break; }
+                        continue;
+                    }
+                    self.i = save2;
+                }
                 // Java varargs `int... xs` / `String... args`: the parameter becomes a list, marked
                 // with a `__va` suffix so call sites pack the trailing arguments into a list.
                 if is_type_keyword(&first) && (self.at_op("...") || (self.at_op("..") && matches!(self.peek_n(1), Tk::Op(".")))) {
@@ -2175,9 +2265,26 @@ impl P {
                 }
                 if matches!(self.t.get(k + 1), Some(Tk::Id(_))) {
                     let varname = match self.t.get(k + 1).cloned() { Some(Tk::Id(n)) => n, _ => unreachable!() };
+                    let base_ty = match self.t.get(self.i).cloned() { Some(Tk::Id(n)) => n, _ => String::new() };
+                    let mut inner = String::new();
+                    for q in (j + 1)..k {
+                        match &self.t[q] {
+                            Tk::Op(",") => inner.push(','),
+                            Tk::Id(w) => { if !inner.is_empty() && !inner.ends_with(',') && !inner.ends_with('<') { inner.push(' '); } inner.push_str(w); }
+                            _ => {}
+                        }
+                    }
+                    let full_ty = if self.syn.dart { Some(alloc::format!("{}<{}>", base_ty, inner)) } else { None };
                     self.i = k + 2;
-                    let e = if self.at_op("=") { self.i += 1; self.expr()? } else { Expr::List(Vec::new()) };
+                    let init = if self.at_op("=") { self.i += 1; self.expr()? } else {
+                        if matches!(base_ty.as_str(), "List" | "Set" | "Iterable") {
+                            Expr::Call(String::from("__typed_list"), alloc::vec![Expr::Str(inner.clone()), Expr::List(Vec::new())])
+                        } else if base_ty == "Map" {
+                            Expr::Call(String::from("__typed_map"), alloc::vec![Expr::Str(inner.clone()), Expr::List(Vec::new())])
+                        } else { Expr::List(Vec::new()) }
+                    };
                     self.end_stmt()?;
+                    let e = match full_ty { Some(ty) => Expr::Call(String::from("__as_type"), alloc::vec![Expr::Str(ty), init]), None => init };
                     return Ok(Stmt::Let(varname, None, e));
                 }
             }
@@ -2199,14 +2306,29 @@ impl P {
             // j is at '>'; next is name
             if matches!(self.t.get(j + 1), Some(Tk::Id(_))) {
                 let varname = match self.t.get(j + 1).cloned() { Some(Tk::Id(n)) => n, _ => unreachable!() };
+                let base_ty = match self.peek().clone() { Tk::Id(n) => n, _ => String::new() };
+                let mut inner = String::new();
+                for q in (self.i + 2)..j {
+                    match &self.t[q] {
+                        Tk::Op(",") => inner.push(','),
+                        Tk::Id(w) => { if !inner.is_empty() && !inner.ends_with(',') && !inner.ends_with('<') { inner.push(' '); } inner.push_str(w); }
+                        _ => {}
+                    }
+                }
+                let full_ty = if self.syn.dart { Some(alloc::format!("{}<{}>", base_ty, inner)) } else { None };
                 self.i = j + 2; // past '>' and name
-                let e = if self.at_op("=") {
+                let init = if self.at_op("=") {
                     self.i += 1;
                     self.expr()?
+                } else if matches!(base_ty.as_str(), "List" | "Set" | "Iterable") {
+                    Expr::Call(String::from("__typed_list"), alloc::vec![Expr::Str(inner.clone()), Expr::List(Vec::new())])
+                } else if base_ty == "Map" {
+                    Expr::Call(String::from("__typed_map"), alloc::vec![Expr::Str(inner.clone()), Expr::List(Vec::new())])
                 } else {
-                    Expr::List(Vec::new())
+                    Expr::Call(alloc::format!("__new_{}<{}>", base_ty, inner), Vec::new())
                 };
                 self.end_stmt()?;
+                let e = match full_ty { Some(ty) => Expr::Call(String::from("__as_type"), alloc::vec![Expr::Str(ty), init]), None => init };
                 return Ok(Stmt::Let(varname, None, e));
             }
         }
@@ -3243,13 +3365,19 @@ impl P {
     fn cmp(&mut self) -> Result<Expr, String> {
         let mut l = self.add()?;
         loop {
-            // Kotlin/C# `x is T`: real runtime type test against the object's class tag.
+            // Kotlin/C# `x is T` (and Dart generic `x is Box<int>` / `x is List<int>`): real
+            // runtime type test against the object's class tag (plus reified type arguments).
             if self.at_kw("is") && matches!(self.peek_n(1), Tk::Id(_)) {
                 // Do not steal `when (s) { is A -> ... }` arms.
                 let is_when_arm = matches!(self.t.get(self.i + 2), Some(Tk::Op(o)) if *o == "->");
                 if !is_when_arm {
                     self.i += 1;
-                    let tyname = self.ident()?;
+                    let mut tyname = self.ident()?;
+                    if self.at_op("<") {
+                        if let Some(targs) = self.scan_type_args_text() {
+                            tyname = alloc::format!("{}<{}>", tyname, targs);
+                        }
+                    }
                     if self.at_op("?") { self.i += 1; }
                     l = Expr::Call(alloc::string::String::from("__is_type"), alloc::vec![l, Expr::Str(tyname)]);
                     continue;
@@ -3446,6 +3574,36 @@ impl P {
                 }
                 e = Expr::Call(alloc::string::String::from("__cascade"), alloc::vec![e, Expr::List(ops)]);
                 continue;
+            }
+            // Dart generic constructor call `Box<int>(42)` / generic function call
+            // `id<int>(42)`: a bare (or qualified) name followed by a balanced type-argument list
+            // and a call `(`. Emitted as `__new_Name<args>(...)` / `Name<args>(...)` so the
+            // monomorphization pass instantiates per concrete type arguments.
+            if self.syn.dart && self.at_op("<") {
+                if let Expr::Var(tn) = &e {
+                    if matches!(tn.chars().next(), Some(c) if c.is_uppercase() || self.fn_names.contains(tn.as_str()) || tn == "id") || !tn.is_empty() {
+                        let save2 = self.i;
+                        if let Some(args_txt) = self.scan_type_args_text() {
+                            if self.at_op("(") {
+                                self.i += 1;
+                                let args = self.parse_call_args()?;
+                                let full = alloc::format!("{}<{}>", tn, args_txt);
+                                e = if matches!(tn.chars().next(), Some(c) if c.is_uppercase())
+                                    && !self.fn_names.contains(tn.as_str())
+                                {
+                                    // Construct a generic class instance: `__new_Box<int>(args)`.
+                                    Expr::Call(alloc::format!("__new_{}", full), args)
+                                } else if matches!(tn.as_str(), "List" | "Set" | "Iterable" | "Map") {
+                                    Expr::Call(alloc::format!("__new_{}", full), args)
+                                } else {
+                                    Expr::Call(full, args)
+                                };
+                                continue;
+                            }
+                        }
+                        self.i = save2;
+                    }
+                }
             }
             if self.at_op(".") || (self.at_op("->") && !(self.syn.kotlin || self.syn.dart)) || self.at_op("::") {
                 // JS/TS property-style length: `xs.length` / `s.length` -> Len(xs). Must be checked
@@ -4028,22 +4186,29 @@ impl P {
                 Ok(Expr::Var(w))
             }
             Tk::Op("<") if self.syn.dart => {
-                // Dart typed collection literals `<int>[1,2]` and `<String,int>{}`.
-                let mut depth = 1i32;
-                while !matches!(self.peek(), Tk::Eof) {
-                    if self.at_op("<") { depth += 1; }
-                    else if self.at_op(">") { depth -= 1; if depth == 0 { self.i += 1; break; } }
-                    self.i += 1;
-                }
+                // Dart typed collection literals `<int>[1,2]` and `<String,int>{}` — the type
+                // arguments are preserved so `runtimeType`/`is List<int>` can see them.
+                self.i -= 1; // rewind to `<` so scan_type_args_text sees it
+                let targs = self.scan_type_args_text().ok_or_else(|| "demo: bad typed literal".to_string())?;
                 if self.at_op("[") {
                     self.i += 1;
                     let mut xs = Vec::new();
                     while !self.at_op("]") { xs.push(self.expr()?); if self.at_op(",") { self.i += 1; } else { break; } }
                     self.eat_op("]")?;
-                    return Ok(Expr::List(xs));
+                    return Ok(Expr::Call(alloc::string::String::from("__typed_list"), alloc::vec![Expr::Str(targs), Expr::List(xs)]));
                 }
                 if self.at_op("{") {
                     self.i += 1;
+                    if !targs.contains(',') {
+                        // `<int>{1,2}` is a Dart Set literal.
+                        let mut xs = Vec::new();
+                        while !self.at_op("}") {
+                            xs.push(self.expr()?);
+                            if self.at_op(",") { self.i += 1; } else { break; }
+                        }
+                        self.eat_op("}")?;
+                        return Ok(Expr::Call(alloc::string::String::from("__typed_set"), alloc::vec![Expr::Str(targs), Expr::List(xs)]));
+                    }
                     let mut pairs = Vec::new();
                     while !self.at_op("}") {
                         let k = self.expr()?;
@@ -4053,7 +4218,7 @@ impl P {
                         if self.at_op(",") { self.i += 1; } else { break; }
                     }
                     self.eat_op("}")?;
-                    return Ok(Expr::Call(alloc::string::String::from("__new_Map"), alloc::vec![Expr::List(pairs)]));
+                    return Ok(Expr::Call(alloc::string::String::from("__typed_map"), alloc::vec![Expr::Str(targs), Expr::List(pairs)]));
                 }
                 return Err("demo: bad typed literal".to_string());
             }

@@ -375,6 +375,14 @@ struct Emitter {
     mirror_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
     /// Dart: whether any mirror operation was emitted (controls helper generation).
     mirror_used: core::cell::Cell<bool>,
+    /// Dart reified generics: class name -> declared type parameters (`Box` -> ["T"]).
+    struct_tparams: BTreeMap<String, Vec<String>>,
+    /// Dart reified generics: variable -> full generic type string (`Box<int>` / `List<int>`).
+    var_type_args: core::cell::RefCell<BTreeMap<String, String>>,
+    /// Dart reified generics: variable -> primitive runtime type (`int`, `double`, `String`, `bool`).
+    var_prim: core::cell::RefCell<BTreeMap<String, String>>,
+    /// Dart reified generics: whether the runtime-type helper was emitted.
+    dart_type_used: core::cell::Cell<bool>,
 }
 
 /// Compile an AST to the canonical `easy_lang_ir::Program`.
@@ -416,6 +424,10 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         dart: ast.dart,
         mirror_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         mirror_used: core::cell::Cell::new(false),
+        struct_tparams: ast.structs.iter().filter(|sd| !sd.tparams.is_empty()).map(|sd| (sd.name.clone(), sd.tparams.clone())).collect(),
+        var_type_args: core::cell::RefCell::new(BTreeMap::new()),
+        var_prim: core::cell::RefCell::new(BTreeMap::new()),
+        dart_type_used: core::cell::Cell::new(false),
         enums: ast.enums.clone(),
         rec_fields: core::cell::RefCell::new(BTreeMap::new()),
         list_lits: core::cell::RefCell::new(BTreeMap::new()),
@@ -1701,12 +1713,55 @@ fn demangle_call(name: &str) -> Option<(String, Vec<String>)> {
 
 fn instantiate(tmpl: &Func, targs: &[String], mangled: &str) -> Result<Func, String> {
     let map: BTreeMap<String, String> = tmpl.tparams.iter().cloned().zip(targs.iter().cloned()).collect();
-    // Substitute template param names used as TYPE names in the signature (mock: map to param order).
     let mut f = tmpl.clone();
     f.name = mangled.to_string();
     f.tparams.clear();
-    // Concrete param types: this mock keeps them as given (the demo decides; types are i64-ish).
-    let _ = &map;
+    // Dart reified generic functions: substitute type parameters in runtime type tests
+    // (`x is T` -> `x is int`) and in `str(T)` interpolation markers.
+    if !map.is_empty() {
+        fn subst_expr(e: &mut Expr, map: &BTreeMap<String, String>) {
+            match e {
+                Expr::Call(n, a) => {
+                    if n == "__is_type" && a.len() == 2 {
+                        for x in a.iter_mut() { subst_expr(x, map); }
+                        if let Expr::Str(t) = &a[1] {
+                            let base = t.split('<').next().unwrap_or(t);
+                            if let Some(rep) = map.get(base) {
+                                let nt = if let Some(rest) = t.strip_prefix(base) { alloc::format!("{}{}", rep, rest) } else { rep.clone() };
+                                a[1] = Expr::Str(nt);
+                            }
+                        }
+                        return;
+                    }
+                    for x in a.iter_mut() { subst_expr(x, map); }
+                }
+                Expr::Var(v) => {
+                    if let Some(rep) = map.get(v) { *e = Expr::Str(rep.clone()); }
+                }
+                Expr::Bin(_, a, b) => { subst_expr(a, map); subst_expr(b, map); }
+                Expr::Neg(a) | Expr::Not(a) => subst_expr(a, map),
+                Expr::Method(r, _, a) => { subst_expr(r, map); for x in a { subst_expr(x, map); } }
+                Expr::Index(a, b) => { subst_expr(a, map); subst_expr(b, map); }
+                Expr::List(xs) => for x in xs { subst_expr(x, map); },
+                Expr::Dict(kv) => for (k, v) in kv { subst_expr(k, map); subst_expr(v, map); },
+                Expr::Record(fs) => for (_, v) in fs { subst_expr(v, map); },
+                Expr::Field(a, _) => subst_expr(a, map),
+                _ => {}
+            }
+        }
+        fn subst_stmt(st: &mut Stmt, map: &BTreeMap<String, String>) {
+            match st {
+                Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => subst_expr(e, map),
+                Stmt::If(c, t, e) => { subst_expr(c, map); for s in t.iter_mut() { subst_stmt(s, map); } for s in e.iter_mut() { subst_stmt(s, map); } }
+                Stmt::While(c, b) => { subst_expr(c, map); for s in b.iter_mut() { subst_stmt(s, map); } }
+                Stmt::Block(b) => for s in b.iter_mut() { subst_stmt(s, map); },
+                Stmt::FieldAssign(a, _, v) => { subst_expr(a, map); subst_expr(v, map); }
+                Stmt::IndexAssign(a, i, v) => { subst_expr(a, map); subst_expr(i, map); subst_expr(v, map); }
+                _ => {}
+            }
+        }
+        for st in f.body.iter_mut() { subst_stmt(st, &map); }
+    }
     Ok(f)
 }
 
@@ -1840,6 +1895,124 @@ fn emit_user_method(
 
 /// Track the concrete class of a variable bound to a `new X` / `X(...)` construction, so later
 /// `v.m()` calls dispatch on the real class.
+/// Record the static Dart type of a variable (generic args / primitive type) for reified
+/// runtime checks and `runtimeType`.
+fn record_dart_type(em: &Emitter, var: &str, rhs: &Expr) {
+    if !em.dart { return; }
+    if let Some(t) = dart_expr_type(em, rhs) {
+        let (base, args) = dart_split_generic(&t);
+        if args.is_empty() {
+            em.var_prim.borrow_mut().insert(String::from(var), t);
+        } else {
+            em.var_type_args.borrow_mut().insert(String::from(var), t);
+        }
+        let _ = base;
+    }
+}
+
+/// Normalize a Dart type-argument string: drop nullability markers and extra spaces.
+fn dart_norm_type(t: &str) -> String {
+    t.chars().filter(|c| !c.is_whitespace() && *c != '?').collect()
+}
+
+/// Split a Dart generic type string `Box<int, String>` into (base, [args]). Non-generic
+/// types yield (whole, []).
+fn dart_split_generic(ty: &str) -> (String, Vec<String>) {
+    if let Some(lt) = ty.find('<') {
+        if let Some(gt) = ty.rfind('>') {
+            if gt > lt {
+                let mut base = String::from(&ty[..lt]);
+                if base == "_Set" { base = String::from("Set"); }
+                if base == "_Map" { base = String::from("Map"); }
+                if base == "_List" { base = String::from("List"); }
+                let args: Vec<String> = ty[lt + 1..gt].split(',').map(|x| dart_norm_type(x)).collect();
+                return (base, args);
+            }
+        }
+    }
+    (dart_norm_type(ty), Vec::new())
+}
+
+/// Is Dart type `a` a subtype of `b` (for primitive / Object / dynamic / covariant args)?
+fn dart_type_is(a: &str, b: &str) -> bool {
+    let a = dart_norm_type(a);
+    let b = dart_norm_type(b);
+    if a == b { return true; }
+    if b == "dynamic" || b == "Object" || b == "void" { return true; }
+    if b == "num" && (a == "int" || a == "double") { return true; }
+    if a == "int" && b == "int" { return true; }
+    false
+}
+
+/// Static (compile-time) Dart type of an expression when known: primitive type name,
+/// `List<...>`/`Map<...>`/`Set<...>`/generic-class spelling, or None.
+fn dart_expr_type(em: &Emitter, e: &Expr) -> Option<String> {
+    match e {
+        Expr::Int(_) => Some(String::from("int")),
+        Expr::Float(_) => Some(String::from("double")),
+        Expr::Bool(_) => Some(String::from("bool")),
+        Expr::Str(_) => Some(String::from("String")),
+        Expr::Var(n) => em.var_type_args.borrow().get(n).cloned().or_else(|| em.var_prim.borrow().get(n).cloned()),
+        Expr::Call(n, args) => {
+            if n == "__as_type" {
+                if let Some(Expr::Str(t)) = args.first() { return Some(dart_norm_type(t)); }
+            }
+            if n == "__typed_list" || n == "__typed_set" || n == "__typed_map" {
+                if let Some(Expr::Str(t)) = args.first() {
+                    let base = match n.as_str() { "__typed_list" => "List", "__typed_set" => "Set", _ => "Map" };
+                    return Some(alloc::format!("{}<{}>", base, dart_norm_type(t)));
+                }
+            }
+            if let Some(base) = n.strip_prefix("__new_") {
+                let base = base.rsplit('.').next().unwrap_or(base);
+                if base.contains('<') { return Some(dart_norm_type(base)); }
+                if em.struct_tparams.contains_key(base) {
+                    // Raw generic construction `Box(7)`: Dart infers the type argument from the
+                    // constructor argument.
+                    let tps = em.struct_tparams.get(base).cloned().unwrap_or_default();
+                    if let Some(a0) = args.first() {
+                        if let Some(t0) = dart_expr_type(em, a0) {
+                            if tps.len() == 1 { return Some(alloc::format!("{}<{}>", base, t0)); }
+                        }
+                    }
+                    return Some(base.to_string());
+                }
+                return Some(base.to_string());
+            }
+            if let Some(cls) = dart_builtin_ctor(n) { return Some(String::from(cls)); }
+            None
+        }
+        Expr::List(xs) => {
+            // Dart list literal element type inference: int/double mix -> num, else a single
+            // common type, mixed -> Object, empty -> dynamic.
+            if xs.is_empty() { return Some(String::from("List<dynamic>")); }
+            let mut ts: Vec<String> = Vec::new();
+            for x in xs { ts.push(dart_expr_type(em, x).unwrap_or_else(|| String::from("dynamic"))); }
+            let only_int = ts.iter().all(|t| t == "int");
+            let numeric = ts.iter().all(|t| t == "int" || t == "double");
+            let all_same = ts.iter().all(|t| t == &ts[0]);
+            let elem = if only_int { "int" } else if numeric { "num" } else if all_same { ts[0].as_str() } else { "Object" };
+            Some(alloc::format!("List<{}>", elem))
+        }
+        Expr::Dict(kv) => {
+            if kv.is_empty() { return Some(String::from("Map<dynamic, dynamic>")); }
+            let k = dart_expr_type(em, &kv[0].0).unwrap_or_else(|| String::from("dynamic"));
+            let v = dart_expr_type(em, &kv[0].1).unwrap_or_else(|| String::from("dynamic"));
+            Some(alloc::format!("Map<{}, {}>", k, v))
+        }
+        Expr::Field(a, f) if f == "runtimeType" => dart_expr_type(em, a),
+        _ => None,
+    }
+}
+fn dart_builtin_ctor(n: &str) -> Option<&'static str> {
+    match n {
+        "__typed_list" => Some("List"),
+        "__typed_set" => Some("Set"),
+        "__typed_map" => Some("Map"),
+        _ => None,
+    }
+}
+
 fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
     if let Expr::Call(name, _) = rhs {
         if let Some(cls) = name.strip_prefix("__new_") {
@@ -3192,6 +3365,8 @@ fn emit_array_method(em: &Emitter, b: &mut FnBuilder, which: &str, xs: u32, f: u
 fn emit_func(em: &Emitter, f: &Func) -> Result<easy_lang_ir::Func, String> {
     em.var_types.borrow_mut().clear();
     em.var_kinds.borrow_mut().clear();
+    em.var_type_args.borrow_mut().clear();
+    em.var_prim.borrow_mut().clear();
     for (pn, pt) in &f.params {
         if *pt == Ty::Str { em.var_kinds.borrow_mut().insert(pn.clone(), RecvKind::Str); }
     }
@@ -3328,6 +3503,7 @@ fn emit_stmt_arc(em: &Emitter, b: &mut FnBuilder, s: &Stmt, owned: &mut Vec<Stri
             b.define(n, v);
             record_var_class(em, n, e);
             record_var_kind(em, n, dt, e);
+            record_dart_type(em, n, e);
             // Own a reference only if the value is a freshly-allocated / borrowed OBJECT.
             if is_object_expr(e) || matches!(e, Expr::Var(src) if owned.iter().any(|x| x == src)) {
                 owned.push(n.clone());
@@ -3397,6 +3573,7 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
             }
             record_var_class(em, n, e);
             record_var_kind(em, n, dt, e);
+            record_dart_type(em, n, e);
             // `var p = s.Split(...)` / `s.split(...)` yields a list of strings.
             if let Expr::Method(_, m, _) = e {
                 if matches!(m.as_str(), "split" | "Split" | "splitlines") {
@@ -3450,6 +3627,7 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
                 v = b.as_i32(v);
             }
             b.define(n, v); record_var_class(em, n, e); record_var_kind(em, n, &None, e);
+            record_dart_type(em, n, e);
             track_mirror_var(em, n, e);
             if let Expr::Method(_, m, _) = e {
                 if matches!(m.as_str(), "split" | "Split" | "splitlines") {
@@ -3686,6 +3864,14 @@ fn ref_objects(m: MemoryModel) -> bool {
 
 /// Hidden runtime class-tag field on identity objects (used by `is` / `when-is` / instanceof).
 pub const CLASS_TAG_FIELD: &str = "__class";
+/// Hidden runtime reified type-argument string field (Dart generics): e.g. `Box<int>` stores
+/// `"int"`, non-generic instances store `""`. Appended to every identity object so runtime
+/// `is Box<int>` / `runtimeType` see the concrete type arguments.
+pub const TYPE_ARGS_FIELD: &str = "__types";
+/// Per-parameter reified type-argument slots (Dart `$T` interpolation inside generic methods).
+pub const TYPE_ARG0_FIELD: &str = "__t0";
+pub const TYPE_ARG1_FIELD: &str = "__t1";
+pub const TYPE_ARG2_FIELD: &str = "__t2";
 
 /// Attach the runtime class tag to a freshly-allocated object handle. The tag is a small integer
 /// class id (not a string handle: string handles are scarce on hosted backends), stored in a real
@@ -3698,10 +3884,30 @@ fn tag_object(em: &Emitter, b: &mut FnBuilder, obj: u32, class: &str) -> u32 {
     obj
 }
 
+/// Dart reified generics: attach the concrete type-argument string to a freshly-allocated
+/// generic class instance (slot `__types`). Non-generic instances store `""`.
+fn tag_type_args(em: &Emitter, b: &mut FnBuilder, obj: u32, type_args: Option<&str>) -> u32 {
+    if !em.dart { return obj; }
+    if let Some(ta) = type_args {
+        let sv = b.const_str(ta);
+        b.obj_set(obj, TYPE_ARGS_FIELD, sv);
+        let parts: Vec<&str> = ta.split(',').map(|x| x.trim()).collect();
+        for (k, fld) in [TYPE_ARG0_FIELD, TYPE_ARG1_FIELD, TYPE_ARG2_FIELD].iter().enumerate() {
+            let pv = b.const_str(parts.get(k).copied().unwrap_or(""));
+            b.obj_set(obj, fld, pv);
+        }
+    }
+    obj
+}
+
 /// Field list for a struct allocation: declared fields plus the hidden class tag.
 fn obj_fields_with_tag(sd: &StructDecl) -> Vec<&str> {
     let mut ns: Vec<&str> = sd.fields.iter().map(|(n, _)| n.as_str()).collect();
     ns.push(CLASS_TAG_FIELD);
+    ns.push(TYPE_ARGS_FIELD);
+    ns.push(TYPE_ARG0_FIELD);
+    ns.push(TYPE_ARG1_FIELD);
+    ns.push(TYPE_ARG2_FIELD);
     ns
 }
 
@@ -4038,6 +4244,104 @@ fn emit_type_test(em: &Emitter, b: &mut FnBuilder, x: u32, tyname: &str) -> Resu
     }
     // An object with an unknown tag (e.g. a plain record literal) is not an instance of a class.
     Ok(acc.unwrap_or_else(|| b.const_bool(false)))
+}
+
+/// Dart reified type test `x is T<A, B>`: checks the runtime class tag (walking the class chain)
+/// and the reified type arguments stored on the instance (`__t0`, `__t1`, `__t2`) with Dart's
+/// covariant subtype rules. For `List`/`Map`/`Set` the static expression type is consulted (the
+/// runtime model stores elements in untyped slots). A raw target type (`List` / `Box`) accepts any
+/// instantiation.
+fn emit_dart_generic_type_test(em: &Emitter, b: &mut FnBuilder, x: u32, tyname: &str, recv_expr: &Expr) -> Result<u32, String> {
+    let (base, targs) = dart_split_generic(tyname);
+    match base.as_str() {
+        "List" | "Set" | "Map" => {
+            let src_ty = dart_expr_type(em, recv_expr).unwrap_or_else(|| {
+                if base == "Map" { String::from("Map<dynamic, dynamic>") } else { alloc::format!("{}<dynamic>", base) }
+            });
+            let (sbase, sargs) = dart_split_generic(&src_ty);
+            let same_kind = match base.as_str() {
+                "List" => sbase == "List" || sbase == "Iterable",
+                "Set" => sbase == "Set",
+                "Map" => sbase == "Map",
+                _ => false,
+            };
+            // `Set` in the model is a deduplicated list; accept when static type agrees or unknown.
+            let mut ok = same_kind;
+            if !ok && (base == "List" || base == "Set") && !em.var_type_args.borrow().contains_key(match recv_expr { Expr::Var(n) => n.as_str(), _ => "" }) {
+                // Static type unknown: only a raw `List` / `Set` test succeeds conservatively.
+                let _ = &mut ok;
+            }
+            let mut cond: Option<u32> = if ok { Some(b.const_bool(true)) } else { None };
+            if ok && targs.len() == sargs.len() {
+                for (sa, ta) in sargs.iter().zip(targs.iter()) {
+                    let dm = dart_type_is(sa, ta);
+                    let c = b.const_bool(dm);
+                    cond = Some(match cond { None => c, Some(p) => b.bin(BinOp::And, p, c) });
+                }
+                return Ok(cond.unwrap());
+            }
+            if !ok {
+                // Maybe the value is a tagged runtime list whose type was recorded at construction;
+                // an untyped slot cannot distinguish parameterized targets, so fall back to false
+                // unless the target args are dynamic/Object (any list qualifies).
+                if targs.iter().all(|t| t == "dynamic" || t == "Object" || t == "void") && (base == "List" || base == "Set" || base == "Map") {
+                    let ll = b.coll_op(easy_lang_ir::CollOp::Len, &[x]);
+                    let _ = ll;
+                    return Ok(b.const_bool(true));
+                }
+                return Ok(b.const_bool(false));
+            }
+            Ok(cond.unwrap_or_else(|| b.const_bool(true)))
+        }
+        _ => {
+            // User generic class: class tag test against the base + reified type arguments.
+            let mut cands: Vec<String> = em.class_chain.iter()
+                .filter(|(c, chain)| c.as_str() == base || chain.iter().any(|a| a == &base))
+                .map(|(c, _)| c.clone()).collect();
+            cands.sort();
+            let mut cond: Option<u32> = None;
+            for c in &cands {
+                if let Some(&id) = em.class_ids.get(c) {
+                    let tag = b.obj_get(x, CLASS_TAG_FIELD);
+                    let cv = b.const_i64(id);
+                    let eq = b.bin(BinOp::Eq, tag, cv);
+                    cond = Some(match cond { None => eq, Some(p) => b.bin(BinOp::Or, p, eq) });
+                }
+            }
+            let cls_ok = cond.unwrap_or_else(|| b.const_bool(false));
+            let tps = em.struct_tparams.get(&base).cloned().unwrap_or_default();
+            if tps.len() != targs.len() || targs.is_empty() {
+                return Ok(cls_ok);
+            }
+            // Actual runtime type arguments from the hidden slots.
+            let mut acc = cls_ok;
+            for (k, ta) in targs.iter().enumerate() {
+                let fld = match k { 0 => TYPE_ARG0_FIELD, 1 => TYPE_ARG1_FIELD, _ => TYPE_ARG2_FIELD };
+                let actual = b.obj_get_typed(x, fld, Ty::Str);
+                let mut ok = b.const_bool(false);
+                for (cand, cand_args) in em.class_chain.keys().map(|c| (c.clone(), em.struct_tparams.get(c).cloned().unwrap_or_default())) {
+                    let _ = cand_args;
+                    let _ = cand;
+                }
+                // Runtime comparison against known concrete type names.
+                let names = ["int", "double", "num", "String", "bool", "dynamic", "Object"];
+                if ta == "dynamic" || ta == "Object" || ta == "void" {
+                    ok = b.const_bool(true);
+                } else if ta == "num" {
+                    let eqs: Vec<u32> = ["int", "double", "num"].iter().map(|n| { let cv = b.const_str(n); b.bin(BinOp::Eq, actual, cv) }).collect();
+                    let r = eqs.into_iter().fold(b.const_bool(false), |p, e| b.bin(BinOp::Or, p, e));
+                    ok = r;
+                } else {
+                    let mut e = { let cv = b.const_str(ta); b.bin(BinOp::Eq, actual, cv) };
+                    let _ = &names;
+                    // Actual could be `int` and target `double`? No (int is not double).
+                    ok = e;
+                }
+                acc = b.bin(BinOp::And, acc, ok);
+            }
+            Ok(acc)
+        }
+    }
 }
 
 /// Rewrite JS `Promise.resolve(v).then(cb)` / `.catch(cb)` into `__promise_then` /
@@ -5207,6 +5511,20 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
         Expr::Bool(v) => b.const_bool(*v),
         Expr::Str(s) => b.const_str(s),
         Expr::Var(n) => {
+            // Dart reified generics: inside a method of `class Box<T>` a reference to the class
+            // type parameter (`"$T"`) reads the instance's runtime type-argument slot.
+            if em.dart {
+                let cls = em.cur_class.borrow().clone();
+                if let Some(tps) = em.struct_tparams.get(&cls).cloned() {
+                    if let Some(k) = tps.iter().position(|t| t == n) {
+                        if let Ok(tv) = b.load("this") {
+                            let fld = match k { 0 => TYPE_ARG0_FIELD, 1 => TYPE_ARG1_FIELD, _ => TYPE_ARG2_FIELD };
+                            let out = b.obj_get_typed(tv, fld, Ty::Str);
+                            return Ok(out);
+                        }
+                    }
+                }
+            }
             // A bare name that is not a local variable but IS a known function is a first-class
             // function value (e.g. passing `sq` to `apply`): make a closure. In Kotlin a bare
             // zero-arg function name in expression position is a call (top-level `const val`).
@@ -6149,11 +6467,78 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 }
                 return Ok(b.const_i64(0));
             }
+            // A generic-class construction that was rewritten to a monomorphized name
+            // (`Box<int>(...)` -> `Box__int(...)`) is still a class construction: emit it as
+            // `__new_Box<int>(...)`.
+            if em.dart {
+                if let Some((base, rest)) = name.split_once("__") {
+                    if em.structs.contains_key(base) && em.struct_tparams.contains_key(base) && !em.fns.contains_key(name) && !rest.is_empty() {
+                        let class_name = base.replace('_', "<");
+                        let _ = class_name;
+                    }
+                }
+            }
+            // Dart reified generic literals / type annotation wrapper. Lists/maps are ordinary
+            // containers; their static type is recorded per variable so `is List<int>` and
+            // `runtimeType` can consult it (container elements are untyped slots in the runtime).
+            if em.dart && name == "__typed_list" && args.len() == 2 {
+                let mut vs = Vec::new();
+                if let Expr::List(xs) = &args[1] { for x in xs { vs.push(emit_expr(em, b, x)?); } }
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &vs));
+            }
+            if em.dart && name == "__typed_set" && args.len() == 2 {
+                let list = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                b.define("__ts_out", list);
+                if let Expr::List(xs) = &args[1] {
+                    for x in xs {
+                        let v = emit_expr(em, b, x)?;
+                        let cur = b.load("__ts_out").map_err(|e| alloc::format!("{}", e))?;
+                        let has = b.builtin(easy_lang_ir::B::Contains, &[cur, v], Ty::Bool);
+                        let nxt = b.if_else_value(has, |_| Ok(cur), |bb2| Ok(bb2.builtin(easy_lang_ir::B::Append, &[cur, v], Ty::Unit))).map_err(|e| alloc::format!("{}", e))?;
+                        b.define("__ts_out", nxt);
+                    }
+                }
+                return b.load("__ts_out").map_err(|e| alloc::format!("{}", e));
+            }
+            if em.dart && name == "__typed_map" && args.len() == 2 {
+                let d = b.coll_op(easy_lang_ir::CollOp::NewDict, &[]);
+                if let Expr::List(kv) = &args[1] {
+                    let mut k = 0usize;
+                    while k + 1 < kv.len() {
+                        let kr = emit_expr(em, b, &kv[k])?;
+                        let vr = emit_expr(em, b, &kv[k + 1])?;
+                        b.coll_op(easy_lang_ir::CollOp::DictSet, &[d, kr, vr]);
+                        k += 2;
+                    }
+                }
+                return Ok(d);
+            }
+            if em.dart && name == "__as_type" && args.len() == 2 {
+                return emit_expr(em, b, &args[1]);
+            }
             // Kotlin `x is Type` / `when (s) { is A -> ... }`: real runtime type test against the
             // hidden class tag stored on every class instance (walks subclass/interface chains).
             if name == "__is_type" && args.len() == 2 {
                 let v = emit_expr(em, b, &args[0])?;
                 let tyname = if let Expr::Str(t) = &args[1] { t.clone() } else { String::new() };
+                if em.dart && tyname.contains('<') {
+                    return emit_dart_generic_type_test(em, b, v, &tyname, &args[0]);
+                }
+                if em.dart && matches!(tyname.as_str(), "int" | "double" | "num" | "bool" | "String" | "Object" | "dynamic" | "void") {
+                    // Dart primitive `is` tests: decided from the expression's static type when
+                    // known (literals, typed variables, typed collections); otherwise any non-null
+                    // value is treated as belonging to the primitive family.
+                    if tyname == "Object" || tyname == "dynamic" || tyname == "void" {
+                        return Ok(b.const_bool(true));
+                    }
+                    if let Some(st) = dart_expr_type(em, &args[0]) {
+                        let (sb, _) = dart_split_generic(&st);
+                        let ok = if tyname == "num" { sb == "int" || sb == "double" || sb == "num" }
+                                 else { sb == tyname };
+                        return Ok(b.const_bool(ok));
+                    }
+                    if em.var_type_args.borrow().values().any(|_| false) { return Ok(b.const_bool(false)); }
+                }
                 return emit_type_test(em, b, v, &tyname);
             }
             // Kotlin coroutine builders: run the block synchronously (demo subset).
@@ -6362,10 +6747,35 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 // Qualified type names (`java.util.ArrayList`, `java.util.ArrayList<>`) use their last
                 // segment; `ArrayList`/`LinkedList` are built in the same new-list path.
                 let raw_ty = tyname_full.rsplit('.').next().unwrap_or(tyname_full);
+                // Dart reified generics: split off `Name<args>`; a user generic class (declared
+                // with type parameters) resolves to its single generic class while the concrete
+                // type arguments are stored on the instance as runtime metadata.
+                let mut dart_generic_args: Option<String> = if em.dart {
+                    raw_ty.find('<').and_then(|lt| raw_ty.rfind('>').filter(|gt| *gt > lt).map(|gt| String::from(&raw_ty[lt + 1..gt].replace(' ', ""))))
+                } else { None };
+                if em.dart && dart_generic_args.is_none() {
+                    // Raw generic construction `Box(7)`: Dart infers the type argument from the
+                    // constructor argument's static type.
+                    let base0 = raw_ty.split('<').next().unwrap_or(raw_ty);
+                    if let Some(tps) = em.struct_tparams.get(base0) {
+                        if tps.len() == 1 {
+                            if let Some(a0) = args.first() {
+                                if let Some(t0) = dart_expr_type(em, a0) {
+                                    dart_generic_args = Some(t0);
+                                }
+                            }
+                        }
+                    }
+                }
                 // `Box<int>` may name a concrete class template specialization; prefer it over
                 // the generic `Box` when present.
                 let tyname_owned: String = if raw_ty.contains('<') {
-                    resolve_class_spec(em, raw_ty).unwrap_or_else(|| String::from(raw_ty.split('<').next().unwrap_or(raw_ty)))
+                    let base = raw_ty.split('<').next().unwrap_or(raw_ty);
+                    if em.dart && em.struct_tparams.contains_key(base) {
+                        String::from(base)
+                    } else {
+                        resolve_class_spec(em, raw_ty).unwrap_or_else(|| String::from(base))
+                    }
                 } else {
                     let base = raw_ty.trim_end_matches("<>");
                     if em.structs.contains_key(base) { String::from(base) } else { String::from(base) }
@@ -6469,7 +6879,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     let field_refs: Vec<(&str, u32)> = sd.fields.iter().map(|(n, _)| (n.as_str(), zero)).collect();
                     for (n, _) in &sd.fields { let _ = n; }
                     let obj = match em.memory {
-                        _ if ref_objects(em.memory) => { let ns = obj_fields_with_tag(sd); let o = b.new_obj(&ns); for (n,_) in &sd.fields { b.obj_set(o, n, zero); } tag_object(em, b, o, tyname) }
+                        _ if ref_objects(em.memory) => { let ns = obj_fields_with_tag(sd); let o = b.new_obj(&ns); for (n,_) in &sd.fields { b.obj_set(o, n, zero); } let o = tag_object(em, b, o, tyname); tag_type_args(em, b, o, dart_generic_args.as_deref()) }
                         _ => b.new_rec(&field_refs),
                     };
                     // Field initializers (`class P { x = 1; }`) run first (base-class initializers
@@ -7400,8 +7810,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let fnames: alloc::vec::Vec<alloc::string::String> = sd.fields.iter().map(|(n, _)| n.clone()).collect();
                 let zero = b.const_i64(0);
                 let struct_fields: alloc::vec::Vec<(&str, u32)> = fnames.iter().map(|n| (n.as_str(), zero)).collect();
+                let dart_generic_args: Option<String> = if em.dart {
+                    let raw = &target;
+                    raw.find('<').and_then(|lt| raw.rfind('>').filter(|gt| *gt > lt).map(|gt| String::from(&raw[lt + 1..gt])))
+                } else { None };
                 let rec = match em.memory {
-                    _ if ref_objects(em.memory) => { let ns = obj_fields_with_tag(&sd); let o = b.new_obj(&ns); for n in &fnames { let z = b.const_i64(0); b.obj_set(o, n, z); } tag_object(em, b, o, sd.name.as_str()) }
+                    _ if ref_objects(em.memory) => { let ns = obj_fields_with_tag(&sd); let o = b.new_obj(&ns); for n in &fnames { let z = b.const_i64(0); b.obj_set(o, n, z); } let o = tag_object(em, b, o, sd.name.as_str()); tag_type_args(em, b, o, dart_generic_args.as_deref()) }
                     _ => b.new_rec(&struct_fields),
                 };
                 {
@@ -7708,6 +8122,9 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                             let obj = b.new_obj(&ns);
                             for f in &fnames { b.obj_set(obj, f, zero); }
                             tag_object(em, b, obj, &cls);
+                            // copy() preserves the receiver's concrete type arguments.
+                            let rta = b.obj_get_typed(rv, TYPE_ARGS_FIELD, Ty::Str);
+                            b.obj_set(obj, TYPE_ARGS_FIELD, rta);
                             let mut cav = alloc::vec![obj];
                             for (i, f) in fnames.iter().enumerate() {
                                 let v = if let Some(e) = named.get(f) {
@@ -7884,33 +8301,47 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     }
                 }
                 if fname == "runtimeType" {
-                    let v = emit_expr(em, b, a)?;
-                    // For class instances use the hidden class tag; for primitives derive from the
-                    // static kind/expression.
-                    if let Some(cls) = receiver_class_of(em, a) {
-                        if let Some(&id) = em.class_ids.get(&cls) {
-                            let cid = b.const_i64(id);
-                            let two = b.const_i64(2);
-                            return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[two, cid]));
+                    // Dart reified `runtimeType`: a string `Box<int>` / `List<int>` / `int`.
+                    // Generic instances read their hidden type-argument slot (`__types`); containers
+                    // use their recorded static type; primitives use their static type.
+                    if let Some(cls_raw) = receiver_class_of(em, a) {
+                        let cls = String::from(cls_raw.split('<').next().unwrap_or(&cls_raw));
+                        let v = emit_expr(em, b, a)?;
+                        let tps = em.struct_tparams.get(&cls).cloned().unwrap_or_default();
+                        if tps.is_empty() {
+                            return Ok(b.const_str(&cls));
                         }
+                        // Read the concrete reified type arguments from their per-parameter slots
+                        // and join with `, ` (Dart's runtimeType formatting).
+                        let mut acc = b.const_str(&alloc::format!("{}<", cls));
+                        for (k, _) in tps.iter().enumerate() {
+                            if k > 0 { let com = b.const_str(", "); acc = b.bin(BinOp::Add, acc, com); }
+                            let fld = match k { 0 => TYPE_ARG0_FIELD, 1 => TYPE_ARG1_FIELD, _ => TYPE_ARG2_FIELD };
+                            let pt = b.obj_get_typed(v, fld, Ty::Str);
+                            acc = b.bin(BinOp::Add, acc, pt);
+                        }
+                        let gt = b.const_str(">");
+                        return Ok(b.bin(BinOp::Add, acc, gt));
+                    }
+                    if let Some(t) = dart_expr_type(em, a) {
+                        let (base, args) = dart_split_generic(&t);
+                        if args.is_empty() { return Ok(b.const_str(&base)); }
+                        // Dart's Map runtimeType is `_Map<K, V>`.
+                        let disp = match base.as_str() {
+                            "Map" => alloc::format!("_Map<{}>", args.join(", ")),
+                            "Set" => alloc::format!("_Set<{}>", args.join(", ")),
+                            _ => alloc::format!("{}<{}>", base, args.join(", ")),
+                        };
+                        return Ok(b.const_str(&disp));
                     }
                     if matches!(recv_kind_of(em, a), RecvKind::List) {
                         return Ok(b.const_str("List<dynamic>"));
                     }
                     if matches!(recv_kind_of(em, a), RecvKind::Dict) {
-                        return Ok(b.const_str("Map<dynamic, dynamic>"));
+                        return Ok(b.const_str("_Map<dynamic, dynamic>"));
                     }
-                    let ty = match a.as_ref() {
-                        Expr::Int(_) => "int",
-                        Expr::Float(_) => "double",
-                        Expr::Bool(_) => "bool",
-                        Expr::Str(_) => "String",
-                        _ => {
-                            if expr_is_str(em, a) { "String" } else { "int" }
-                        }
-                    };
-                    let _ = v;
-                    return Ok(b.const_str(ty));
+                    if expr_is_str(em, a) { return Ok(b.const_str("String")); }
+                    return Ok(b.const_str("dynamic"));
                 }
             }
             // Kotlin custom property getter `val x get() = ...`: call `__get_x` on the receiver.

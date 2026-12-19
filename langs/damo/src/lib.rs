@@ -3,6 +3,9 @@
 //! The `dart:mirrors` reflection subset (Symbols, `reflect`/`reflectClass`, InstanceMirror and
 //! ClassMirror field/method access, `instanceMembers`, `newInstance`) is lowered by the shared
 //! brace parser + emitter to compile-time class-graph dispatch helpers (target-agnostic IR).
+//! Dart reified generics (`class Box<T>`, `T id<T>(T x)`, `x is Box<int>`, `runtimeType` with
+//! type arguments, `$T` interpolation) are monomorphized per type argument with the concrete type
+//! arguments stored on instances as runtime metadata.
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
 use alloc::vec::Vec;
