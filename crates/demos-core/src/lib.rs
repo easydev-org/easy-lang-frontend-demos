@@ -735,7 +735,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     if ordered.iter().any(|f| body_has_task_calls(&f.body)) { has_promise_cb = true; }
     // Kotlin coroutine helpers (`__coro_run`/`__coro_spawn`/`__delay`/`__await`/`__promise_*`)
     // need the shared promise boxes + microtask queue too.
-    if ast.kotlin && ordered.iter().any(|f| ["__coro_driver", "__coro_launch", "__coro_scope", "__coro_suspend", "__coro_settle", "__delay", "__await", "__promise_make", "__promise_settle", "__promise_coerce"]
+    if ast.kotlin && ordered.iter().any(|f| ["__coro_driver", "__coro_launch", "__coro_scope", "__coro_timeout", "__coro_suspend", "__coro_settle", "__delay", "__await", "__promise_make", "__promise_settle", "__promise_coerce"]
         .iter().any(|n| body_has_call(&f.body, n))) { has_promise_cb = true; }
     if has_promise_cb {
         for h in promise_helper_funcs() { ordered.push(h); }
@@ -765,8 +765,10 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 ret: Ty::I64, body, is_static: false, is_export: false, defaults: Vec::new(),
             };
 
-            // __sched_new() -> [0, [], []]
-            ordered.push(mkfn("__sched_new", alloc::vec![], alloc::vec![Stmt::Return(E::List(alloc::vec![iv(0), E::List(alloc::vec![]), E::List(alloc::vec![])]))]));
+            // __sched_new() -> [clock, pending, scopes, cur_child]: the 4th slot remembers whether
+            // the currently-running entry is a scope child, so its continuations inherit that flag
+            // (a coroutineScope waits for descendants, not just direct children).
+            ordered.push(mkfn("__sched_new", alloc::vec![], alloc::vec![Stmt::Return(E::List(alloc::vec![iv(0), E::List(alloc::vec![]), E::List(alloc::vec![]), iv(0)]))]));
 
             // __delay(ms) -> delay marker box [2, 0, [], ms]
             ordered.push(mkfn("__delay", alloc::vec![("ms", Ty::I64)], alloc::vec![
@@ -775,7 +777,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
 
             // __sched_push(sched, due, cbox, cont, scope, val) -> 0
             ordered.push(mkfn("__sched_push", alloc::vec![("sched", Ty::I64), ("due", Ty::I64), ("cbox", Ty::I64), ("cont", Ty::I64), ("scope", Ty::I64), ("val", Ty::I64)], alloc::vec![
-                letset("__pend", E::List(alloc::vec![v("due"), v("cbox"), v("cont"), v("scope"), v("val")])),
+                letset("__pend", E::List(alloc::vec![v("due"), v("cbox"), v("cont"), v("scope"), v("val"), idx(v("sched"), 3)])),
                 assign("__pendlist", call("__list_push", alloc::vec![idx(v("sched"), 1), v("__pend")])),
                 set(v("sched"), 1, v("__pendlist")),
                 Stmt::Return(iv(0)),
@@ -784,7 +786,9 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
             // __coro_settle(sched, box, val) -> 0: set fulfilled + run reactions
             ordered.push(mkfn("__coro_settle", alloc::vec![("sched", Ty::I64), ("box", Ty::I64), ("val", Ty::I64)], alloc::vec![
                 set(v("box"), 0, iv(1)),
-                set(v("box"), 1, v("val")),
+                // promise box value -> slot 1; coroutineScope box (4 slots: [state, sid,
+                // reactions, result]) value -> slot 3 (slot 1 is the scope id).
+                Stmt::If(eq(len(v("box")), iv(5)), alloc::vec![set(v("box"), 3, v("val"))], alloc::vec![set(v("box"), 1, v("val"))]),
                 letset("__rs", idx(v("box"), 2)),
                 set(v("box"), 2, E::List(alloc::vec![])),
                 letset("__i", iv(0)),
@@ -803,29 +807,45 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                     // delay marker: due = clock + ms
                     Stmt::ExprStmt(call("__sched_push", alloc::vec![v("sched"), add(idx(v("sched"), 0), idx(v("box"), 3)), v("cbox"), v("cont"), v("scope"), iv(0)])),
                 ], alloc::vec![
-                    Stmt::If(eq(idx(v("box"), 0), iv(2)), alloc::vec![
-                        // still pending: register a reaction that enqueues cont at settle time
+                    // A promise box is pending at state 2; a scope box is pending while its body
+                    // runs (2) and while its children are still outstanding (3). Wait for either
+                    // to settle (state 1) before resuming.
+                    Stmt::If(lor(eq(idx(v("box"), 0), iv(2)), eq(idx(v("box"), 0), iv(3))), alloc::vec![
+                        // still pending: register a reaction that enqueues cont at settle time.
+                        // A promise box carries its value in slot 1; a coroutineScope box (4 slots:
+                        // [state, sid, reactions, result]) carries it in slot 3.
                         letset("__react", E::Lambda(Vec::new(), alloc::vec![
-                            Stmt::ExprStmt(call("__sched_push", alloc::vec![v("sched"), idx(v("sched"), 0), v("cbox"), v("cont"), v("scope"), idx(v("box"), 1)])),
+                            Stmt::ExprStmt(call("__sched_push", alloc::vec![v("sched"), idx(v("sched"), 0), v("cbox"), v("cont"), v("scope"), E::Call(String::from("__box_value"), alloc::vec![v("box")])])),
                         ])),
                         assign("__q", call("__list_push", alloc::vec![idx(v("box"), 2), v("__react")])),
                         set(v("box"), 2, v("__q")),
                     ], alloc::vec![
                         // already settled: schedule now with the settled value
-                        Stmt::ExprStmt(call("__sched_push", alloc::vec![v("sched"), idx(v("sched"), 0), v("cbox"), v("cont"), v("scope"), idx(v("box"), 1)])),
+                        Stmt::ExprStmt(call("__sched_push", alloc::vec![v("sched"), idx(v("sched"), 0), v("cbox"), v("cont"), v("scope"), E::Call(String::from("__box_value"), alloc::vec![v("box")])])),
                     ]),
                 ]),
                 ], alloc::vec![]),
                 Stmt::Return(iv(0)),
             ]));
 
-            // __coro_launch(sched, scope, fn) -> box: start a child coroutine
+            // __box_value(box): settled value of a promise box (slot 1) or a coroutineScope box
+            // (4 slots: [state, sid, reactions, result] -> slot 3).
+            ordered.push(mkfn("__box_value", alloc::vec![("box", Ty::I64)], alloc::vec![
+                Stmt::If(eq(len(v("box")), iv(5)), alloc::vec![Stmt::Return(idx(v("box"), 3))], alloc::vec![]),
+                Stmt::Return(idx(v("box"), 1)),
+            ]));
+
+            // __coro_launch(sched, scope, fn) -> box: start a child coroutine. Its pending entry
+            // carries a 6th field `1` marking it as a child of the scope (the scope's completion
+            // waits for child entries; plain continuations waiting on the scope do not count).
             ordered.push(mkfn("__coro_launch", alloc::vec![("sched", Ty::I64), ("scope", Ty::I64), ("fn", Ty::I64)], alloc::vec![
                 letset("__b", call("__promise_make", alloc::vec![iv(2), iv(0)])),
                 letset("__run", E::Lambda(Vec::new(), alloc::vec![
                     Stmt::ExprStmt(call("__apply", alloc::vec![v("fn"), v("__b"), v("sched"), v("scope")])),
                 ])),
-                Stmt::ExprStmt(call("__sched_push", alloc::vec![v("sched"), idx(v("sched"), 0), v("__b"), v("__run"), v("scope"), iv(0)])),
+                letset("__ent", E::List(alloc::vec![idx(v("sched"), 0), v("__b"), v("__run"), v("scope"), iv(0), iv(1)])),
+                assign("__pendlist", call("__list_push", alloc::vec![idx(v("sched"), 1), v("__ent")])),
+                set(v("sched"), 1, v("__pendlist")),
                 Stmt::Return(v("__b")),
             ]));
 
@@ -833,17 +853,36 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
             // scope id; the driver marks it done once all entries of that scope have run.
             ordered.push(mkfn("__coro_scope", alloc::vec![("sched", Ty::I64), ("fn", Ty::I64)], alloc::vec![
                 letset("__sid", add(len(idx(v("sched"), 2)), iv(1))),
-                letset("__sb", E::List(alloc::vec![iv(2), v("__sid"), E::List(alloc::vec![])])),
+                // scope box: [state, sid, reactions, result, 0] (5 slots so it is distinct from a
+                // 4-slot delay marker `[2, 0, [], ms]` and a 3-slot promise box)
+                letset("__sb", E::List(alloc::vec![iv(2), v("__sid"), E::List(alloc::vec![]), iv(0), iv(0)])),
                 assign("__scopes", call("__list_push", alloc::vec![idx(v("sched"), 2), v("__sb")])),
                 set(v("sched"), 2, v("__scopes")),
-                Stmt::ExprStmt(call("__apply", alloc::vec![v("fn"), v("__sb"), v("sched"), v("__sid")])),
-                set(v("__sb"), 0, iv(3)),
+                // The body settles its own box when done; the scope box becomes "body done" (3)
+                // only then, and the driver settles the scope box (1) once its children finish.
+                letset("__bb", call("__promise_make", alloc::vec![iv(2), iv(0)])),
+                letset("__breact", E::Lambda(Vec::new(), alloc::vec![
+                    // carry the body's result value into the scope box (slot 3), then mark body done
+                    set(v("__sb"), 3, idx(v("__bb"), 1)),
+                    set(v("__sb"), 0, iv(3)),
+                ])),
+                assign("__q", call("__list_push", alloc::vec![idx(v("__bb"), 2), v("__breact")])),
+                set(v("__bb"), 2, v("__q")),
+                Stmt::ExprStmt(call("__apply", alloc::vec![v("fn"), v("__bb"), v("sched"), v("__sid")])),
                 Stmt::Return(v("__sb")),
             ]));
 
-            // __cancel(box) -> 0: cooperative cancellation (box no longer active)
+            // __cancel(box) -> 0: cooperative cancellation (box no longer active). Queued reactions
+            // on the box (cancellation handlers from try/finally, joiners) run now.
             ordered.push(mkfn("__cancel", alloc::vec![("box", Ty::I64)], alloc::vec![
                 set(v("box"), 0, iv(0)),
+                letset("__rs", idx(v("box"), 2)),
+                set(v("box"), 2, E::List(alloc::vec![])),
+                letset("__i", iv(0)),
+                Stmt::While(lt(v("__i"), len(v("__rs"))), alloc::vec![
+                    Stmt::ExprStmt(call("__apply", alloc::vec![idx(v("__rs"), 0)])),
+                    assign("__i", add(v("__i"), iv(1))),
+                ]),
                 Stmt::Return(iv(0)),
             ]));
 
@@ -854,9 +893,10 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
 
             // __coro_driver(sched, fn) -> result: run fn(box) synchronously, then repeatedly pick
             // the earliest-due pending continuation (FIFO tie-break) and run it while still active.
-            let pick_loop = alloc::vec![
-                letset("__pending", idx(v("sched"), 1)),
-                Stmt::If(eq(len(v("__pending")), iv(0)), alloc::vec![Stmt::Break], alloc::vec![]),
+            // Picking a pending entry is skipped (not a loop `break`) when the queue is empty, so
+            // scope completion below still runs for a scope whose body already finished with no
+            // children (e.g. `coroutineScope { 42 }` in a coroutine suspended on it).
+            let mut pick_body: Vec<Stmt> = alloc::vec![
                 letset("__bi", iv(0)),
                 letset("__bd", idx(idx(v("__pending"), 0), 0)),
                 letset("__i", iv(1)),
@@ -881,29 +921,108 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 ]),
                 set(v("sched"), 1, v("__rest")),
                 set(v("sched"), 0, idx(v("__e"), 0)),
+                set(v("sched"), 3, idx(v("__e"), 5)),
                 // A coroutine cancelled while suspended does not resume at its next continuation.
-                Stmt::If(eq(idx(idx(v("__e"), 1), 0), iv(2)), alloc::vec![
+                // A coroutine box is pending at state 2; a coroutineScope box stays pending while
+                // its body runs (2) and while children are outstanding (3) — both are resumable.
+                Stmt::If(lor(eq(idx(idx(v("__e"), 1), 0), iv(2)), eq(idx(idx(v("__e"), 1), 0), iv(3))), alloc::vec![
                     Stmt::ExprStmt(call("__apply", alloc::vec![idx(v("__e"), 2), idx(v("__e"), 4)])),
                 ], alloc::vec![]),
+            ];
+            let pick_loop = alloc::vec![
+                letset("__pending", idx(v("sched"), 1)),
+                Stmt::If(E::Bin(BinOp::Gt, Box::new(len(v("__pending"))), Box::new(iv(0))), pick_body, alloc::vec![]),
                 // complete scopes whose body finished and have no pending entries
                 letset("__si", iv(0)),
                 Stmt::While(lt(v("__si"), len(idx(v("sched"), 2))), alloc::vec![
-                    letset("__sc", idx(idx(v("sched"), 2), 0)),
+                    letset("__sc", E::Index(Box::new(idx(v("sched"), 2)), Box::new(v("__si")))),
                     Stmt::If(eq(idx(v("__sc"), 0), iv(3)), alloc::vec![
                         letset("__busy", iv(0)),
                         letset("__k", iv(0)),
                         Stmt::While(lt(v("__k"), len(idx(v("sched"), 1))), alloc::vec![
-                            Stmt::If(eq(idx(idx(idx(v("sched"), 1), 0), 3), idx(v("__sc"), 1)), alloc::vec![assign("__busy", iv(1))], alloc::vec![]),
+                            // Only child entries (6th field == 1) keep a scope open.
+                            Stmt::If(E::Bin(BinOp::And,
+                                Box::new(eq(E::Index(Box::new(E::Index(Box::new(idx(v("sched"), 1)), Box::new(v("__k")))), Box::new(iv(3))), idx(v("__sc"), 1))),
+                                Box::new(eq(E::Index(Box::new(E::Index(Box::new(idx(v("sched"), 1)), Box::new(v("__k")))), Box::new(iv(5))), iv(1))),
+                            ), alloc::vec![assign("__busy", iv(1))], alloc::vec![]),
                             assign("__k", add(v("__k"), iv(1))),
                         ]),
+                        // Any continuations waiting on this scope box (e.g. the caller resuming
+                        // after `coroutineScope { ... }`) are still queued entries for this scope,
+                        // so the scope is not complete until they have run too. But those
+                        // continuations are only enqueued by `__coro_settle` below, so completeness
+                        // is determined by children only; settle marks the box done (1) and wakes
+                        // its reactions.
                         Stmt::If(eq(v("__busy"), iv(0)), alloc::vec![
-                            set(v("__sc"), 0, iv(1)),
-                            Stmt::ExprStmt(call("__coro_settle", alloc::vec![v("sched"), v("__sc"), iv(0)])),
+                            Stmt::ExprStmt(call("__coro_settle", alloc::vec![v("sched"), v("__sc"), idx(v("__sc"), 3)])),
                         ], alloc::vec![]),
                     ], alloc::vec![]),
                     assign("__si", add(v("__si"), iv(1))),
                 ]),
             ];
+            // __coro_timeout(sched, ms, fn): run fn as a scope with a deadline; returns its result
+            // when it completes before the deadline, else 0 (null) after cancelling it.
+            ordered.push(mkfn("__coro_timeout", alloc::vec![("sched", Ty::I64), ("ms", Ty::I64), ("fn", Ty::I64)], alloc::vec![
+                letset("__sb", call("__coro_scope", alloc::vec![v("sched"), v("fn")])),
+                letset("__dl", add(idx(v("sched"), 0), v("ms"))),
+                letset("__guard", iv(0)),
+                Stmt::While(land(lt(v("__guard"), iv(200000)), eq(idx(v("__sb"), 0), iv(2))), alloc::vec![
+                    assign("__guard", add(v("__guard"), iv(1))),
+                    letset("__pending", idx(v("sched"), 1)),
+                    Stmt::If(eq(len(v("__pending")), iv(0)), alloc::vec![Stmt::Break], alloc::vec![]),
+                    letset("__bi", iv(0)),
+                    letset("__bd", idx(idx(v("__pending"), 0), 0)),
+                    letset("__i", iv(1)),
+                    Stmt::While(lt(v("__i"), len(v("__pending"))), alloc::vec![
+                        Stmt::If(lt(idx(E::Index(Box::new(v("__pending")), Box::new(v("__i"))), 0), v("__bd")), alloc::vec![
+                            assign("__bd", idx(E::Index(Box::new(v("__pending")), Box::new(v("__i"))), 0)),
+                            assign("__bi", v("__i")),
+                        ], alloc::vec![]),
+                        assign("__i", add(v("__i"), iv(1))),
+                    ]),
+                    // Past the deadline: cancel the scope and its children, return null (0).
+                    Stmt::If(lt(v("__dl"), v("__bd")), alloc::vec![
+                        set(v("__sb"), 0, iv(0)),
+                        Stmt::Return(iv(0)),
+                    ], alloc::vec![]),
+                    letset("__e", E::Index(Box::new(v("__pending")), Box::new(v("__bi")))),
+                    letset("__rest", E::List(alloc::vec![])),
+                    letset("__j", iv(0)),
+                    Stmt::While(lt(v("__j"), len(v("__pending"))), alloc::vec![
+                        Stmt::If(E::Bin(BinOp::Ne, Box::new(v("__j")), Box::new(v("__bi"))), alloc::vec![
+                            assign("__rest", call("__list_push", alloc::vec![v("__rest"), E::Index(Box::new(v("__pending")), Box::new(v("__j")))])),
+                        ], alloc::vec![]),
+                        assign("__j", add(v("__j"), iv(1))),
+                    ]),
+                    set(v("sched"), 1, v("__rest")),
+                    set(v("sched"), 0, idx(v("__e"), 0)),
+                    set(v("sched"), 3, idx(v("__e"), 5)),
+                    Stmt::If(lor(eq(idx(idx(v("__e"), 1), 0), iv(2)), eq(idx(idx(v("__e"), 1), 0), iv(3))), alloc::vec![
+                        Stmt::ExprStmt(call("__apply", alloc::vec![idx(v("__e"), 2), idx(v("__e"), 4)])),
+                    ], alloc::vec![]),
+                    // settle scopes with no outstanding child entries
+                    letset("__si", iv(0)),
+                    Stmt::While(lt(v("__si"), len(idx(v("sched"), 2))), alloc::vec![
+                        letset("__sc", E::Index(Box::new(idx(v("sched"), 2)), Box::new(v("__si")))),
+                        Stmt::If(eq(idx(v("__sc"), 0), iv(3)), alloc::vec![
+                            letset("__busy", iv(0)),
+                            letset("__k", iv(0)),
+                            Stmt::While(lt(v("__k"), len(idx(v("sched"), 1))), alloc::vec![
+                                Stmt::If(E::Bin(BinOp::And,
+                                    Box::new(eq(E::Index(Box::new(E::Index(Box::new(idx(v("sched"), 1)), Box::new(v("__k")))), Box::new(iv(3))), idx(v("__sc"), 1))),
+                                    Box::new(eq(E::Index(Box::new(E::Index(Box::new(idx(v("sched"), 1)), Box::new(v("__k")))), Box::new(iv(5))), iv(1))),
+                                ), alloc::vec![assign("__busy", iv(1))], alloc::vec![]),
+                                assign("__k", add(v("__k"), iv(1))),
+                            ]),
+                            Stmt::If(eq(v("__busy"), iv(0)), alloc::vec![
+                                Stmt::ExprStmt(call("__coro_settle", alloc::vec![v("sched"), v("__sc"), idx(v("__sc"), 3)])),
+                            ], alloc::vec![]),
+                        ], alloc::vec![]),
+                        assign("__si", add(v("__si"), iv(1))),
+                    ]),
+                ]),
+                Stmt::Return(idx(v("__sb"), 3)),
+            ]));
             ordered.push(mkfn("__coro_driver", alloc::vec![("sched", Ty::I64), ("fn", Ty::I64)], alloc::vec![
                 letset("__box", call("__promise_make", alloc::vec![iv(2), iv(0)])),
                 Stmt::ExprStmt(call("__apply", alloc::vec![v("fn"), v("__box"), v("sched"), iv(0)])),
@@ -1572,8 +1691,24 @@ fn box_outer_expr(e: &mut Expr, v: &str) {
             let old = core::mem::replace(e, Expr::Int(0));
             *e = Expr::Index(Box::new(old), Box::new(Expr::Int(0)));
         }
-        // Do not descend into nested lambdas: their lifting handles box access itself.
-        Expr::Lambda(..) => {}
+        // Nested lambdas that ASSIGN `v` are handled by lambda lifting (it boxes the capture
+        // and rewrites reads/writes inside). A lambda that only READS `v` receives the box list
+        // from the outer scope, so its reads must be rewritten to `v[0]` here — this includes
+        // coroutine continuation lambdas produced by the CPS transform.
+        Expr::Lambda(_, body) => {
+            let mut assigned = alloc::collections::BTreeSet::new();
+            collect_assigned(body, &mut assigned);
+            if !assigned.contains(v) {
+                box_outer_stmts(body, v);
+            }
+        }
+        Expr::NamedLambda(_, _, body) => {
+            let mut assigned = alloc::collections::BTreeSet::new();
+            collect_assigned(body, &mut assigned);
+            if !assigned.contains(v) {
+                box_outer_stmts(body, v);
+            }
+        }
         Expr::Bin(_, a, b) => { box_outer_expr(a, v); box_outer_expr(b, v); }
         Expr::Neg(a) | Expr::Not(a) => box_outer_expr(a, v),
         Expr::Call(_, a) => for x in a { box_outer_expr(x, v); },
@@ -5687,8 +5822,12 @@ fn promise_helper_funcs() -> Vec<Func> {
         name: String::from("__promise_coerce"), tparams: Vec::new(),
         params: alloc::vec![(String::from("x"), Ty::I64)], ret: Ty::I64,
         body: alloc::vec![
+            // A promise box has 3 slots; a coroutineScope box has 4 ([state, sid, reactions,
+            // result]). Both are passed through; anything else is wrapped in a fulfilled box.
             Stmt::If(
-                Expr::Bin(BinOp::Eq, Box::new(Expr::Call(String::from("len"), alloc::vec![v("x")])), Box::new(int(3))),
+                Expr::Bin(BinOp::Or,
+                    Box::new(Expr::Bin(BinOp::Eq, Box::new(Expr::Call(String::from("len"), alloc::vec![v("x")])), Box::new(int(3)))),
+                    Box::new(Expr::Bin(BinOp::Eq, Box::new(Expr::Call(String::from("len"), alloc::vec![v("x")])), Box::new(int(5))))),
                 alloc::vec![Stmt::Return(v("x"))],
                 alloc::vec![Stmt::Return(Expr::Call(String::from("__promise_make"), alloc::vec![int(1), v("x")]))],
             ),
@@ -5792,20 +5931,21 @@ fn promise_helper_funcs() -> Vec<Func> {
 /// Builder/suspend bodies are converted into microtask-continuation chains (settling the
 /// coroutine's promise box on `return`/last expression).
 fn kotlin_rewrite_coro_stmts(body: &mut Vec<Stmt>, suspend_names: &[String]) {
-    for st in body.iter_mut() { kotlin_rewrite_coro_stmt(st, suspend_names); }
+    let mut ctr = 0usize;
+    for st in body.iter_mut() { kotlin_rewrite_coro_stmt(st, suspend_names, &mut ctr); }
 }
 
-fn kotlin_rewrite_coro_stmt(st: &mut Stmt, suspend_names: &[String]) {
+fn kotlin_rewrite_coro_stmt(st: &mut Stmt, suspend_names: &[String], ctr: &mut usize) {
     match st {
-        Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => kotlin_rewrite_coro_expr(e, suspend_names),
-        Stmt::IndexAssign(a, i, v) => { kotlin_rewrite_coro_expr(a, suspend_names); kotlin_rewrite_coro_expr(i, suspend_names); kotlin_rewrite_coro_expr(v, suspend_names); }
-        Stmt::FieldAssign(a, _, v) => { kotlin_rewrite_coro_expr(a, suspend_names); kotlin_rewrite_coro_expr(v, suspend_names); }
-        Stmt::If(c, t, e) => { kotlin_rewrite_coro_expr(c, suspend_names); kotlin_rewrite_coro_stmts(t, suspend_names); kotlin_rewrite_coro_stmts(e, suspend_names); }
-        Stmt::While(c, b) => { kotlin_rewrite_coro_expr(c, suspend_names); kotlin_rewrite_coro_stmts(b, suspend_names); }
+        Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => kotlin_rewrite_coro_expr(e, suspend_names, ctr),
+        Stmt::IndexAssign(a, i, v) => { kotlin_rewrite_coro_expr(a, suspend_names, ctr); kotlin_rewrite_coro_expr(i, suspend_names, ctr); kotlin_rewrite_coro_expr(v, suspend_names, ctr); }
+        Stmt::FieldAssign(a, _, v) => { kotlin_rewrite_coro_expr(a, suspend_names, ctr); kotlin_rewrite_coro_expr(v, suspend_names, ctr); }
+        Stmt::If(c, t, e) => { kotlin_rewrite_coro_expr(c, suspend_names, ctr); kotlin_rewrite_coro_stmts(t, suspend_names); kotlin_rewrite_coro_stmts(e, suspend_names); }
+        Stmt::While(c, b) => { kotlin_rewrite_coro_expr(c, suspend_names, ctr); kotlin_rewrite_coro_stmts(b, suspend_names); }
         Stmt::Block(b) => kotlin_rewrite_coro_stmts(b, suspend_names),
-        Stmt::Labeled(_, inner) => kotlin_rewrite_coro_stmt(inner, suspend_names),
+        Stmt::Labeled(_, inner) => kotlin_rewrite_coro_stmt(inner, suspend_names, ctr),
         Stmt::Try(t, _, _, h, fin) => { kotlin_rewrite_coro_stmts(t, suspend_names); kotlin_rewrite_coro_stmts(h, suspend_names); kotlin_rewrite_coro_stmts(fin, suspend_names); }
-        Stmt::ForEach(_, c, b) => { kotlin_rewrite_coro_expr(c, suspend_names); kotlin_rewrite_coro_stmts(b, suspend_names); }
+        Stmt::ForEach(_, c, b) => { kotlin_rewrite_coro_expr(c, suspend_names, ctr); kotlin_rewrite_coro_stmts(b, suspend_names); }
         _ => {}
     }
 }
@@ -5817,21 +5957,21 @@ fn kotlin_coro_lambda(body: Vec<Stmt>) -> Expr {
     )
 }
 
-fn kotlin_rewrite_coro_expr(e: &mut Expr, suspend_names: &[String]) {
+fn kotlin_rewrite_coro_expr(e: &mut Expr, suspend_names: &[String], ctr: &mut usize) {
     // Recurse into children first.
     match e {
-        Expr::Bin(_, a, b) => { kotlin_rewrite_coro_expr(a, suspend_names); kotlin_rewrite_coro_expr(b, suspend_names); }
-        Expr::Neg(a) | Expr::Not(a) => kotlin_rewrite_coro_expr(a, suspend_names),
-        Expr::Call(_, a) => { for x in a.iter_mut() { kotlin_rewrite_coro_expr(x, suspend_names); } }
-        Expr::Method(r, _, a) => { kotlin_rewrite_coro_expr(r, suspend_names); for x in a.iter_mut() { kotlin_rewrite_coro_expr(x, suspend_names); } }
-        Expr::Index(a, b) => { kotlin_rewrite_coro_expr(a, suspend_names); kotlin_rewrite_coro_expr(b, suspend_names); }
-        Expr::Record(fs) => for (_, v) in fs.iter_mut() { kotlin_rewrite_coro_expr(v, suspend_names); },
-        Expr::Dict(kv) => for (k, v) in kv.iter_mut() { kotlin_rewrite_coro_expr(k, suspend_names); kotlin_rewrite_coro_expr(v, suspend_names); },
-        Expr::List(xs) => for x in xs.iter_mut() { kotlin_rewrite_coro_expr(x, suspend_names); },
-        Expr::Field(a, _) => kotlin_rewrite_coro_expr(a, suspend_names),
+        Expr::Bin(_, a, b) => { kotlin_rewrite_coro_expr(a, suspend_names, ctr); kotlin_rewrite_coro_expr(b, suspend_names, ctr); }
+        Expr::Neg(a) | Expr::Not(a) => kotlin_rewrite_coro_expr(a, suspend_names, ctr),
+        Expr::Call(_, a) => { for x in a.iter_mut() { kotlin_rewrite_coro_expr(x, suspend_names, ctr); } }
+        Expr::Method(r, _, a) => { kotlin_rewrite_coro_expr(r, suspend_names, ctr); for x in a.iter_mut() { kotlin_rewrite_coro_expr(x, suspend_names, ctr); } }
+        Expr::Index(a, b) => { kotlin_rewrite_coro_expr(a, suspend_names, ctr); kotlin_rewrite_coro_expr(b, suspend_names, ctr); }
+        Expr::Record(fs) => for (_, v) in fs.iter_mut() { kotlin_rewrite_coro_expr(v, suspend_names, ctr); },
+        Expr::Dict(kv) => for (k, v) in kv.iter_mut() { kotlin_rewrite_coro_expr(k, suspend_names, ctr); kotlin_rewrite_coro_expr(v, suspend_names, ctr); },
+        Expr::List(xs) => for x in xs.iter_mut() { kotlin_rewrite_coro_expr(x, suspend_names, ctr); },
+        Expr::Field(a, _) => kotlin_rewrite_coro_expr(a, suspend_names, ctr),
         Expr::Lambda(_, b) | Expr::NamedLambda(_, _, b) => kotlin_rewrite_coro_stmts(b, suspend_names),
         Expr::LambdaCases(cases) => for (_, b) in cases.iter_mut() { kotlin_rewrite_coro_stmts(b, suspend_names); },
-        Expr::TryWith(b, arms) => { kotlin_rewrite_coro_expr(b, suspend_names); for (_, _, h) in arms.iter_mut() { kotlin_rewrite_coro_expr(h, suspend_names); } }
+        Expr::TryWith(b, arms) => { kotlin_rewrite_coro_expr(b, suspend_names, ctr); for (_, _, h) in arms.iter_mut() { kotlin_rewrite_coro_expr(h, suspend_names, ctr); } }
         _ => {}
     }
     match e {
@@ -5842,7 +5982,7 @@ fn kotlin_rewrite_coro_expr(e: &mut Expr, suspend_names: &[String]) {
                     let body_opt = match last { Expr::Lambda(_, body) => Some(core::mem::take(body)), _ => None };
                     if let Some(body) = body_opt {
                         let mut found = false;
-                        let transformed = kotlin_chain(body, "__box", &mut found, 0);
+                        let transformed = kotlin_chain(body, "__box", &mut found, 0, ctr);
                         let lam = kotlin_coro_lambda(transformed);
                         *e = Expr::Call(String::from("__coro_driver"), alloc::vec![
                             Expr::Call(String::from("__sched_new"), Vec::new()), lam,
@@ -5856,7 +5996,7 @@ fn kotlin_rewrite_coro_expr(e: &mut Expr, suspend_names: &[String]) {
                     let body_opt = match last { Expr::Lambda(_, body) => Some(core::mem::take(body)), _ => None };
                     if let Some(body) = body_opt {
                         let mut found = false;
-                        let transformed = kotlin_chain(body, "__box", &mut found, 0);
+                        let transformed = kotlin_chain(body, "__box", &mut found, 0, ctr);
                         let lam = kotlin_coro_lambda(transformed);
                         let call = Expr::Call(String::from("__coro_launch"), alloc::vec![
                             Expr::Var(String::from("__sched")), Expr::Var(String::from("__scope")), lam,
@@ -5868,12 +6008,95 @@ fn kotlin_rewrite_coro_expr(e: &mut Expr, suspend_names: &[String]) {
                     }
                 }
             }
+            if n == "supervisorScope" && !args.is_empty() {
+                if let Some(last) = args.last_mut() {
+                    let body_opt = match last { Expr::Lambda(_, body) => Some(core::mem::take(body)), _ => None };
+                    if let Some(body) = body_opt {
+                        let mut found = false;
+                        let transformed = kotlin_chain(body, "__box", &mut found, 0, ctr);
+                        let lam = kotlin_coro_lambda(transformed);
+                        let call = Expr::Call(String::from("__coro_scope"), alloc::vec![
+                            Expr::Var(String::from("__sched")), lam,
+                        ]);
+                        *e = Expr::Call(String::from("__await"), alloc::vec![call]);
+                        return;
+                    }
+                }
+            }
+            if n == "withContext" && args.len() >= 2 {
+                // withContext(Dispatchers.X) { body }: dispatch is cooperative in this subset; the
+                // body runs like a coroutineScope and its result is awaited.
+                if let Some(last) = args.last_mut() {
+                    let body_opt = match last { Expr::Lambda(_, body) => Some(core::mem::take(body)), _ => None };
+                    if let Some(body) = body_opt {
+                        let mut found = false;
+                        let transformed = kotlin_chain(body, "__box", &mut found, 0, ctr);
+                        let lam = kotlin_coro_lambda(transformed);
+                        let call = Expr::Call(String::from("__coro_scope"), alloc::vec![
+                            Expr::Var(String::from("__sched")), lam,
+                        ]);
+                        *e = Expr::Call(String::from("__await"), alloc::vec![call]);
+                        return;
+                    }
+                }
+            }
+            if n == "withTimeoutOrNull" && args.len() >= 2 {
+                // withTimeoutOrNull(ms) { body }: run the body as a scope with a deadline; if it
+                // is still pending at the deadline the scope is cancelled and the result is null.
+                if let Some(last) = args.last_mut() {
+                    let body_opt = match last { Expr::Lambda(_, body) => Some(core::mem::take(body)), _ => None };
+                    if let Some(body) = body_opt {
+                        let mut found = false;
+                        let transformed = kotlin_chain(body, "__box", &mut found, 0, ctr);
+                        let lam = kotlin_coro_lambda(transformed);
+                        let ms = args[0].clone();
+                        *e = Expr::Call(String::from("__coro_timeout"), alloc::vec![
+                            Expr::Var(String::from("__sched")), ms, lam,
+                        ]);
+                        return;
+                    }
+                }
+            }
+            if n == "flowOf" {
+                // flowOf(a, b, c): a cold flow represented as its element list.
+                *e = Expr::Call(String::from("__flow_of"), args.clone());
+                return;
+            }
+            if n == "flow" && !args.is_empty() {
+                // flow { emit(x); ... }: run the builder once with a collector that appends each
+                // emitted value, producing the element list.
+                if let Some(last) = args.last_mut() {
+                    let body_opt = match last { Expr::Lambda(_, body) => Some(core::mem::take(body)), _ => None };
+                    if let Some(body) = body_opt {
+                        let lam = Expr::Lambda(Vec::new(), body);
+                        *e = Expr::Call(String::from("__flow_build"), alloc::vec![lam]);
+                        return;
+                    }
+                }
+            }
+            // withTimeout(ms) { body }: like withTimeoutOrNull but propagates (our subset has no
+            // exceptions here, so it behaves the same and yields the body's value or null).
+            if n == "withTimeout" && args.len() >= 2 {
+                if let Some(last) = args.last_mut() {
+                    let body_opt = match last { Expr::Lambda(_, body) => Some(core::mem::take(body)), _ => None };
+                    if let Some(body) = body_opt {
+                        let mut found = false;
+                        let transformed = kotlin_chain(body, "__box", &mut found, 0, ctr);
+                        let lam = kotlin_coro_lambda(transformed);
+                        let ms = args[0].clone();
+                        *e = Expr::Call(String::from("__coro_timeout"), alloc::vec![
+                            Expr::Var(String::from("__sched")), ms, lam,
+                        ]);
+                        return;
+                    }
+                }
+            }
             if n == "coroutineScope" && !args.is_empty() {
                 if let Some(last) = args.last_mut() {
                     let body_opt = match last { Expr::Lambda(_, body) => Some(core::mem::take(body)), _ => None };
                     if let Some(body) = body_opt {
                         let mut found = false;
-                        let transformed = kotlin_chain(body, "__box", &mut found, 0);
+                        let transformed = kotlin_chain(body, "__box", &mut found, 0, ctr);
                         let lam = kotlin_coro_lambda(transformed);
                         let call = Expr::Call(String::from("__coro_scope"), alloc::vec![
                             Expr::Var(String::from("__sched")), lam,
@@ -5990,45 +6213,208 @@ fn kotlin_settle_returns(stmts: Vec<Stmt>, bx: &str) -> Vec<Stmt> {
 /// Build the coroutine body chain for `body` with result box `box`: statements before the first
 /// `__await` run now; the continuation (awaited value bound to `__av<depth>` + the rest) is queued
 /// on the awaited promise box via `__promise_await`; `return`/last-expression settle the box.
-fn kotlin_chain(body: Vec<Stmt>, bx: &str, found: &mut bool, depth: usize) -> Vec<Stmt> {
+fn kotlin_chain(body: Vec<Stmt>, bx: &str, found: &mut bool, depth: usize, ctr: &mut usize) -> Vec<Stmt> {
     let mut body = body;
-    let pos = body.iter().position(stmt_has_await);
-    match pos {
-        None => {
-            *found = true;
-            // A trailing expression statement is the coroutine's result value.
-            let mut body = body;
-            if let Some(Stmt::ExprStmt(e)) = body.last().cloned() {
-                body.pop();
-                body.push(Stmt::Return(e));
-            }
-            let mut out = kotlin_settle_returns(body, bx);
-            // If the body ended in a trailing expression statement, it is the coroutine's result.
-            // (After settle_returns, a trailing ExprStmt that is not a settle call settles box.)
-            // Detect the common case before conversion: handled by caller's last-expr conversion.
-            if out.is_empty() {
-                out.push(Stmt::ExprStmt(Expr::Call(String::from("__coro_settle"), alloc::vec![Expr::Var(String::from("__sched")), Expr::Var(String::from(bx)), Expr::Int(0)])));
-            }
-            out.push(Stmt::Return(Expr::Int(0)));
-            out
-        }
-        Some(i) => {
-            *found = true;
-            let mut after: Vec<Stmt> = body.split_off(i);
-            let mut await_stmt = after.remove(0);
-            let av = alloc::format!("__av{}", depth);
-            let awaited = take_await_stmt_named(&mut await_stmt, &av).unwrap_or(Expr::Int(0));
-            let box_e = promise_box_of(&awaited);
-            // Reference the result box in the continuation so nested (further-await)
-            // continuations still capture it through this lambda's environment.
-            let mut cont_input: Vec<Stmt> = alloc::vec![Stmt::ExprStmt(Expr::Var(String::from(bx))), await_stmt];
-            cont_input.extend(after);
-            let cont_body = kotlin_chain(cont_input, bx, found, depth + 1);
-            let cont = Expr::Lambda(alloc::vec![av], cont_body);
-            body.push(Stmt::ExprStmt(Expr::Call(String::from("__coro_suspend"), alloc::vec![
-                Expr::Var(String::from("__sched")), Expr::Var(String::from(bx)), box_e, cont, Expr::Var(String::from("__scope")),
+    // A trailing expression statement is the coroutine's result value.
+    if let Some(Stmt::ExprStmt(e)) = body.last().cloned() {
+        body.pop();
+        body.push(Stmt::Return(e));
+    }
+    kotlin_cps(body, bx, found, depth, ctr, true)
+}
+
+/// Does this statement contain a nested suspension point (inside a loop/if) or a top-level one?
+fn stmt_needs_cps(st: &Stmt) -> bool {
+    match st {
+        Stmt::While(_, b) | Stmt::ForEach(_, _, b) | Stmt::Block(b) => body_has_await(b),
+        Stmt::If(_, t, e) => body_has_await(t) || body_has_await(e),
+        Stmt::Try(t, _, _, h, fin) => body_has_await(t) || body_has_await(h) || body_has_await(fin),
+        _ => stmt_has_await(st),
+    }
+}
+
+/// Continuation-passing transformation of a coroutine statement list: splits at every suspension
+/// point (including those nested inside `if`/`while`/`for`), turning loops into self-passing
+/// closures so each iteration's continuation resumes on the scheduler. When a list has no
+/// remaining suspension points, `return`s settle the coroutine result box and `top` marks the
+/// function body's end (which settles an implicit 0 result).
+fn kotlin_cps(body: Vec<Stmt>, bx: &str, found: &mut bool, depth: usize, ctr: &mut usize, top: bool) -> Vec<Stmt> {
+    if body.is_empty() {
+        let mut out = Vec::new();
+        if top {
+            out.push(Stmt::ExprStmt(Expr::Call(String::from("__coro_settle"), alloc::vec![
+                Expr::Var(String::from("__sched")), Expr::Var(String::from(bx)), Expr::Int(0),
             ])));
-            body
+        }
+        out.push(Stmt::Return(Expr::Int(0)));
+        return out;
+    }
+    let mut it = body.into_iter();
+    let first = it.next().unwrap();
+    let rest: Vec<Stmt> = it.collect();
+    match first {
+        // A simple statement with a top-level suspension point: suspend on it and continue in a
+        // continuation lambda with the remaining statements.
+        mut st @ (Stmt::Let(..) | Stmt::Assign(..) | Stmt::ExprStmt(..) | Stmt::Return(..) | Stmt::Throw(..))
+            if stmt_has_await(&st) =>
+        {
+            *found = true;
+            let av = alloc::format!("__av{}", depth);
+            let awaited = take_await_stmt_named(&mut st, &av).unwrap_or(Expr::Int(0));
+            let box_e = promise_box_of(&awaited);
+            let mut cont_input: Vec<Stmt> = alloc::vec![Stmt::ExprStmt(Expr::Var(String::from(bx)))];
+            cont_input.push(st);
+            cont_input.extend(rest);
+            let cont_body = kotlin_cps(cont_input, bx, found, depth + 1, ctr, top);
+            let cont = Expr::Lambda(alloc::vec![av], cont_body);
+            return alloc::vec![Stmt::ExprStmt(Expr::Call(String::from("__coro_suspend"), alloc::vec![
+                Expr::Var(String::from("__sched")), Expr::Var(String::from(bx)), box_e, cont, Expr::Var(String::from("__scope")),
+            ]))];
+        }
+        // `if` with a suspension inside a branch: continue the rest of the list inside both
+        // branches (the branch that runs performs the remaining awaits / settles the box).
+        Stmt::If(c, t, e) if body_has_await(&t) || body_has_await(&e) => {
+            *found = true;
+            let mut t2 = t; t2.extend(rest.clone());
+            let mut e2 = e; e2.extend(rest);
+            let tc = kotlin_cps(t2, bx, found, depth, ctr, top);
+            let ec = kotlin_cps(e2, bx, found, depth, ctr, top);
+            return alloc::vec![Stmt::If(c, tc, ec)];
+        }
+        // `while (cond) { body }` with a suspension in the body: each iteration is a
+        // self-referential closure that re-invokes itself after its continuations finish.
+        Stmt::While(c, b) if body_has_await(&b) => {
+            *found = true;
+            *ctr += 1;
+            let n = *ctr;
+            let cell = alloc::format!("__loopcell_{}", n);
+            let fname = alloc::format!("__loopfn_{}", n);
+            let callname = alloc::format!("__loopcall_{}", n);
+            let nextp = alloc::format!("__next_{}", n);
+            let restp = alloc::format!("__rest_{}", n);
+            let selfp = alloc::format!("__self_{}", n);
+            // Recursion goes through a 1-element cell captured by the closure, so the closure
+            // calls the latest value of itself after each suspension continuation.
+            let rec = alloc::vec![
+                Stmt::Let(fname.clone(), None, Expr::Index(Box::new(Expr::Var(cell.clone())), Box::new(Expr::Int(0)))),
+                Stmt::ExprStmt(Expr::Call(fname.clone(), alloc::vec![Expr::Var(fname.clone()), Expr::Var(nextp.clone())])),
+            ];
+            let mut inner = b; inner.extend(rec);
+            let inner_cps = kotlin_cps(inner, bx, found, depth, ctr, false);
+            // When the loop condition is false, invoke the continuation for the statements that
+            // follow the loop (created below and passed as the second argument).
+            let lam = Expr::Lambda(alloc::vec![selfp.clone(), nextp.clone()], alloc::vec![
+                Stmt::If(c, inner_cps, alloc::vec![Stmt::ExprStmt(Expr::Call(nextp.clone(), Vec::new()))]),
+            ]);
+            let rest_cps = kotlin_cps(rest, bx, found, depth, ctr, top);
+            let rest_lam = Expr::Lambda(Vec::new(), rest_cps);
+            return alloc::vec![
+                Stmt::Let(restp.clone(), None, rest_lam),
+                Stmt::Let(cell.clone(), None, Expr::List(alloc::vec![Expr::Int(0)])),
+                Stmt::IndexAssign(Expr::Var(cell.clone()), Expr::Int(0), lam),
+                Stmt::Let(callname.clone(), None, Expr::Index(Box::new(Expr::Var(cell.clone())), Box::new(Expr::Int(0)))),
+                Stmt::ExprStmt(Expr::Call(callname.clone(), alloc::vec![Expr::Var(callname.clone()), Expr::Var(restp.clone())])),
+            ];
+        }
+        // `for (x in coll) { body }` with a suspension in the body: lower to an index loop with
+        // an explicit iterator + index (the index is boxed by lambda-capture analysis so the
+        // recursive iteration sees the updated value).
+        Stmt::ForEach(var, coll, b) if body_has_await(&b) => {
+            *found = true;
+            *ctr += 1;
+            let n = *ctr;
+            let cell = alloc::format!("__loopcell_{}", n);
+            let fname = alloc::format!("__loopfn_{}", n);
+            let callname = alloc::format!("__loopcall_{}", n);
+            let nextp = alloc::format!("__next_{}", n);
+            let restp = alloc::format!("__rest_{}", n);
+            let selfp = alloc::format!("__self_{}", n);
+            let iter_name = alloc::format!("__iter_{}", n);
+            let idx_name = alloc::format!("__idx_{}", n);
+            let rec = alloc::vec![
+                Stmt::Let(fname.clone(), None, Expr::Index(Box::new(Expr::Var(cell.clone())), Box::new(Expr::Int(0)))),
+                Stmt::ExprStmt(Expr::Call(fname.clone(), alloc::vec![Expr::Var(fname.clone()), Expr::Var(nextp.clone())])),
+            ];
+            let cond = Expr::Bin(BinOp::Lt,
+                Box::new(Expr::Var(idx_name.clone())),
+                Box::new(Expr::Call(String::from("len"), alloc::vec![Expr::Var(iter_name.clone())])));
+            let elem = Expr::Index(Box::new(Expr::Var(iter_name.clone())), Box::new(Expr::Var(idx_name.clone())));
+            let inc = Stmt::Assign(idx_name.clone(), Expr::Bin(BinOp::Add,
+                Box::new(Expr::Var(idx_name.clone())), Box::new(Expr::Int(1))));
+            let mut inner = alloc::vec![Stmt::Let(var.clone(), None, elem), inc];
+            inner.extend(b); inner.extend(rec);
+            let inner_cps = kotlin_cps(inner, bx, found, depth, ctr, false);
+            let lam = Expr::Lambda(alloc::vec![selfp.clone(), nextp.clone()], alloc::vec![
+                Stmt::If(cond, inner_cps, alloc::vec![Stmt::ExprStmt(Expr::Call(nextp.clone(), Vec::new()))]),
+            ]);
+            let rest_cps = kotlin_cps(rest, bx, found, depth, ctr, top);
+            let rest_lam = Expr::Lambda(Vec::new(), rest_cps);
+            return alloc::vec![
+                Stmt::Let(iter_name.clone(), None, coll),
+                Stmt::Let(idx_name.clone(), None, Expr::Int(0)),
+                Stmt::Let(restp.clone(), None, rest_lam),
+                Stmt::Let(cell.clone(), None, Expr::List(alloc::vec![Expr::Int(0)])),
+                Stmt::IndexAssign(Expr::Var(cell.clone()), Expr::Int(0), lam),
+                Stmt::Let(callname.clone(), None, Expr::Index(Box::new(Expr::Var(cell.clone())), Box::new(Expr::Int(0)))),
+                Stmt::ExprStmt(Expr::Call(callname.clone(), alloc::vec![Expr::Var(callname.clone()), Expr::Var(restp.clone())])),
+            ];
+        }
+        // `try { body } finally { fin }` with a suspension in the body: the finally block runs
+        // when the try body finishes normally or when the coroutine is cancelled while suspended
+        // (exactly once, guarded by a flag cell).
+        Stmt::Try(t, cv, ct, h, fin) if !fin.is_empty() && (body_has_await(&t) || body_has_await(&h)) => {
+            *found = true;
+            *ctr += 1;
+            let n = *ctr;
+            let flag = alloc::format!("__finflag_{}", n);
+            let run_fin: Vec<Stmt> = alloc::vec![
+                Stmt::If(Expr::Bin(BinOp::Eq, Box::new(Expr::Index(Box::new(Expr::Var(flag.clone())), Box::new(Expr::Int(0)))), Box::new(Expr::Int(0))), alloc::vec![
+                    Stmt::IndexAssign(Expr::Var(flag.clone()), Expr::Int(0), Expr::Int(1)),
+                ].into_iter().chain(fin.clone()).collect(), Vec::new()),
+            ];
+            // Register the cancellation handler on the current coroutine box.
+            let handler = Expr::Lambda(Vec::new(), run_fin.clone());
+            let mut out: Vec<Stmt> = alloc::vec![
+                Stmt::Let(flag.clone(), None, Expr::List(alloc::vec![Expr::Int(0)])),
+                Stmt::Let(String::from("__finreact"), None, handler),
+                Stmt::IndexAssign(Expr::Var(String::from("__box")), Expr::Int(2),
+                    Expr::Call(String::from("__list_push"), alloc::vec![
+                        Expr::Index(Box::new(Expr::Var(String::from("__box"))), Box::new(Expr::Int(2))),
+                        Expr::Var(String::from("__finreact")),
+                    ])),
+            ];
+            // CPS the try/catch body, then run the guarded finally and the rest.
+            let mut tbody: Vec<Stmt> = t.clone();
+            tbody.extend(run_fin.clone());
+            if !h.is_empty() {
+                // catch body also runs finally then rest
+                let mut hbody: Vec<Stmt> = h.clone();
+                hbody.extend(run_fin.clone());
+                let mut after_h: Vec<Stmt> = hbody;
+                after_h.extend(rest.clone());
+                let hcps = kotlin_cps(after_h, bx, found, depth, ctr, top);
+                let mut try_and_fin: Vec<Stmt> = tbody;
+                try_and_fin.extend(rest);
+                let tcps = kotlin_cps(try_and_fin, bx, found, depth, ctr, top);
+                let _ = (cv, ct);
+                out.push(Stmt::Try(tcps, None, None, hcps, Vec::new()));
+                return out;
+            }
+            let mut all: Vec<Stmt> = tbody;
+            all.extend(rest);
+            let cps = kotlin_cps(all, bx, found, depth, ctr, top);
+            out.push(Stmt::Block(cps));
+            return out;
+        }
+        // `{ ... }` block with a suspension: splice it into the statement list.
+        Stmt::Block(b) if body_has_await(&b) => {
+            let mut nb = b; nb.extend(rest);
+            return kotlin_cps(nb, bx, found, depth, ctr, top);
+        }
+        other => {
+            let mut out = kotlin_settle_returns(alloc::vec![other], bx);
+            out.extend(kotlin_cps(rest, bx, found, depth, ctr, top));
+            return out;
         }
     }
 }
@@ -6038,7 +6424,8 @@ fn kotlin_chain(body: Vec<Stmt>, bx: &str, found: &mut bool, depth: usize) -> Ve
 fn kotlin_suspend_transform(body: Vec<Stmt>, found: &mut bool) -> Vec<Stmt> {
     let mut out: Vec<Stmt> = alloc::vec![Stmt::Let(String::from("__box"), None,
         Expr::Call(String::from("__promise_make"), alloc::vec![Expr::Int(2), Expr::Int(0)]))];
-    out.extend(kotlin_chain(body, "__box", found, 0));
+    let mut ctr = 0usize;
+    out.extend(kotlin_chain(body, "__box", found, 0, &mut ctr));
     // The suspend function returns its result box immediately (the continuations settle it).
     out.push(Stmt::Return(Expr::Var(String::from("__box"))));
     out
@@ -7400,6 +7787,62 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 return emit_type_test(em, b, v, &tyname);
             }
             // Kotlin coroutine builders: run the block synchronously (demo subset).
+            if em.kotlin && name == "Dispatchers.Default" {
+                return Ok(b.const_i64(1));
+            }
+            if em.kotlin && (name == "flowOf" || name == "__flow_of") {
+                let mut vals = Vec::new();
+                for a in args { vals.push(emit_expr(em, b, a)?); }
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &vals));
+            }
+            if em.kotlin && name == "__flow_build" && args.len() == 1 {
+                // The builder lambda body consists of `emit(v)` calls; collect those values.
+                let mut vals = Vec::new();
+                let body_opt: Option<Vec<Stmt>> = match &args[0] {
+                    Expr::Lambda(_, body) => Some(body.clone()),
+                    Expr::ClosureRef(fname, _) => em.funcs.iter().find(|f| &f.name == fname).map(|f| f.body.clone()),
+                    _ => None,
+                };
+                if let Some(body) = body_opt {
+                    for st in &body {
+                        if let Stmt::ExprStmt(Expr::Call(en, ea)) = st {
+                            if en == "emit" && ea.len() == 1 { vals.push(emit_expr(em, b, &ea[0])?); }
+                        }
+                    }
+                }
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &vals));
+            }
+            if em.kotlin && name == "__coro_timeout" && args.len() == 3 {
+                // withTimeoutOrNull(ms) { body }: implemented by the scheduler helper.
+                let sched = emit_expr(em, b, &args[0])?;
+                let ms = emit_expr(em, b, &args[1])?;
+                let f = emit_expr(em, b, &args[2])?;
+                return Ok(b.call(helper_index(em, "__coro_timeout"), &[sched, ms, f], Ty::I64));
+            }
+            if em.kotlin && name == "Mutex" && args.is_empty() {
+                return Ok(b.const_i64(0));
+            }
+            if em.kotlin && name == "emit" && args.len() == 1 {
+                return emit_expr(em, b, &args[0]);
+            }
+            if em.kotlin && name == "flow" && !args.is_empty() {
+                // `flow { ... }` body was parsed as a lambda; run it with `emit` appending into a
+                // list. (The parser turns `flow { }` into a call with a trailing lambda.)
+                let mut vals = Vec::new();
+                for a in args {
+                    if let Expr::Lambda(_, body) = a {
+                        // Collect emitted values by walking statements (literal emit(v) calls).
+                        for st in body {
+                            if let Stmt::ExprStmt(Expr::Call(en, ea)) = st {
+                                if en == "emit" && ea.len() == 1 {
+                                    vals.push(emit_expr(em, b, &ea[0])?);
+                                }
+                            }
+                        }
+                    }
+                }
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &vals));
+            }
             if em.kotlin && (name == "runBlocking" || name == "launch" || name == "async" || name == "coroutineScope") {
                 if let Some(last) = args.last() {
                     // The block arrives either as a raw Lambda or as a lifted ClosureRef.
@@ -7635,6 +8078,9 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 return Ok(b.select(c, a, bb));
             }
             // `new Type()` -> a default record of that struct's fields (0-initialised).
+            if em.kotlin && name == "__new_Channel" {
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[]));
+            }
             if let Some(tyname_full) = name.strip_prefix("__new_") {
                 // Qualified type names (`java.util.ArrayList`, `java.util.ArrayList<>`) use their last
                 // segment; `ArrayList`/`LinkedList` are built in the same new-list path.
@@ -9084,6 +9530,72 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // Kotlin `deferred.await()` -> the deferred value itself (synchronous subset).
             if em.kotlin && mname == "await" && margs.is_empty() {
                 return emit_expr(em, b, recv);
+            }
+            // Kotlin coroutine extras: flow operators, channel send/receive, Mutex.withLock,
+            // List<Deferred>.awaitAll(), withContext/supervisorScope/withTimeout builders.
+            if em.kotlin {
+                match mname.as_str() {
+                    "withLock" if margs.len() == 1 => {
+                        // Mutex.withLock { body }: cooperative single-threaded model -> run body
+                        // inline (the block arrives as a lambda or lifted closure).
+                        let body_opt: Option<Vec<Stmt>> = match &margs[0] {
+                            Expr::Lambda(_, body) => Some(body.clone()),
+                            Expr::ClosureRef(fname, _) => em.funcs.iter().find(|f| &f.name == fname).map(|f| f.body.clone()),
+                            _ => None,
+                        };
+                        let _ = body_opt;
+                        // Invoke the block closure (lambda or lifted closure) with no arguments.
+                        let fv = emit_expr(em, b, &margs[0])?;
+                        return Ok(b.apply(fv, &[]));
+                    }
+                    "send" if margs.len() == 1 => {
+                        // Channel.send(v): append v to the channel list (stored in the receiver var
+                        // when the receiver is a variable; otherwise a fresh list is returned).
+                        let rv = emit_expr(em, b, recv)?;
+                        let v = emit_expr(em, b, &margs[0])?;
+                        let out = b.builtin(easy_lang_ir::B::Append, &[rv, v], Ty::Unit);
+                        if let Expr::Var(n) = &**recv { b.define(n, out); }
+                        return Ok(b.const_i64(0));
+                    }
+                    "receive" if margs.is_empty() => {
+                        // Channel.receive(): pop the first element (FIFO) and return it.
+                        let rv = emit_expr(em, b, recv)?;
+                        let z = b.const_i64(0);
+                        let v = b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, z]);
+                        // Remove the head: rebuild via slice(rv, 1, len(rv)).
+                        let n = b.coll_op(easy_lang_ir::CollOp::Len, &[rv]);
+                        let one = b.const_i64(1);
+                        let rest = b.coll_op(easy_lang_ir::CollOp::Slice, &[rv, one, n]);
+                        if let Expr::Var(nm) = &**recv { b.define(nm, rest); }
+                        return Ok(v);
+                    }
+                    "close" if margs.is_empty() => {
+                        return Ok(b.const_i64(0));
+                    }
+                    "collect" if margs.len() == 1 => {
+                        // Flow.collect { body }: apply body to each element (for-each).
+                        let xs = emit_expr(em, b, recv)?;
+                        let f = emit_expr(em, b, &margs[0])?;
+                        return emit_array_method(em, b, "forEach", xs, f);
+                    }
+                    "map" if margs.len() == 1 && !matches!(recv_kind_of(em, recv), RecvKind::List) => {
+                        // Flow.map { f }: map over the flow's element list.
+                        let xs = emit_expr(em, b, recv)?;
+                        let f = emit_expr(em, b, &margs[0])?;
+                        return emit_array_method(em, b, "map", xs, f);
+                    }
+                    "filter" if margs.len() == 1 && !matches!(recv_kind_of(em, recv), RecvKind::List) => {
+                        let xs = emit_expr(em, b, recv)?;
+                        let f = emit_expr(em, b, &margs[0])?;
+                        return emit_array_method(em, b, "filter", xs, f);
+                    }
+                    "awaitAll" if margs.is_empty() => {
+                        // List<Deferred>.awaitAll(): each element is already its value in the
+                        // synchronous subset; return the list itself.
+                        return emit_expr(em, b, recv);
+                    }
+                    _ => {}
+                }
             }
             // Kotlin enum companion `Color.values()`.
             if mname == "values" && margs.is_empty() {

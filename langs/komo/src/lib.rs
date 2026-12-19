@@ -1,5 +1,10 @@
 //! `komo` — a **Kotlin-like** demo frontend (mock). Core subset only; edge features and the
 //! standard library are intentionally dropped. Built on the shared configurable brace parser.
+//! Coroutines run on the cooperative virtual-time scheduler: `runBlocking`/`launch`/`async`/
+//! `coroutineScope`/`supervisorScope`/`withContext`/`withTimeoutOrNull`, `delay`/`yield`/`join`/
+//! `await`/`cancel`, suspension inside loops and branches (CPS transform), `flow`/`flowOf`/
+//! `collect`/`map`/`filter`, `Channel` send/receive, `Mutex.withLock`, and `try/finally` cleanup
+//! on cancellation.
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
 use alloc::vec::Vec;
@@ -36,3 +41,29 @@ impl Plugin for Komo {
     }
 }
 easy_lang_plugin!(Komo);
+
+
+#[cfg(test)]
+mod tmp_debug_tests {
+    use super::*;
+    #[test]
+    fn dbg_kt_parse() {
+        let srcs = [
+            "fun main() { val ch = Channel<Int>(2); ch.send(7); println(ch.receive()); ch.close() }",
+            "fun main() { val f = flowOf(1, 2, 3); println(f) }",
+            "fun main() { val f = flow { emit(1); emit(2) }; println(f) }",
+            "fun main() { val m = Mutex(); m.withLock { println(1) } }",
+            "fun main() { val x = withContext(Dispatchers.Default) { 42 }; println(x) }",
+            "fun main() { supervisorScope { println(1) } }",
+            "fun main() { println(withTimeoutOrNull(10) { 5 }) }",
+            "fun main() { val a = async { 1 }; val b = async { 2 }; println(listOf(a, b).awaitAll()) }",
+            "fun main() { val xs = listOf(1, 2); xs.map { it * 2 }; println(xs) }",
+        ];
+        for src in srcs {
+            match brace::parse(src, &SYN) {
+                Ok(ast) => { for f in &ast.funcs { eprintln!("SRC {:?} => FN {} body={:?}", &src[..30], f.name, f.body); } }
+                Err(e) => eprintln!("SRC {:?} => ERR {e}", &src[..30]),
+            }
+        }
+    }
+}

@@ -357,7 +357,13 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
         // Java package/import declarations: `package a.b;` / `import java.util.List;` — skip the
         // whole statement (names resolve by qualified name at emit; nothing to generate).
         if p.at_kw("package") || p.at_kw("import") {
-            while !p.at_op(";") && !matches!(p.peek(), Tk::Eof) { p.i += 1; }
+            while !p.at_op(";") && !matches!(p.peek(), Tk::Eof) {
+                // Kotlin/Swift imports are newline-terminated (no `;`): stop at the next
+                // declaration keyword.
+                if syn.kotlin && matches!(p.peek(), Tk::Id(w) if matches!(w.as_str(), "fun" | "class" | "interface" | "object" | "val" | "var" | "enum" | "data" | "sealed" | "const" | "typealias")) { break; }
+                if p.at_op("@") { break; }
+                p.i += 1;
+            }
             if p.at_op(";") { p.i += 1; }
             continue;
         }
@@ -3868,7 +3874,7 @@ impl P {
             } else if self.at_op("[") {
                 self.i += 1; let idx = self.expr()?; self.eat_op("]")?;
                 e = Expr::Index(Box::new(e), Box::new(idx));
-            } else if self.syn.kotlin && self.at_op("{") && matches!(&e, Expr::Var(n) if matches!(n.as_str(), "runBlocking" | "launch" | "async" | "coroutineScope")) {
+            } else if self.syn.kotlin && self.at_op("{") && matches!(&e, Expr::Var(n) if matches!(n.as_str(), "runBlocking" | "launch" | "async" | "coroutineScope" | "supervisorScope" | "flow")) {
                 // Kotlin coroutine builders `runBlocking { ... }`: block is a zero-arg lambda.
                 let body = self.parse_block_as_stmts()?;
                 let n = match e { Expr::Var(n) => n, _ => String::new() };
@@ -3904,7 +3910,7 @@ impl P {
                 args = self.parse_call_args()?;
                 // Kotlin coroutine builders `runBlocking { ... }` / `launch { ... }` / `async { ... }`:
                 // parse the block as a zero-arg lambda.
-                if self.syn.kotlin && matches!(&e, Expr::Var(n) if matches!(n.as_str(), "runBlocking" | "launch" | "async" | "coroutineScope")) && self.at_op("{") {
+                if self.syn.kotlin && matches!(&e, Expr::Var(n) if matches!(n.as_str(), "runBlocking" | "launch" | "async" | "coroutineScope" | "supervisorScope" | "flow")) && self.at_op("{") {
                     let body = self.parse_block_as_stmts()?;
                     args.push(Expr::Lambda(Vec::new(), body));
                     e = Expr::Call(match e { Expr::Var(n) => n, _ => String::new() }, args);
@@ -4307,6 +4313,14 @@ impl P {
                             return Ok(Expr::List(Vec::new()));
                         }
                         return Ok(Expr::Call(alloc::format!("__new_{}", w), Vec::new()));
+                    }
+                    // Kotlin generic construction with arguments: `Channel<Int>(2)`.
+                    if self.syn.kotlin && self.at_op("(") {
+                        self.i += 1;
+                        let mut args = Vec::new();
+                        if !self.at_op(")") { loop { args.push(self.expr()?); if self.at_op(",") { self.i += 1; } else { break; } } }
+                        self.eat_op(")")?;
+                        return Ok(Expr::Call(alloc::format!("__new_{}", w), args));
                     }
                     self.i = save; // not a generic construction; rewind
                 }
