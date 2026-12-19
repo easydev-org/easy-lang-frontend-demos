@@ -467,7 +467,9 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
             continue;
         }
         // JS/TS top-level `const N = 42;` / `let N = ...` (e.g. `export const N = 42;`): a 0-arg
-        // getter function registered as a constant.
+        // getter function registered as a constant. A function-valued binding
+        // (`const f = (x) => ...` / `const f = function (x) {...}`) becomes a normal top-level
+        // function `f` so calls resolve directly and first-class references still work.
         if p.syn.func_keyword == "function" && matches!(p.peek(), Tk::Id(w) if matches!(w.as_str(), "const" | "let" | "var"))
             && matches!(p.peek_n(1), Tk::Id(_)) && matches!(p.peek_n(2), Tk::Op("=")) {
             p.i += 1;
@@ -475,8 +477,22 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
             p.eat_op("=")?;
             let e = p.expr()?;
             p.end_stmt()?;
-            ast.funcs.push(Func { name: n.clone(), tparams: Vec::new(), params: Vec::new(), ret: Ty::I64, body: alloc::vec![Stmt::Return(e)], is_static: true, is_export: false, defaults: Vec::new() });
-            p.const_names.push(n);
+            let fn_val: Option<(Vec<String>, Vec<Stmt>)> = match &e {
+                Expr::Lambda(params, body) => Some((params.clone(), body.clone())),
+                Expr::NamedLambda(_, params, body) => Some((params.clone(), body.clone())),
+                _ => None,
+            };
+            if let Some((params, body)) = fn_val {
+                ast.funcs.push(Func {
+                    name: n.clone(), tparams: Vec::new(),
+                    params: params.into_iter().map(|x| (x, Ty::I64)).collect(),
+                    ret: Ty::I64, body, is_static: false, is_export: false, defaults: Vec::new(),
+                });
+                p.fn_names.insert(n.clone());
+            } else {
+                ast.funcs.push(Func { name: n.clone(), tparams: Vec::new(), params: Vec::new(), ret: Ty::I64, body: alloc::vec![Stmt::Return(e)], is_static: true, is_export: false, defaults: Vec::new() });
+                p.const_names.push(n);
+            }
             continue;
         }
         // Dart top-level `const int N = 42;` / `final int N = 42;` — desugar to a 0-arg function.
