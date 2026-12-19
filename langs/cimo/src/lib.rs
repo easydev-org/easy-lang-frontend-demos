@@ -14,7 +14,10 @@
 //!     value template parameters (`template<int N>` / `template<bool B>`), recursive class and
 //!     function template instantiation with `static const` members, `if constexpr`, `sizeof`,
 //!     `static_assert`, `constexpr` functions, and SFINAE overload selection via
-//!     `enable_if<...>::type` return types with trait partial specializations.
+//!     `enable_if<...>::type` return types with trait partial specializations; C++11 variadic
+//!     templates (type/parameter packs, `sizeof...(pack)`, pack expansion in calls/initializers,
+//!     fold expressions `(xs + ...)`) and C++20 concepts (`concept C = expr` / `requires(...)`,
+//!     constrained template parameters `template<C T>` with overload selection).
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
 
@@ -189,7 +192,7 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
         last_was_meta: false, in_template: false, inst_depth: 0, last_pattern: None, known_templates: Vec::new(), last_func_spec: None,
         generated_consts: alloc::collections::BTreeMap::new(), generated_aliases: alloc::collections::BTreeMap::new(),
         meta_env_cache: alloc::collections::BTreeMap::new(), instantiating: alloc::collections::BTreeSet::new(),
-        const_funcs: alloc::collections::BTreeMap::new(), cur_aliases: Vec::new(), meta_type_args: alloc::collections::BTreeMap::new(), meta_func_headers: alloc::collections::BTreeMap::new(), last_error: None, local_var_types: BTreeMap::new() };
+        const_funcs: alloc::collections::BTreeMap::new(), cur_aliases: Vec::new(), meta_type_args: alloc::collections::BTreeMap::new(), meta_func_headers: alloc::collections::BTreeMap::new(), last_error: None, local_var_types: BTreeMap::new(), concepts: alloc::collections::BTreeMap::new() };
     let mut ast = Ast::new().with_memory(MemoryModel::Arc); // C++ objects => ARC
     while !matches!(p.peek(), Tk::Eof) {
         // `using namespace std;` / `using std::cout;`
@@ -265,7 +268,25 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
             p.i += 1;
             let is_spec = p.at_op("<") && matches!(p.peek_n(1), Tk::Op(">"));
             let params: Vec<TParam> = if is_spec { p.i += 2; Vec::new() } else { p.parse_tparam_list()? };
-            let is_meta = params.iter().any(|t| t.kind != TPKind::Type);
+            // C++20 concept definition: `template<...> concept Name = expr;`
+            if p.at_kw("concept") {
+                p.i += 1;
+                let cname = p.ident()?;
+                p.eat_op("=")?;
+                let start = p.i;
+                let mut depth = 0i32;
+                while !matches!(p.peek(), Tk::Eof) {
+                    if p.at_op("(") || p.at_op("{") || p.at_op("[") || p.at_op("<") { depth += 1; }
+                    else if p.at_op(")") || p.at_op("}") || p.at_op("]") || p.at_op(">") { depth -= 1; }
+                    else if p.at_op(";") && depth <= 0 { break; }
+                    p.i += 1;
+                }
+                let toks = p.t[start..p.i].to_vec();
+                if p.at_op(";") { p.i += 1; }
+                p.concepts.insert(cname, ConceptDef { params, toks });
+                continue;
+            }
+            let is_meta = params.iter().any(|t| t.kind != TPKind::Type || t.pack || t.concept.is_some());
             // Class template (generic, partial, or explicit specialization) vs function template.
             let j = p.i;
             let is_class = matches!(p.t.get(j), Some(Tk::Id(w)) if w == "class" || w == "struct");
@@ -331,7 +352,7 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
                     // recorded by parse_meta_func_body
                 } else {
                     // Type-only function template: record parameters for the mono pipeline.
-                    p.func_params.insert(f.name.clone(), tps.iter().map(|n| TParam { name: n.clone(), kind: TPKind::Type }).collect());
+                    p.func_params.insert(f.name.clone(), tps.iter().map(|n| TParam { name: n.clone(), kind: TPKind::Type, pack: false, concept: None }).collect());
                     ast.funcs.push(f);
                 }
             }
@@ -464,6 +485,9 @@ fn tokenize(src: &str) -> Result<Vec<Tk>, String> {
             out.push(Tk::Str(st));
             continue;
         }
+        if i + 2 < b.len() && &b[i..i + 3] == b"..." {
+            out.push(Tk::Op("...")); i += 3; continue;
+        }
         let two: Option<&'static str> = if i + 1 < b.len() {
             match &b[i..i + 2] {
                 b"==" => Some("=="), b"!=" => Some("!="), b"<=" => Some("<="), b">=" => Some(">="),
@@ -503,13 +527,13 @@ fn is_c_keyword(w: &str) -> bool {
 enum TPKind { Type, Int, Bool }
 
 #[derive(Clone)]
-struct TParam { name: String, kind: TPKind }
+struct TParam { name: String, kind: TPKind, pack: bool, concept: Option<String> }
 
 #[derive(Clone)]
 enum ArgVal { Val(i64), Ty(String) }
 
 #[derive(Clone)]
-enum Pat { AnyType(String), PtrType(String), ExactType(String), AnyVal(String), ExactVal(i64), BoolVal(String), ExprPat(Vec<Tk>) }
+enum Pat { AnyType(String), PtrType(String), ExactType(String), AnyVal(String), ExactVal(i64), BoolVal(String), ExprPat(Vec<Tk>), PackAny(String) }
 
 #[derive(Clone, Debug)]
 enum TArg { Val(i64), Type(String) }
@@ -531,6 +555,9 @@ struct MetaClass {
 }
 
 #[derive(Clone)]
+struct Cand { score: usize, env: MetaEnv, header: MetaHeader, body: Vec<Stmt>, spec_name: Option<String>, tmpl_params: Vec<TParam>, pack_types: Vec<String> }
+
+#[derive(Clone)]
 struct MetaFunc {
     func: Func,
     params: Vec<TParam>,
@@ -543,6 +570,9 @@ struct MetaHeader {
     ret: Vec<Tk>,
     ret_ptr: bool,
     params: Vec<(Vec<Tk>, String)>,
+    /// True for a variadic function parameter pack (`Ts... xs`): the parameter expands to one
+    /// function parameter per element of the template type pack.
+    param_packs: Vec<bool>,
 }
 
 #[derive(Clone)]
@@ -550,10 +580,14 @@ struct MetaEnv {
     vals: alloc::collections::BTreeMap<String, i64>,
     types: alloc::collections::BTreeMap<String, String>,
     bools: alloc::collections::BTreeSet<String>,
+    /// Variadic parameter packs bound to expanded element variable names (`xs` -> xs_0, xs_1, ...).
+    packs: alloc::collections::BTreeMap<String, Vec<String>>,
+    /// Variadic template type packs bound to concrete type names (`Ts` -> [int, double, ...]).
+    type_packs: alloc::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl MetaEnv {
-    fn new() -> Self { MetaEnv { vals: alloc::collections::BTreeMap::new(), types: alloc::collections::BTreeMap::new(), bools: alloc::collections::BTreeSet::new() } }
+    fn new() -> Self { MetaEnv { vals: alloc::collections::BTreeMap::new(), types: alloc::collections::BTreeMap::new(), bools: alloc::collections::BTreeSet::new(), packs: alloc::collections::BTreeMap::new(), type_packs: alloc::collections::BTreeMap::new() } }
 }
 
 fn tokens_text(toks: &[Tk]) -> String {
@@ -623,6 +657,18 @@ fn parse_pat_tokens(toks: &[Tk], decl: &[TParam]) -> Pat {
     Pat::ExprPat(tk.to_vec())
 }
 
+/// Name of the pack variable for a parameter type token slice `Ts...` / `Ts ...`.
+fn mf_param_pack_name(toks: &[Tk]) -> Option<String> {
+    for tk in toks { if let Tk::Id(w) = tk { return Some(w.clone()); } }
+    None
+}
+
+/// Bind the expanded element variable names for a function parameter pack `xs` (`xs_0`, ...) in
+/// the environment so body rewrites can expand `xs...`.
+fn cand_body_env_insert_pack(env: &mut MetaEnv, param_name: &str, names: Vec<String>) {
+    env.packs.insert(param_name.to_string(), names);
+}
+
 fn pat_match(pat: &Pat, arg: &TArg, env: &mut MetaEnv) -> bool {
     match pat {
         Pat::AnyType(n) => { if let TArg::Type(t) = arg { if let Some(old) = env.types.get(n) { return old == t; } env.types.insert(n.clone(), t.clone()); true } else { false } }
@@ -635,6 +681,7 @@ fn pat_match(pat: &Pat, arg: &TArg, env: &mut MetaEnv) -> bool {
             TArg::Val(v) => eval_const_tokens_plain(toks, env).map(|x| x == *v).unwrap_or(false),
             _ => false,
         },
+        Pat::PackAny(_) => true,
     }
 }
 
@@ -1244,6 +1291,14 @@ struct P {
     meta_func_headers: alloc::collections::BTreeMap<String, MetaHeader>,
     last_error: Option<String>,
     local_var_types: BTreeMap<String, String>,
+    /// C++20 concept definitions: `template<...> concept Name = <expr>;`
+    concepts: alloc::collections::BTreeMap<String, ConceptDef>,
+}
+
+#[derive(Clone)]
+struct ConceptDef {
+    params: Vec<TParam>,
+    toks: Vec<Tk>,
 }
 
 impl P {
@@ -1301,6 +1356,8 @@ impl P {
         self.eat_op("<")?;
         let mut out: Vec<TParam> = Vec::new();
         while !self.at_op(">") && !matches!(self.peek(), Tk::Eof) {
+            let mut pack = false;
+            let mut concept: Option<String> = None;
             let kind = if self.at_kw("typename") || self.at_kw("class") {
                 self.i += 1; TPKind::Type
             } else if self.at_kw("int") || self.at_kw("size_t") || self.at_kw("long") || self.at_kw("unsigned") {
@@ -1308,8 +1365,31 @@ impl P {
                 else { self.i += 1; }
                 TPKind::Int
             } else if self.at_kw("bool") { self.i += 1; TPKind::Bool }
+            else if let Tk::Id(cn) = self.peek().clone() {
+                // C++20 constrained template parameter: `template<Concept T>` or `template<Concept... Ts>`.
+                self.i += 1;
+                concept = Some(cn);
+                if self.at_op("...") { self.i += 1; pack = true; }
+                let name = self.ident()?;
+                if self.at_op("...") { self.i += 1; pack = true; }
+                if self.at_op("=") {
+                    self.i += 1;
+                    let mut depth = 0i32;
+                    while !matches!(self.peek(), Tk::Eof) {
+                        if self.at_op("<") { depth += 1; }
+                        else if self.at_op(">") { if depth == 0 { break; } depth -= 1; }
+                        else if self.at_op(",") && depth == 0 { break; }
+                        self.i += 1;
+                    }
+                }
+                out.push(TParam { name, kind: TPKind::Type, pack, concept });
+                if self.at_op(",") { self.i += 1; } else { break; }
+                continue;
+            }
             else { return Err("cimo: bad template parameter".into()) };
+            if self.at_op("...") { self.i += 1; pack = true; }
             let name = self.ident()?;
+            if self.at_op("...") { self.i += 1; pack = true; }
             // Default argument `= void` / `= 0` — skip to the next separator/`>`.
             if self.at_op("=") {
                 self.i += 1;
@@ -1321,7 +1401,7 @@ impl P {
                     self.i += 1;
                 }
             }
-            out.push(TParam { name, kind });
+            out.push(TParam { name, kind, pack, concept });
             if self.at_op(",") { self.i += 1; } else { break; }
         }
         self.eat_op(">")?;
@@ -1432,7 +1512,9 @@ impl P {
         }).collect();
         let ret_ty = ty_from_meta_type(&tokens_text(&header.ret));
         let pattern: Vec<Pat> = header.params.iter().enumerate().map(|(i, (tt, _))| {
-            let _ = i;
+            if header.param_packs.get(i).copied().unwrap_or(false) {
+                if let Some(Tk::Id(w)) = tt.first() { return Pat::PackAny(w.clone()); }
+            }
             if tt.len() >= 2 && matches!(tt.last(), Some(Tk::Op("*") | Tk::Op("&"))) {
                 if let Some(Tk::Id(w)) = tt.first() {
                     if params.iter().any(|p| &p.name == w) { return Pat::PtrType(w.clone()); }
@@ -1596,6 +1678,7 @@ impl P {
         // params
         let pspan = &t[lp + 1..rp];
         let mut params: Vec<(Vec<Tk>, String)> = Vec::new();
+        let mut packs: Vec<bool> = Vec::new();
         if !pspan.is_empty() {
             for piece in Self::split_commas(pspan) {
                 if piece.is_empty() { continue; }
@@ -1609,6 +1692,10 @@ impl P {
                 let mut ty_toks: Vec<Tk> = piece[..ni].to_vec();
                 // strip leading `const`/`typename`/`class`
                 while matches!(ty_toks.first(), Some(Tk::Id(w)) if matches!(w.as_str(), "const" | "typename" | "class" | "struct")) { ty_toks.remove(0); }
+                // variadic function parameter pack `Ts... xs` / `int... xs`: trailing `...`.
+                let mut is_pack = false;
+                if matches!(ty_toks.last(), Some(Tk::Op("..."))) { ty_toks.pop(); is_pack = true; }
+                if matches!(piece.get(ni + 1), Some(Tk::Op("..."))) { is_pack = true; }
                 // trailing `&` is a reference; `*` is pointer (kept)
                 while matches!(ty_toks.last(), Some(Tk::Op("&"))) { ty_toks.pop(); }
                 // arrays `T x[]` -> drop
@@ -1616,10 +1703,11 @@ impl P {
                     ty_toks.clear();
                 }
                 params.push((ty_toks, pname));
+                packs.push(is_pack);
             }
         }
         self.i = hend;
-        Ok((MetaHeader { ret: ret_toks, ret_ptr, params }, fname, spec_args))
+        Ok((MetaHeader { ret: ret_toks, ret_ptr, params, param_packs: packs }, fname, spec_args))
     }
 
     /// Header check for type-only templates that use SFINAE constructs.
@@ -1692,7 +1780,7 @@ impl P {
         if is_meta {
             self.func_params.insert(name.clone(), params.clone());
             let f = Func { name, tparams: Vec::new(), params: params_ast, ret, body, is_static: false, is_export: false, defaults: Vec::new() };
-            self.meta_funcs.push(MetaFunc { func: f.clone(), params, pattern: Vec::new(), header: MetaHeader { ret: Vec::new(), ret_ptr: false, params: Vec::new() } });
+            self.meta_funcs.push(MetaFunc { func: f.clone(), params, pattern: Vec::new(), header: MetaHeader { ret: Vec::new(), ret_ptr: false, params: Vec::new(), param_packs: Vec::new() } });
             return Ok(f);
         }
         if meta_base && is_spec {
@@ -1708,7 +1796,7 @@ impl P {
                 else { Pat::AnyType(String::new()) }
             }).collect();
             let f = Func { name: alloc::format!("{}__{}", name, spec_args.join("_")), tparams: Vec::new(), params: params_ast, ret, body, is_static: false, is_export: false, defaults: Vec::new() };
-            self.meta_func_specs.push((name.clone(), pattern, f.clone(), MetaHeader { ret: alloc::vec![Tk::Id(String::from("int"))], ret_ptr: false, params: f.params.iter().map(|(n, _)| (alloc::vec![Tk::Id(String::from("int"))], n.clone())).collect() }));
+            self.meta_func_specs.push((name.clone(), pattern, f.clone(), MetaHeader { ret: alloc::vec![Tk::Id(String::from("int"))], ret_ptr: false, params: f.params.iter().map(|(n, _)| (alloc::vec![Tk::Id(String::from("int"))], n.clone())).collect(), param_packs: Vec::new() }));
             return Ok(f);
         }
         if is_spec && !spec_args.is_empty() {
@@ -1832,10 +1920,12 @@ impl P {
                 }
             } else {
                 if self.in_template || !self.decl_params.is_empty() {
-                    let pat: Vec<Pat> = self.decl_params.iter().map(|tp| match tp.kind {
-                        TPKind::Type => Pat::AnyType(tp.name.clone()),
-                        TPKind::Int => Pat::AnyVal(tp.name.clone()),
-                        TPKind::Bool => Pat::BoolVal(tp.name.clone()),
+                    let pat: Vec<Pat> = self.decl_params.iter().map(|tp| {
+                        if tp.pack { Pat::PackAny(tp.name.clone()) } else { match tp.kind {
+                            TPKind::Type => Pat::AnyType(tp.name.clone()),
+                            TPKind::Int => Pat::AnyVal(tp.name.clone()),
+                            TPKind::Bool => Pat::BoolVal(tp.name.clone()),
+                        } }
                     }).collect();
                     self.last_pattern = Some((base_name.clone(), pat));
                 } else {
@@ -1844,11 +1934,14 @@ impl P {
             }
             tparams.clear(); // specialization: no template parameters remain
         } else if !self.decl_params.is_empty() {
-            // Generic declaration without written arguments: `template<int N> struct Fact { ... }`.
-            let pat: Vec<Pat> = self.decl_params.iter().map(|tp| match tp.kind {
-                TPKind::Type => Pat::AnyType(tp.name.clone()),
-                TPKind::Int => Pat::AnyVal(tp.name.clone()),
-                TPKind::Bool => Pat::BoolVal(tp.name.clone()),
+            // Generic declaration without written arguments: `template<int N> struct Fact { ... }`
+            // or variadic `template<typename... Ts> struct Tuple { ... }`.
+            let pat: Vec<Pat> = self.decl_params.iter().map(|tp| {
+                if tp.pack { Pat::PackAny(tp.name.clone()) } else { match tp.kind {
+                    TPKind::Type => Pat::AnyType(tp.name.clone()),
+                    TPKind::Int => Pat::AnyVal(tp.name.clone()),
+                    TPKind::Bool => Pat::BoolVal(tp.name.clone()),
+                } }
             }).collect();
             self.last_pattern = Some((base_name.clone(), pat));
         } else {
@@ -2098,10 +2191,13 @@ impl P {
             let name_after = (after_ptr && matches!(self.peek_n(2), Tk::Id(_)))
                 || (matches!(self.peek_n(1), Tk::Id(_)) && matches!(self.peek_n(2), Tk::Op("=") | Tk::Op(";")));
             if name_after {
-                let _ty = self.ident()?;
+                let ty = self.ident()?;
+                let is_ptr = self.at_op("*");
                 while self.at_op("*") || self.at_op("&") { self.i += 1; }
                 let n = self.ident()?;
-                let e = if self.at_op("=") { self.i += 1; self.expr()? } else { Expr::Int(0) };
+                let e = if self.at_op("=") { self.i += 1; self.expr()? }
+                    else if is_ptr { Expr::Int(0) }
+                    else { Expr::Call(alloc::format!("__new_{}", ty), Vec::new()) };
                 self.eat_op(";")?;
                 return Ok(Stmt::Let(n, None, e));
             }
@@ -2652,6 +2748,12 @@ impl P {
     fn postfix(&mut self) -> Result<Expr, String> {
         let mut e = self.primary()?;
         loop {
+            // Pack expansion `xs...` (in brace initializers / argument lists / fold operands).
+            if self.at_op("...") {
+                self.i += 1;
+                e = Expr::Call(String::from("__pack_expand"), alloc::vec![e]);
+                continue;
+            }
             if self.at_op(".") || self.at_op("->") {
                 self.i += 1;
                 let f = self.ident()?;
@@ -2676,6 +2778,87 @@ impl P {
         }
         Ok(e)
     }
+    /// Fold expression after `(`: `(pack op ...)`, `(pack op ... op init)`, `(init op ... op pack)`,
+    /// `(... op pack)`. Returns `None` when no top-level `...` precedes the matching `)`.
+    fn try_parse_fold(&mut self) -> Result<Option<Expr>, String> {
+        let start = self.i;
+        let mut depth = 1i32;
+        let mut dot: Option<usize> = None;
+        let mut close: Option<usize> = None;
+        let mut j = start;
+        while j < self.t.len() {
+            match &self.t[j] {
+                Tk::Op("(") | Tk::Op("[") | Tk::Op("{") => depth += 1,
+                Tk::Op(")") | Tk::Op("]") | Tk::Op("}") => { depth -= 1; if depth == 0 { close = Some(j); break; } }
+                Tk::Op("...") if depth == 1 && dot.is_none() => { dot = Some(j); }
+                _ => {}
+            }
+            j += 1;
+        }
+        let (Some(dot), Some(close)) = (dot, close) else { return Ok(None); };
+        let left: Vec<Tk> = self.t[start..dot].to_vec();
+        let right: Vec<Tk> = self.t[dot + 1..close].to_vec();
+        let op_tok = |tk: &Tk| -> Option<BinOp> {
+            match tk {
+                Tk::Op("+") => Some(BinOp::Add), Tk::Op("*") => Some(BinOp::Mul),
+                Tk::Op("&&") => Some(BinOp::And), Tk::Op("||") => Some(BinOp::Or),
+                _ => None,
+            }
+        };
+        let op_name = |tk: &Tk| -> Option<String> {
+            match tk { Tk::Op(o) => Some(String::from(*o)), _ => None }
+        };
+        // Parse a token slice as an expression with a sub-parser.
+        let parse_slice = |toks: &[Tk]| -> Result<Expr, String> {
+            if toks.is_empty() { return Err("cimo: empty fold operand".into()); }
+            let mut sub = P { t: toks.to_vec(), i: 0, cur_fields: Vec::new(), cur_locals: Vec::new(), enums: Vec::new(),
+                class_params: alloc::collections::BTreeMap::new(), func_params: alloc::collections::BTreeMap::new(),
+                meta_classes: Vec::new(), meta_funcs: Vec::new(), meta_func_specs: Vec::new(), meta_consts: alloc::collections::BTreeMap::new(),
+                meta_cache: alloc::collections::BTreeMap::new(), generated_structs: Vec::new(), generated_funcs: Vec::new(),
+                concrete_funcs: alloc::collections::BTreeSet::new(), decl_params: Vec::new(), cur_consts: Vec::new(),
+                last_was_meta: false, in_template: false, inst_depth: 0, last_pattern: None, known_templates: Vec::new(), last_func_spec: None,
+                generated_consts: alloc::collections::BTreeMap::new(), generated_aliases: alloc::collections::BTreeMap::new(),
+                meta_env_cache: alloc::collections::BTreeMap::new(), instantiating: alloc::collections::BTreeSet::new(),
+                const_funcs: alloc::collections::BTreeMap::new(), cur_aliases: Vec::new(), meta_type_args: alloc::collections::BTreeMap::new(),
+                meta_func_headers: alloc::collections::BTreeMap::new(), last_error: None, local_var_types: BTreeMap::new(),
+                concepts: alloc::collections::BTreeMap::new() };
+            sub.expr()
+        };
+        self.i = close + 1;
+        // Binary left fold `(init op ... op pack)`: an operator appears after `...` and the
+        // left side also ends with the same operator.
+        if !left.is_empty() && !right.is_empty() && op_tok(&right[0]).is_some() && op_tok(left.last().unwrap()).is_some() && right.len() > 1 {
+            let op = op_name(&right[0]).unwrap();
+            let init = parse_slice(&left[..left.len() - 1])?;
+            let pack = parse_slice(&right[1..])?;
+            return Ok(Some(Expr::Call(String::from("__fold_pack"), alloc::vec![Expr::Str(op), pack, init, Expr::Bool(true)])));
+        }
+        // Unary right fold `(expr op ...)`.
+        if let Some(last) = left.last() {
+            if op_tok(last).is_some() {
+                let op = op_name(last).unwrap();
+                let lhs = parse_slice(&left[..left.len() - 1])?;
+                if right.is_empty() {
+                    return Ok(Some(Expr::Call(String::from("__fold_pack"), alloc::vec![Expr::Str(op), lhs, Expr::Int(0), Expr::Bool(false)])));
+                }
+                if op_tok(&right[0]).is_some() {
+                    let init = parse_slice(&right[1..])?;
+                    return Ok(Some(Expr::Call(String::from("__fold_pack"), alloc::vec![Expr::Str(op), lhs, init, Expr::Bool(true)])));
+                }
+            }
+        }
+        // Unary left fold `(... op expr)`.
+        if left.is_empty() {
+            if let Some(first) = right.first() {
+                if let Some(op) = op_name(first) {
+                    let rhs = parse_slice(&right[1..])?;
+                    return Ok(Some(Expr::Call(String::from("__fold_pack_left"), alloc::vec![Expr::Str(op), rhs])));
+                }
+            }
+        }
+        Err("cimo: unsupported fold expression".into())
+    }
+
     fn primary(&mut self) -> Result<Expr, String> {
         match self.bump() {
             Tk::Num(n) => Ok(Expr::Int(n)),
@@ -2689,6 +2872,14 @@ impl P {
             Tk::Id(w) if w == "nullptr" || w == "NULL" => Ok(Expr::Int(0)),
             Tk::Id(w) if w == "this" => { self.finish_call(String::from("this")) }
             Tk::Id(w) if w == "sizeof" => {
+                // `sizeof...(pack)`: number of elements in a template/parameter pack.
+                if self.at_op("...") {
+                    self.i += 1;
+                    self.eat_op("(")?;
+                    let name = self.ident()?;
+                    self.eat_op(")")?;
+                    return Ok(Expr::Call(String::from("__sizeof_pack"), alloc::vec![Expr::Str(name)]));
+                }
                 // `sizeof(type-or-expr)`: compile-time size in bytes (resolved during template
                 // instantiation when the argument is a template parameter).
                 if self.at_op("(") {
@@ -2925,7 +3116,14 @@ impl P {
                 self.eat_op("]")?;
                 return Ok(Expr::List(xs));
             }
-            Tk::Op("(") => { let e = self.expr()?; self.eat_op(")")?; Ok(e) }
+            Tk::Op("(") => {
+                // Fold expression `(xs + ...)`, `(xs * ... + init)`, `(... + xs)`: the current
+                // token is just after `(`. Detect a top-level `...` before the matching `)`.
+                if let Some(f) = self.try_parse_fold()? { return Ok(f); }
+                let e = self.expr()?;
+                self.eat_op(")")?;
+                Ok(e)
+            }
             Tk::Op("{") => {
                 // `{ a: 1, b: 2 }` record literal vs `{ 1, 2, 3 }` brace initializer list.
                 let is_record = matches!(self.peek(), Tk::Id(_)) && matches!(self.peek_n(1), Tk::Op(":"));
@@ -2998,12 +3196,28 @@ impl P {
         let mut best: Option<(usize, usize, MetaEnv)> = None; // (score, idx, env)
         for (idx, mc) in self.meta_classes.iter().enumerate() {
             if mc.base != base && mc.base != bshort { continue; }
-            if mc.pattern.len() != args.len() { continue; }
+            let has_pack = mc.pattern.iter().any(|p| matches!(p, Pat::PackAny(_)));
+            if !has_pack && mc.pattern.len() != args.len() { continue; }
             let mut env = MetaEnv::new();
             let mut ok = true;
             let mut score = 0usize;
             let mut seen_names: Vec<String> = Vec::new();
-            for (pat, a) in mc.pattern.iter().zip(args.iter()) {
+            let mut ai = 0usize;
+            for pat in mc.pattern.iter() {
+                if let Pat::PackAny(n) = pat {
+                    // Consumes all remaining arguments as a type pack.
+                    let mut ts: Vec<String> = Vec::new();
+                    while ai < args.len() {
+                        match &args[ai] { TArg::Type(t) => ts.push(t.clone()), TArg::Val(v) => ts.push(alloc::format!("{}", v)) }
+                        ai += 1;
+                    }
+                    env.type_packs.insert(n.clone(), ts);
+                    score += 1;
+                    continue;
+                }
+                if ai >= args.len() { ok = false; break; }
+                let a = &args[ai];
+                ai += 1;
                 if !pat_match(pat, a, &mut env) { ok = false; break; }
                 score += pat_specificity(pat);
                 // A pattern variable repeated across positions constrains the specialization
@@ -3017,7 +3231,7 @@ impl P {
                     seen_names.push(n);
                 }
             }
-            if !ok { continue; }
+            if !ok || ai != args.len() { continue; }
             // A specialization (params empty) outranks a generic template with the same score.
             let bonus = if mc.params.is_empty() { 100 } else { 0 };
             let total = score + bonus;
@@ -3226,6 +3440,17 @@ impl P {
         let subst = subst_type_text(txt, env);
         let compact: String = subst.chars().filter(|c| !c.is_whitespace()).collect();
         let plain = compact.strip_prefix("typename").unwrap_or(&compact);
+        // Local array variable (`int a[N]`): `sizeof(a)` = N * sizeof(element type).
+        if let Some(t) = self.local_var_types.get(plain).cloned() {
+            if let Some(lb) = t.find('[') {
+                if t.ends_with(']') {
+                    let elem = &t[..lb];
+                    if let Ok(n) = t[lb + 1..t.len() - 1].parse::<i64>() {
+                        return n * meta_sizeof_text(elem);
+                    }
+                }
+            }
+        }
         let is_simple = plain.ends_with('*') || plain.ends_with('&') || matches!(plain,
             "char" | "signedchar" | "unsignedchar" | "bool" | "short" | "unsignedshort" |
             "int" | "unsigned" | "unsignedint" | "long" | "float" | "longlong" | "unsignedlong" |
@@ -3463,6 +3688,137 @@ impl P {
         }
     }
 
+    /// Check a C++20 concept `concept Name = expr;` against a concrete type. `expr` is either a
+    /// constant boolean expression (e.g. `sizeof(T) == 4`) or a `requires(...) { ... }` expression
+    /// (each requirement is a well-formedness check). Unknown concepts fail closed.
+    fn concept_satisfied(&mut self, cname: &str, ty: &str, depth: usize) -> bool {
+        if depth > 64 { return false; }
+        let def = match self.concepts.get(cname).cloned() { Some(d) => d, None => return false };
+        let mut env = MetaEnv::new();
+        // Bind the concept's first parameter (type) to the tested type; value params are unsupported.
+        if let Some(tp) = def.params.iter().find(|p| p.kind == TPKind::Type) {
+            env.types.insert(tp.name.clone(), ty.to_string());
+        }
+        let toks = def.toks.clone();
+        // `requires(...) { req; req; ... }`
+        if matches!(toks.first(), Some(Tk::Id(w)) if w == "requires") {
+            // Parameter list `(T a, T b)`: bind each parameter name to its (substituted) type.
+            let mut k = 1usize;
+            if matches!(toks.get(k), Some(Tk::Op("("))) {
+                let pstart = k + 1;
+                let mut d = 0i32;
+                while k < toks.len() {
+                    match &toks[k] { Tk::Op("(") => d += 1, Tk::Op(")") => { d -= 1; if d == 0 { break; } }, _ => {} }
+                    k += 1;
+                }
+                let inner = &toks[pstart..k];
+                if k < toks.len() { k += 1; }
+                for piece in Self::split_commas(inner) {
+                    let mut ids: Vec<String> = Vec::new();
+                    for tk in &piece { if let Tk::Id(w) = tk { ids.push(w.clone()); } }
+                    if ids.len() >= 2 {
+                        let pname = ids.last().unwrap().clone();
+                        let mut tyname = ids[0].clone();
+                        if let Some(t) = env.types.get(&tyname) { tyname = t.clone(); }
+                        env.types.insert(pname, tyname);
+                    }
+                }
+            }
+            if !matches!(toks.get(k), Some(Tk::Op("{"))) { return false; }
+            // gather the brace body and split into requirements by `;`
+            let mut body: Vec<Tk> = Vec::new();
+            let mut d = 0i32;
+            let mut j = k;
+            while j < toks.len() {
+                match &toks[j] {
+                    Tk::Op("{") => { d += 1; if d == 1 { j += 1; continue; } }
+                    Tk::Op("}") => { d -= 1; if d == 0 { break; } }
+                    _ => {}
+                }
+                body.push(toks[j].clone());
+                j += 1;
+            }
+            for req in Self::split_commas(&body.iter().cloned().map(|t| if matches!(&t, Tk::Op(";")) { Tk::Op(",") } else { t }).collect::<Vec<_>>()) {
+                if req.is_empty() { continue; }
+                if !self.requires_expr_ok(&req, &env, depth + 1) { return false; }
+            }
+            return true;
+        }
+        // plain boolean constant expression
+        self.eval_const_tokens(&toks, &env, depth + 1) == Some(1)
+    }
+
+    /// Is a single `requires` requirement expression well-formed for the types in `env`?
+    /// Supports arithmetic/comparison (`a + b`, `a < b`), string concatenation, member access
+    /// (`a.x`), method calls (`a.f()`), and nested type requirements (`typename T::value_type`).
+    fn requires_expr_ok(&mut self, req: &[Tk], env: &MetaEnv, depth: usize) -> bool {
+        if depth > 32 { return false; }
+        if req.is_empty() { return true; }
+        // `typename X::member` / `X::member` type requirement
+        if matches!(req.first(), Some(Tk::Id(w)) if w == "typename") { return true; }
+        // Determine operand types: collect identifier -> type from env.types (concept params).
+        let ty_of = |name: &str| -> Option<String> {
+            env.types.get(name).cloned()
+        };
+        // Walk tokens: an operator applied to operands of a known type must be supported.
+        let mut i = 0usize;
+        let mut last_ty: Option<String> = None;
+        while i < req.len() {
+            match &req[i] {
+                Tk::Id(w) => {
+                    if let Some(t) = ty_of(w) { last_ty = Some(t); }
+                    else if let Some(t) = self.local_var_types.get(w) { last_ty = Some(t.clone()); }
+                    // member access `.f` / method call `.f(...)`
+                    if matches!(req.get(i + 1), Some(Tk::Op(".")) | Some(Tk::Op("->"))) {
+                        if let Some(Tk::Id(member)) = req.get(i + 2) {
+                            let is_call = matches!(req.get(i + 3), Some(Tk::Op("(")));
+                            let t = last_ty.clone().unwrap_or_else(|| String::from("int"));
+                            if !self.type_has_member(&t, member, is_call) { return false; }
+                        }
+                    }
+                    i += 1;
+                }
+                Tk::Op(op) if matches!(*op, "+" | "-" | "*" | "/" | "%" | "<" | ">" | "<=" | ">=" | "==" | "!=" | "&&" | "||") => {
+                    let t = last_ty.clone().unwrap_or_else(|| String::from("int"));
+                    if !self.type_supports_op(&t, op) { return false; }
+                    // reset so the next identifier sets last_ty again
+                    last_ty = None;
+                    i += 1;
+                }
+                _ => { i += 1; }
+            }
+        }
+        true
+    }
+
+    fn type_supports_op(&self, ty: &str, op: &str) -> bool {
+        let t = norm_meta_type(ty);
+        match t.as_str() {
+            "int" | "double" | "bool" => true,
+            "string" => matches!(op, "+" | "<" | ">" | "<=" | ">=" | "==" | "!=" | "&&" | "||"),
+            other => {
+                // user class: look up an operator method or allow arithmetic for numeric wrappers
+                if let Some(mc) = self.meta_classes.iter().find(|mc| mc.base == other) {
+                    let _ = mc;
+                    return matches!(op, "==" | "!=");
+                }
+                false
+            }
+        }
+    }
+
+    fn type_has_member(&self, ty: &str, member: &str, is_call: bool) -> bool {
+        let t = norm_meta_type(ty);
+        if matches!(t.as_str(), "int" | "double" | "bool" | "string") { return false; }
+        let base = ty.split('<').next().unwrap_or(ty);
+        if let Some(mc) = self.meta_classes.iter().find(|mc| mc.base == base || mc.base == t) {
+            let has_method = mc.sd.methods.iter().any(|m| m.name == member);
+            let has_field = mc.sd.fields.iter().any(|(f, _)| f == member);
+            return if is_call { has_method } else { has_method || has_field };
+        }
+        false
+    }
+
     fn eval_global_const(&mut self, name: &str, depth: usize) -> Option<i64> {
         if depth > 64 { return None; }
         let toks = self.meta_consts.get(name)?.last()?.1.clone();
@@ -3478,6 +3834,15 @@ impl P {
         let mut i = 0usize;
         while i < toks.len() {
             if matches!(&toks[i], Tk::Id(w) if w == "sizeof") {
+                // `sizeof...(pack)`: element count of a template/parameter pack.
+                if i + 4 < toks.len() && matches!(toks[i + 1], Tk::Op("...")) && matches!(toks[i + 2], Tk::Op("(")) {
+                    if let Tk::Id(pname) = &toks[i + 3] {
+                        let cnt = env.type_packs.get(pname).map(|v| v.len()).or_else(|| env.packs.get(pname).map(|v| v.len())).unwrap_or(0) as i64;
+                        pre.push(Tk::Num(cnt));
+                        i += 5;
+                        continue;
+                    }
+                }
                 if i + 1 < toks.len() && matches!(toks[i + 1], Tk::Op("(")) {
                     let start = i + 2;
                     let mut j = start;
@@ -3544,6 +3909,13 @@ impl P {
             }
             Expr::Call(n, args) if n == "__sizeof" => {
                 if let Some(Expr::Str(t)) = args.first() { return Some(self.sizeof_text(t, env, depth + 1)); }
+                None
+            }
+            Expr::Call(n, args) if n == "__sizeof_pack" => {
+                if let Some(Expr::Str(t)) = args.first() {
+                    let cnt = env.type_packs.get(t).map(|v| v.len()).or_else(|| env.packs.get(t).map(|v| v.len())).unwrap_or(0) as i64;
+                    return Some(cnt);
+                }
                 None
             }
             Expr::Call(n, args) if n == "__tmpl_static" => {
@@ -3624,6 +3996,7 @@ impl P {
                     Pat::BoolVal(n) => { local.vals.insert(n.clone(), vals[i]); targs.push(TArg::Val(vals[i])); }
                     Pat::AnyType(_) | Pat::PtrType(_) | Pat::ExactType(_) => { ok = false; break; }
                     Pat::ExprPat(_) => { ok = false; break; }
+                    Pat::PackAny(_) => { ok = false; break; }
                 }
             }
             if !ok { continue; }
@@ -3686,12 +4059,45 @@ impl P {
         self.eval_named_func_const(&m, vals, depth + 1)
     }
 
+    /// Deduce a single non-pack parameter pattern from a call argument (used by the variadic
+    /// deduction path). Returns false when the argument does not match.
+    fn bind_deduced_pat(&mut self, pat: &Pat, a: &Expr, env: &mut MetaEnv, score: &mut usize, depth: usize) -> bool {
+        match pat {
+            Pat::AnyVal(n) | Pat::BoolVal(n) => {
+                let v = match self.eval_const_ast(a, env, depth + 1) { Some(v) => v, None => return false };
+                if let Some(old) = env.vals.get(n) { if *old != v { return false; } }
+                env.vals.insert(n.clone(), v);
+                true
+            }
+            Pat::ExactVal(v) => { if self.eval_const_ast(a, env, depth + 1) != Some(*v) { return false; } *score += 2; true }
+            Pat::AnyType(n) => {
+                let t = match self.deduce_expr_type(a, env) { Some(t) => t, None => return false };
+                if let Some(old) = env.types.get(n) { if old != &t { return false; } }
+                env.types.insert(n.clone(), t);
+                true
+            }
+            Pat::ExactType(t) => {
+                if self.deduce_expr_type(a, env).as_deref() != Some(t.as_str()) { return false; }
+                *score += 2;
+                true
+            }
+            Pat::PtrType(n) => {
+                let t = match self.deduce_expr_type(a, env) { Some(t) => t, None => return false };
+                let stem = match t.strip_suffix('*') { Some(s) => String::from(s), None => return false };
+                if let Some(old) = env.types.get(n) { if old != &stem { return false; } }
+                env.types.insert(n.clone(), stem);
+                *score += 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Instantiate a meta function template given explicit template arguments (returns mangled
     /// name on success, None on SFINAE failure). `arg_exprs` may be empty for const contexts.
     fn instantiate_meta_func_by_targs(&mut self, base: &str, targs: Option<&[TArg]>, arity: usize, arg_exprs: &[Expr], depth: usize) -> Option<(String, MetaEnv)> {
         if depth > 128 { return None; }
         // Build candidate list: (score, is_spec, env, header, body_ast)
-        struct Cand { score: usize, env: MetaEnv, header: MetaHeader, body: Vec<Stmt>, spec_name: Option<String>, tmpl_params: Vec<TParam> }
         let mut cands: Vec<Cand> = Vec::new();
         // explicit specializations first
         for (fname, pat, f, h) in self.meta_func_specs.clone() {
@@ -3706,38 +4112,93 @@ impl P {
                 }
             }
             if !ok { continue; }
-            cands.push(Cand { score, env, header: h, body: f.body.clone(), spec_name: Some(f.name.clone()), tmpl_params: Vec::new() });
+            cands.push(Cand { score, env, header: h, body: f.body.clone(), spec_name: Some(f.name.clone()), tmpl_params: Vec::new(), pack_types: Vec::new() });
         }
         for mf in self.meta_funcs.clone() {
             if mf.func.name != base { continue; }
             // Template-parameter pattern: from the value/type template parameters themselves.
+            // A variadic type parameter (`typename... Ts`) becomes `Pat::PackAny`.
             let mut tpat: Vec<Pat> = Vec::new();
+            let mut has_pack = false;
             for tp in &mf.params {
-                tpat.push(match tp.kind {
+                if tp.pack { has_pack = true; }
+                tpat.push(if tp.pack { Pat::PackAny(tp.name.clone()) } else { match tp.kind {
                     TPKind::Type => Pat::AnyType(tp.name.clone()),
                     TPKind::Int => Pat::AnyVal(tp.name.clone()),
                     TPKind::Bool => Pat::BoolVal(tp.name.clone()),
-                });
+                } });
             }
             let mut env = MetaEnv::new();
             let mut ok = true;
             let mut score = 0usize;
             if let Some(ts) = targs {
-                if ts.len() != tpat.len() { continue; }
-                for (p, a) in tpat.iter().zip(ts.iter()) {
-                    if !pat_match(p, a, &mut env) { ok = false; break; }
-                    score += pat_specificity(p);
+                if has_pack {
+                    // Match fixed parameters, then bind the rest to the pack.
+                    let mut ai = 0usize;
+                    for p in tpat.iter() {
+                        if let Pat::PackAny(n) = p {
+                            let mut pts: Vec<String> = Vec::new();
+                            while ai < ts.len() {
+                                match &ts[ai] { TArg::Type(t) => pts.push(t.clone()), TArg::Val(v) => pts.push(alloc::format!("{}", v)) }
+                                ai += 1;
+                            }
+                            env.type_packs.insert(n.clone(), pts);
+                            continue;
+                        }
+                        if ai >= ts.len() { ok = false; break; }
+                        let a = &ts[ai]; ai += 1;
+                        if !pat_match(p, a, &mut env) { ok = false; break; }
+                        score += pat_specificity(p);
+                    }
+                    if ai != ts.len() { ok = false; }
+                } else {
+                    if ts.len() != tpat.len() { continue; }
+                    for (p, a) in tpat.iter().zip(ts.iter()) {
+                        if !pat_match(p, a, &mut env) { ok = false; break; }
+                        score += pat_specificity(p);
+                    }
                 }
             } else {
                 // Deduce template arguments from the call's argument expressions using the
                 // function's declared parameter types.
-                if mf.func.params.len() != arity { continue; }
                 let header = mf.header.clone();
-                if header.params.len() != arity { continue; }
-                for i in 0..arity {
-                    let tt = &header.params[i].0;
-                    let pat = parse_pat_tokens(tt, &mf.params);
-                    let a = &arg_exprs[i];
+                let pack_param = header.param_packs.iter().position(|x| *x);
+                if let Some(pi) = pack_param {
+                    // Variadic parameter pack: fixed params before the pack, the pack consumes the
+                    // remaining call arguments and binds each one's deduced type into `Ts`.
+                    let fixed_before = pi;
+                    let fixed_after = header.params.len() - pi - 1;
+                    if arity < fixed_before + fixed_after { continue; }
+                    for i in 0..fixed_before {
+                        let tt = &header.params[i].0;
+                        let pat = parse_pat_tokens(tt, &mf.params);
+                        let a = &arg_exprs[i];
+                        if !self.bind_deduced_pat(&pat, a, &mut env, &mut score, depth + 1) { ok = false; break; }
+                    }
+                    if !ok { continue; }
+                    let pack_tp = mf.params.iter().find(|tp| tp.pack).map(|tp| tp.name.clone()).unwrap_or_default();
+                    let mut pts: Vec<String> = Vec::new();
+                    let pack_len = arity - fixed_before - fixed_after;
+                    for k in 0..pack_len {
+                        let a = &arg_exprs[fixed_before + k];
+                        match self.deduce_expr_type(a, &env) { Some(t) => pts.push(t), None => { ok = false; break; } }
+                    }
+                    if !ok { continue; }
+                    env.type_packs.insert(pack_tp, pts);
+                    for k in 0..fixed_after {
+                        let i = fixed_before + pack_len + k;
+                        let tt = &header.params[pi + 1 + k].0;
+                        let pat = parse_pat_tokens(tt, &mf.params);
+                        let a = &arg_exprs[i];
+                        if !self.bind_deduced_pat(&pat, a, &mut env, &mut score, depth + 1) { ok = false; break; }
+                    }
+                } else {
+                    if mf.func.params.len() != arity { continue; }
+                    if header.params.len() != arity { continue; }
+                    for i in 0..arity {
+                        let tt = &header.params[i].0;
+                        let pat = parse_pat_tokens(tt, &mf.params);
+                        let a = &arg_exprs[i];
                     match &pat {
                         Pat::AnyVal(n) | Pat::BoolVal(n) => {
                             let v = match self.eval_const_ast(a, &env, depth + 1) {
@@ -3768,23 +4229,54 @@ impl P {
                             score += 1;
                         }
                         Pat::ExprPat(_) => { ok = false; break; }
+                        Pat::PackAny(_) => { ok = false; break; }
                     }
+                }
                 }
             }
             if !ok { continue; }
+            // C++20 constrained template parameters (`template<Addable T>`): check each concept.
+            let mut concepts_ok = true;
+            for tp in &mf.params {
+                if let Some(cn) = &tp.concept {
+                    let ty = if tp.pack {
+                        env.type_packs.get(&tp.name).cloned().unwrap_or_default().into_iter().all(|t| self.concept_satisfied(cn, &t, depth + 1))
+                    } else if let Some(t) = env.types.get(&tp.name) {
+                        self.concept_satisfied(cn, t, depth + 1)
+                    } else { false };
+                    if !ty { concepts_ok = false; break; }
+                }
+            }
+            if !concepts_ok { continue; }
             let header = mf.header.clone();
             if header.params.len() != mf.func.params.len() { continue; }
-            cands.push(Cand { score, env, header, body: mf.func.body.clone(), spec_name: None, tmpl_params: mf.params.clone() });
+            let pack_types = mf.params.iter().filter(|tp| tp.pack).flat_map(|tp| env.type_packs.get(&tp.name).cloned().unwrap_or_default()).collect::<Vec<_>>();
+            cands.push(Cand { score, env, header, body: mf.func.body.clone(), spec_name: None, tmpl_params: mf.params.clone(), pack_types });
         }
         // rank by score (stable)
         cands.sort_by(|a, b| b.score.cmp(&a.score));
         // targs needed for mangling in deduced mode: reconstruct from the winning env
-        for cand in cands {
+        for mut cand in cands {
             // resolve return type (SFINAE check)
             let ret = match self.resolve_meta_type_tokens(&cand.header.ret, &cand.env, depth + 1) {
                 Some(r) => r,
                 None => continue,
             };
+            // Save/restore `last_error` around a candidate whose body rewrite fails so another
+            // overload (e.g. the base case of a recursive variadic template) can still match.
+            let saved_err = self.last_error.clone();
+            let result = self.finish_meta_candidate(base, &mut cand, &ret, targs, depth);
+            if result.is_some() { self.last_error = saved_err; return result; }
+            self.last_error = saved_err;
+        }
+        None
+    }
+
+    /// Complete instantiation of the chosen candidate: register its concrete function and return
+    /// `(mangled_name, env)`. Returns None if the body cannot be rewritten (e.g. recursion into an
+    /// overload with different arity that does not match this candidate).
+    fn finish_meta_candidate(&mut self, base: &str, cand: &mut Cand, ret: &str, targs: Option<&[TArg]>, depth: usize) -> Option<(String, MetaEnv)> {
+        {
             // for deduced calls we need canonical targs AFTER binding; compute from the pattern
             // of the chosen candidates's template params order.
             let targs_vec: Vec<TArg> = if let Some(ts) = targs { ts.to_vec() } else {
@@ -3792,6 +4284,10 @@ impl P {
                 // map, value/bool -> vals map).
                 let mut out = Vec::new();
                 for p in &cand.tmpl_params {
+                    if p.pack {
+                        for t in cand.env.type_packs.get(&p.name).cloned().unwrap_or_default() { out.push(TArg::Type(t)); }
+                        continue;
+                    }
                     match p.kind {
                         TPKind::Type => { if let Some(t) = cand.env.types.get(&p.name) { out.push(TArg::Type(t.clone())); } else { out.push(TArg::Type(String::from("void"))); } }
                         TPKind::Int | TPKind::Bool => { out.push(TArg::Val(*cand.env.vals.get(&p.name).unwrap_or(&0))); }
@@ -3811,11 +4307,11 @@ impl P {
                         self.local_var_types = saved_locals;
                         f2.body = rr?;
                         // refine return type
-                        f2.ret = ty_from_meta_type(&ret);
+                        f2.ret = ty_from_meta_type(ret);
                         self.generated_funcs.push(f2);
                     }
                 }
-                return Some((sn.clone(), cand.env));
+                return Some((sn.clone(), cand.env.clone()));
             }
             if !self.generated_funcs.iter().any(|f| f.name == mangled) && !self.concrete_funcs.contains(&mangled) {
                 let f0 = (self.meta_funcs.iter().find(|mf| mf.func.name == base)?.func.clone());
@@ -3823,10 +4319,30 @@ impl P {
                 // rewrite fails via depth guard; register only after body rewrite.
                 let mut params = Vec::new();
                 for (i, p) in cand.header.params.iter().enumerate() {
-                    let ty = match self.resolve_meta_type_tokens(&p.0, &cand.env, depth + 1) {
-                        Some(t) => ty_from_meta_type(&t),
+                    if cand.header.param_packs.get(i).copied().unwrap_or(false) {
+                        // Variadic parameter pack `Ts... xs`: expand to one parameter per pack type.
+                        let pname = mf_param_pack_name(&p.0).unwrap_or_else(|| p.1.clone());
+                        let types = cand.env.type_packs.get(&pname).cloned().unwrap_or_default();
+                        let mut names: Vec<String> = Vec::new();
+                        for (k, t) in types.iter().enumerate() {
+                            let vn = alloc::format!("{}_{}", p.1, k);
+                            params.push((vn.clone(), ty_from_meta_type(t)));
+                            names.push(vn);
+                        }
+                        // The expanded element variables are locals of the instantiated body, so
+                        // template argument deduction on `f(rest...)` can see their types.
+                        for (k, t) in types.iter().enumerate() {
+                            self.local_var_types.insert(alloc::format!("{}_{}", p.1, k), t.clone());
+                        }
+                        cand_body_env_insert_pack(&mut cand.env, &p.1, names);
+                        continue;
+                    }
+                    let t_res = self.resolve_meta_type_tokens(&p.0, &cand.env, depth + 1);
+                    let ty = match &t_res {
+                        Some(t) => ty_from_meta_type(t),
                         None => Ty::Unit,
                     };
+                    if let Some(t) = &t_res { self.local_var_types.insert(p.1.clone(), t.clone()); }
                     params.push((p.1.clone(), ty));
                 }
                 let mut body_env = cand.env.clone();
@@ -3837,12 +4353,12 @@ impl P {
                 let body_res = self.rewrite_stmts(cand.body.clone(), &body_env, depth + 1);
                 self.local_var_types = saved_locals;
                 let body = body_res?;
-                let f = Func { name: mangled.clone(), tparams: Vec::new(), params, ret: ty_from_meta_type(&ret), body, is_static: false, is_export: false, defaults: Vec::new() };
+                let f = Func { name: mangled.clone(), tparams: Vec::new(), params, ret: ty_from_meta_type(ret), body, is_static: false, is_export: false, defaults: Vec::new() };
                 // preserve the declared source parameter names where possible
                 let _ = f0;
                 self.generated_funcs.push(f);
             }
-            return Some((mangled, cand.env));
+            return Some((mangled, cand.env.clone()));
         }
         None
     }
@@ -3856,6 +4372,10 @@ impl P {
             Expr::Bool(_) => Some(String::from("bool")),
             Expr::Var(v) => env.types.get(v).cloned().or_else(|| self.local_var_types.get(v).cloned()),
             Expr::Call(n, args) => {
+                if let Some(cls) = n.strip_prefix("__new_") {
+                    // `P p;` / `P p(1);` parsed as `__new_P`: the value's type is the class name.
+                    return Some(cls.to_string());
+                }
                 if n == "__addr_of" {
                     let inner = self.deduce_expr_type(args.first()?, env).unwrap_or_else(|| String::from("int"));
                     return Some(alloc::format!("{}*", inner));
@@ -3891,10 +4411,22 @@ impl P {
             Stmt::Let(n, t, e) => {
                 // Track simple local variable types so template deduction can see pointer locals
                 // (`int v; int *p = &v; kind(p)` -> T = int*).
-                let ty = self.deduce_expr_type(&e, env);
+                let mut ty = self.deduce_expr_type(&e, env);
+                if ty.is_none() {
+                    if let Expr::Call(cn, _) = &e {
+                        if let Some(cls) = cn.strip_prefix("__new_") { ty = Some(cls.to_string()); }
+                    }
+                }
+                // Local array initializer `int a[] = {xs...}`: record the element count so
+                // `sizeof(a)` folds to `N * sizeof(int)`.
+                let arr_len = if let Expr::List(xs) = &e { Some(xs.len()) } else { None };
                 let er = self.rewrite_expr(e, env, depth)?;
                 let ty2 = ty.or_else(|| self.deduce_expr_type(&er, env));
                 if let Some(ty) = ty2 { self.local_var_types.insert(n.clone(), ty); }
+                if let Some(len) = arr_len {
+                    let er_len = if let Expr::List(xs) = &er { xs.len() } else { len };
+                    self.local_var_types.insert(n.clone(), alloc::format!("int[{}]", er_len));
+                }
                 Stmt::Let(n, t, er)
             }
             Stmt::Assign(n, e) => Stmt::Assign(n, self.rewrite_expr(e, env, depth)?),
@@ -3938,6 +4470,147 @@ impl P {
         })
     }
 
+    /// Does `e` mention any parameter-pack variable bound in `env.packs`?
+    fn expr_mentions_pack(&self, e: &Expr, env: &MetaEnv) -> bool {
+        match e {
+            Expr::Var(n) => env.packs.contains_key(n),
+            Expr::Bin(_, a, b) => self.expr_mentions_pack(a, env) || self.expr_mentions_pack(b, env),
+            Expr::Neg(a) | Expr::Not(a) => self.expr_mentions_pack(a, env),
+            Expr::Call(_, a) => a.iter().any(|x| self.expr_mentions_pack(x, env)),
+            Expr::Method(r, _, a) => self.expr_mentions_pack(r, env) || a.iter().any(|x| self.expr_mentions_pack(x, env)),
+            Expr::Index(a, b) => self.expr_mentions_pack(a, env) || self.expr_mentions_pack(b, env),
+            Expr::Field(a, _) => self.expr_mentions_pack(a, env),
+            Expr::List(xs) => xs.iter().any(|x| self.expr_mentions_pack(x, env)),
+            _ => false,
+        }
+    }
+
+    /// Find the first pack variable mentioned by `e` and its expanded element variable names.
+    fn find_pack_in_expr(&self, e: &Expr, env: &MetaEnv) -> Option<(String, Vec<String>)> {
+        match e {
+            Expr::Var(n) => env.packs.get(n).map(|v| (n.clone(), v.clone())),
+            Expr::Bin(_, a, b) => self.find_pack_in_expr(a, env).or_else(|| self.find_pack_in_expr(b, env)),
+            Expr::Neg(a) | Expr::Not(a) => self.find_pack_in_expr(a, env),
+            Expr::Call(_, a) => a.iter().find_map(|x| self.find_pack_in_expr(x, env)),
+            Expr::Method(r, _, a) => self.find_pack_in_expr(r, env).or_else(|| a.iter().find_map(|x| self.find_pack_in_expr(x, env))),
+            Expr::Index(a, b) => self.find_pack_in_expr(a, env).or_else(|| self.find_pack_in_expr(b, env)),
+            Expr::Field(a, _) => self.find_pack_in_expr(a, env),
+            _ => None,
+        }
+    }
+
+    /// Substitute the pack variable `pack_name` in `e` with `Expr::Var(replacement)`.
+    fn subst_pack_var(e: Expr, pack_name: &str, replacement: &str) -> Expr {
+        match e {
+            Expr::Var(n) if n == pack_name => Expr::Var(replacement.to_string()),
+            Expr::Bin(op, a, b) => Expr::Bin(op, alloc::boxed::Box::new(Self::subst_pack_var(*a, pack_name, replacement)), alloc::boxed::Box::new(Self::subst_pack_var(*b, pack_name, replacement))),
+            Expr::Neg(a) => Expr::Neg(alloc::boxed::Box::new(Self::subst_pack_var(*a, pack_name, replacement))),
+            Expr::Not(a) => Expr::Not(alloc::boxed::Box::new(Self::subst_pack_var(*a, pack_name, replacement))),
+            Expr::Call(n, a) => Expr::Call(n, a.into_iter().map(|x| Self::subst_pack_var(x, pack_name, replacement)).collect()),
+            Expr::Method(r, m, a) => Expr::Method(alloc::boxed::Box::new(Self::subst_pack_var(*r, pack_name, replacement)), m, a.into_iter().map(|x| Self::subst_pack_var(x, pack_name, replacement)).collect()),
+            Expr::Index(a, b) => Expr::Index(alloc::boxed::Box::new(Self::subst_pack_var(*a, pack_name, replacement)), alloc::boxed::Box::new(Self::subst_pack_var(*b, pack_name, replacement))),
+            Expr::Field(a, f) => Expr::Field(alloc::boxed::Box::new(Self::subst_pack_var(*a, pack_name, replacement)), f),
+            Expr::List(xs) => Expr::List(xs.into_iter().map(|x| Self::subst_pack_var(x, pack_name, replacement)).collect()),
+            other => other,
+        }
+    }
+
+    /// Expand a pack operand expression (`xs` or `xs * 2` etc.) into one expression per element.
+    fn pack_elements(&mut self, e: &Expr, env: &MetaEnv, _depth: usize) -> Option<Vec<Expr>> {
+        if let Expr::Call(n, a) = e {
+            if n == "__pack_expand" && a.len() == 1 { return self.pack_elements(&a[0], env, _depth); }
+        }
+        let (pname, elems) = self.find_pack_in_expr(e, env)?;
+        let mut out = Vec::new();
+        for v in &elems {
+            out.push(Self::subst_pack_var(e.clone(), &pname, v));
+        }
+        Some(out)
+    }
+
+    /// Expand a function call whose argument list contains a parameter-pack expansion
+    /// (`f(a, xs...)`, `f(g(xs)...)`). Returns None when the call has no pack expansion.
+    fn expand_pack_call(&mut self, name: &str, args: &[Expr], env: &MetaEnv, depth: usize) -> Option<Option<Expr>> {
+        let has = args.iter().any(|a| matches!(a, Expr::Call(n, _) if n == "__pack_expand"));
+        if !has { return None; }
+        // Determine the pack used by the first expansion and its element count.
+        let mut pack_len: Option<usize> = None;
+        let mut expanded_args: Vec<Expr> = Vec::new();
+        for a in args {
+            if let Expr::Call(n, inner) = a {
+                if n == "__pack_expand" && inner.len() == 1 {
+                    let elems = self.pack_elements(&inner[0], env, depth)?;
+                    if let Some(prev) = pack_len { if prev != elems.len() { return Some(None); } }
+                    pack_len = Some(elems.len());
+                    for el in elems { expanded_args.push(el); }
+                    continue;
+                }
+            }
+            expanded_args.push(a.clone());
+        }
+        let n = pack_len?;
+        if n == 0 {
+            // Zero-element pack: remove the expanded arguments entirely.
+            let call = Expr::Call(name.to_string(), expanded_args);
+            return Some(self.rewrite_expr(call, env, depth + 1));
+        }
+        // With a single pack, splice expanded elements in place; this is the common case.
+        let call = Expr::Call(name.to_string(), expanded_args);
+        Some(self.rewrite_expr(call, env, depth + 1))
+    }
+
+    fn binop_from_text(op: &str) -> Option<BinOp> {
+        match op {
+            "+" => Some(BinOp::Add), "-" => Some(BinOp::Sub), "*" => Some(BinOp::Mul), "/" => Some(BinOp::Div), "%" => Some(BinOp::Mod),
+            "&&" => Some(BinOp::And), "||" => Some(BinOp::Or),
+            "&" => Some(BinOp::BitAnd), "|" => Some(BinOp::BitOr), "^" => Some(BinOp::BitXor),
+            _ => None,
+        }
+    }
+
+    /// Expand a fold expression `(pack op ...)` / `(pack op ... op init)` / `(init op ... op pack)`.
+    fn expand_fold(&mut self, op: &str, operand: &Expr, has_init: bool, init: Expr, env: &MetaEnv, depth: usize) -> Option<Option<Expr>> {
+        let bop = match Self::binop_from_text(op) { Some(b) => b, None => return Some(None) };
+        // The parser passes `(operand=pack, init)` for both folds; for a right fold
+        // `(pack op ... op init)` the parser's "left" side is the pack. If `operand` does not
+        // mention a pack but `init` does, they were swapped: treat as right fold.
+        if self.pack_elements(operand, env, depth).is_none() {
+            if let Some(elems) = self.pack_elements(&init, env, depth) {
+                if elems.is_empty() { return Some(Some(operand.clone())); }
+                let mut acc = operand.clone();
+                for el in elems.into_iter().rev() {
+                    acc = Expr::Bin(bop, alloc::boxed::Box::new(el), alloc::boxed::Box::new(acc));
+                }
+                return Some(self.rewrite_expr(acc, env, depth + 1));
+            }
+            return Some(None);
+        }
+        let elems = match self.pack_elements(operand, env, depth) { Some(e) => e, None => return Some(None) };
+        if elems.is_empty() {
+            if has_init { return Some(Some(init)); }
+            return Some(Some(Expr::Int(0)));
+        }
+        // Binary left fold `(init op ... op pack)`: operand is the pack.
+        let mut acc = if has_init { init } else { elems[0].clone() };
+        let start = if has_init { 0 } else { 1 };
+        for el in &elems[start..] {
+            acc = Expr::Bin(bop, alloc::boxed::Box::new(acc), alloc::boxed::Box::new(el.clone()));
+        }
+        Some(self.rewrite_expr(acc, env, depth + 1))
+    }
+
+    /// Expand a unary left fold `(... op pack)`.
+    fn expand_fold_left(&mut self, op: &str, operand: &Expr, env: &MetaEnv, depth: usize) -> Option<Option<Expr>> {
+        let bop = match Self::binop_from_text(op) { Some(b) => b, None => return Some(None) };
+        let elems = match self.pack_elements(operand, env, depth) { Some(e) => e, None => return Some(None) };
+        if elems.is_empty() { return Some(Some(Expr::Int(0))); }
+        let mut acc = elems[0].clone();
+        for el in &elems[1..] {
+            acc = Expr::Bin(bop, alloc::boxed::Box::new(acc), alloc::boxed::Box::new(el.clone()));
+        }
+        Some(self.rewrite_expr(acc, env, depth + 1))
+    }
+
     fn rewrite_expr(&mut self, e: Expr, env: &MetaEnv, depth: usize) -> Option<Expr> {
         if depth > 64 { return None; }
         // `sizeof(...)` is a compile-time constant regardless of template context.
@@ -3946,6 +4619,35 @@ impl P {
                 if let Some(Expr::Str(txt)) = args.first() {
                     let sz = self.sizeof_text(txt, env, depth + 1);
                     return Some(Expr::Int(sz));
+                }
+            }
+            if n == "__sizeof_pack" {
+                if let Some(Expr::Str(txt)) = args.first() {
+                    let cnt = env.type_packs.get(txt).map(|v| v.len()).or_else(|| env.packs.get(txt).map(|v| v.len())).unwrap_or(0) as i64;
+                    return Some(Expr::Int(cnt));
+                }
+            }
+            // Parameter pack expansion in a call argument list: `f(xs...)` / `f(g(xs)...)`.
+            if n != "__pack_expand" {
+                if let Some(Some(expanded)) = self.expand_pack_call(n, args, env, depth) {
+                    return Some(expanded);
+                }
+            }
+            // Fold expressions: `__fold_pack(op, operand, init, has_init)` and `__fold_pack_left`.
+            if n == "__fold_pack" && args.len() == 4 {
+                let op = if let Expr::Str(o) = &args[0] { o.clone() } else { String::new() };
+                let has_init = matches!(&args[3], Expr::Bool(true));
+                let init = args[2].clone();
+                let operand = args[1].clone();
+                if let Some(Some(exp)) = self.expand_fold(&op, &operand, has_init, init, env, depth) {
+                    return Some(exp);
+                }
+            }
+            if n == "__fold_pack_left" && args.len() == 2 {
+                let op = if let Expr::Str(o) = &args[0] { o.clone() } else { String::new() };
+                let operand = args[1].clone();
+                if let Some(Some(exp)) = self.expand_fold_left(&op, &operand, env, depth) {
+                    return Some(exp);
                 }
             }
         }
@@ -3958,6 +4660,19 @@ impl P {
             Expr::Var(n) => {
                 if let Some(v) = env.vals.get(&n) { return Some(Expr::Int(*v)); }
                 if env.types.contains_key(&n) { return Some(Expr::Var(n)); }
+                // A concept check used as a boolean value: `Integral<int>` (parser leaves a bare
+                // template-id as Var("Integral<int>")).
+                if let Some(lt) = n.find('<') {
+                    if n.ends_with('>') {
+                        let base = &n[..lt];
+                        if self.concepts.contains_key(base) {
+                            let inner = &n[lt + 1..n.len() - 1];
+                            let ty = self.resolve_meta_type_tokens(&tokenize_simple(inner), env, depth + 1).unwrap_or_else(|| String::from(inner));
+                            let ok = self.concept_satisfied(base, &ty, depth + 1);
+                            return Some(Expr::Bool(ok));
+                        }
+                    }
+                }
                 if self.meta_consts.contains_key(&n) {
                     if let Some(v) = self.eval_global_const(&n, depth + 1) { return Some(Expr::Int(v)); }
                 }
@@ -3972,7 +4687,21 @@ impl P {
             Expr::Not(a) => Expr::Not(alloc::boxed::Box::new(rw(self, *a)?)),
             Expr::Index(a, i) => Expr::Index(alloc::boxed::Box::new(rw(self, *a)?), alloc::boxed::Box::new(rw(self, *i)?)),
             Expr::Field(a, f) => Expr::Field(alloc::boxed::Box::new(rw(self, *a)?), f),
-            Expr::List(xs) => { let mut o = Vec::new(); for x in xs { o.push(rw(self, x)?); } Expr::List(o) }
+            Expr::List(xs) => {
+                let mut o = Vec::new();
+                for x in xs {
+                    if let Expr::Call(ref pn, ref pa) = x {
+                        if pn == "__pack_expand" && pa.len() == 1 {
+                            if let Some(elems) = self.pack_elements(&pa[0], env, depth) {
+                                for el in elems { o.push(el); }
+                                continue;
+                            }
+                        }
+                    }
+                    o.push(rw(self, x)?);
+                }
+                Expr::List(o)
+            }
             Expr::Dict(kv) => { let mut o = Vec::new(); for (k, v) in kv { o.push((rw(self, k)?, rw(self, v)?)); } Expr::Dict(o) }
             Expr::Record(fs) => { let mut o = Vec::new(); for (k, v) in fs { o.push((k, rw(self, v)?)); } Expr::Record(o) }
             Expr::Lambda(ps, b) => Expr::Lambda(ps, self.rewrite_stmts(b, env, depth)?),
@@ -3980,6 +4709,22 @@ impl P {
             Expr::LambdaCases(cases) => { let mut o = Vec::new(); for (p, b) in cases { o.push((p, self.rewrite_stmts(b, env, depth)?)); } Expr::LambdaCases(o) }
             Expr::TryWith(b, arms) => { let b2 = rw(self, *b)?; let mut a2 = Vec::new(); for (t, v, h) in arms { a2.push((t, v, rw(self, h)?)); } Expr::TryWith(alloc::boxed::Box::new(b2), a2) }
             Expr::Call(n, args) => {
+                // Pack expansion `xs...` as a call argument: splice the expanded elements.
+                if n != "__pack_expand" {
+                    if let Some(Some(exp)) = self.expand_pack_call(&n, &args, env, depth) { return Some(exp); }
+                }
+                // A concept check used as a boolean value: `Integral<int>`.
+                if let Some(lt) = n.find('<') {
+                    if n.ends_with('>') {
+                        let base = &n[..lt];
+                        if self.concepts.contains_key(base) {
+                            let inner = &n[lt + 1..n.len() - 1];
+                            let ty = self.resolve_meta_type_tokens(&tokenize_simple(inner), env, depth + 1).unwrap_or_else(|| String::from(inner));
+                            let ok = self.concept_satisfied(base, &ty, depth + 1);
+                            return Some(Expr::Bool(ok));
+                        }
+                    }
+                }
                 match n.as_str() {
                     "__tmpl_new" if args.len() == 3 => {
                         let base = if let Expr::Str(b) = &args[0] { b.clone() } else { return None };
@@ -4113,7 +4858,7 @@ impl P {
         self.last_error = None;
         // nothing to do for programs without templates or compile-time constructs
         let has_meta = !self.meta_funcs.is_empty() || !self.meta_func_specs.is_empty() || !self.meta_classes.is_empty()
-            || !self.class_params.is_empty() || !self.meta_consts.is_empty()
+            || !self.class_params.is_empty() || !self.meta_consts.is_empty() || !self.concepts.is_empty()
             || ast.funcs.iter().any(|f| stmts_use_meta_nodes(&f.body))
             || ast.structs.iter().any(|sd| sd.methods.iter().any(|m| stmts_use_meta_nodes(&m.body)));
         if !has_meta { return Ok(()); }

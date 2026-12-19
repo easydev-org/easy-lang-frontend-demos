@@ -5013,6 +5013,12 @@ fn stmt_has_call(s: &Stmt, name: &str) -> bool {
 }
 fn expr_has_call(e: &Expr, name: &str) -> bool {
     match e {
+        // A ternary whose condition is a call is a real value branch (if_else_value), not Select:
+        // only the taken arm's calls are evaluated, so recursion in the arms must be treated as
+        // reachable from this expression (otherwise `n <= 1 ? 1 : n * fact(n-1)` is mis-analyzed).
+        Expr::Call(n, a) if n == "__ternary" && a.len() == 3 => {
+            a.iter().any(|x| expr_has_call(x, name))
+        }
         Expr::Call(n, a) => n == name || a.iter().any(|x| expr_has_call(x, name)),
         Expr::Bin(_, a, b) => expr_has_call(a, name) || expr_has_call(b, name),
         Expr::Neg(a) | Expr::Not(a) => expr_has_call(a, name),
@@ -7586,12 +7592,46 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // `cond ? a : b` (ternary) — lowered to `a*cond + b*(1-cond)` where `cond` is a bool (0/1).
             // Correct for numeric a,b (the common case in these demos).
             if name == "__ternary" && args.len() == 3 {
-                // Real branchless select (`Inst::Select`) — picks a or b by a 0/1 condition. This is
-                // the correct value semantics (no arithmetic trick); both arms are still evaluated,
-                // so recursion must use block-form if in the language's own control flow.
+                // A condition that calls a function (often recursive, e.g. `n <= 1 ? 1 : n * f(n-1)`)
+                // needs a REAL value branch so only the taken arm runs; otherwise `Select` is used
+                // (both arms are pure and cheap).
                 let c = emit_expr(em, b, &args[0])?;
-                let a = emit_expr(em, b, &args[1])?;
-                let bb = emit_expr(em, b, &args[2])?;
+                fn contains_call(e: &Expr) -> bool {
+                    match e {
+                        Expr::Call(_, a) => true || a.iter().any(contains_call),
+                        Expr::Bin(_, x, y) => contains_call(x) || contains_call(y),
+                        Expr::Neg(x) | Expr::Not(x) => contains_call(x),
+                        Expr::Index(x, y) => contains_call(x) || contains_call(y),
+                        Expr::List(xs) => xs.iter().any(contains_call),
+                        Expr::Dict(kv) => kv.iter().any(|(k, v)| contains_call(k) || contains_call(v)),
+                        Expr::Record(fs) => fs.iter().any(|(_, v)| contains_call(v)),
+                        Expr::Field(x, _) => contains_call(x),
+                        Expr::Method(r, _, a) => contains_call(r) || a.iter().any(contains_call),
+                        Expr::Lambda(_, b) | Expr::NamedLambda(_, _, b) => b.iter().any(stmt_contains_call),
+                        Expr::LambdaCases(cs) => cs.iter().any(|(_, b)| b.iter().any(stmt_contains_call)),
+                        _ => false,
+                    }
+                }
+                fn stmt_contains_call(s: &Stmt) -> bool {
+                    match s {
+                        Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => contains_call(e),
+                        Stmt::If(c, t, e) => contains_call(c) || t.iter().any(stmt_contains_call) || e.iter().any(stmt_contains_call),
+                        Stmt::While(c, b) | Stmt::ForEach(_, c, b) => contains_call(c) || b.iter().any(stmt_contains_call),
+                        Stmt::Block(b) => b.iter().any(stmt_contains_call),
+                        _ => false,
+                    }
+                }
+                let a0 = args[1].clone();
+                let b0 = args[2].clone();
+                if contains_call(&a0) || contains_call(&b0) {
+                    let to_ssa = |r: Result<u32, alloc::string::String>| r.map_err(easy_lang_ir::SsaError::Msg);
+                    return b.if_else_value(c,
+                        |bb| to_ssa(emit_expr(em, bb, &a0)),
+                        |bb| to_ssa(emit_expr(em, bb, &b0)),
+                    ).map_err(|e| alloc::format!("{}", e));
+                }
+                let a = emit_expr(em, b, &a0)?;
+                let bb = emit_expr(em, b, &b0)?;
                 return Ok(b.select(c, a, bb));
             }
             // `new Type()` -> a default record of that struct's fields (0-initialised).
