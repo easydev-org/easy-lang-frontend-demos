@@ -712,18 +712,20 @@ impl P {
         // `export` additionally marks the function as a foreign-callable export.
         let mut is_export = false;
         let mut is_async = false;
+        let mut is_suspend = false;
         let mut skipped = true;
         while skipped {
             skipped = false;
-            for m in ["pub", "export", "extern", "static", "inline", "const", "async", "unsafe", "public", "private"] {
+            for m in ["pub", "export", "extern", "static", "inline", "const", "async", "suspend", "unsafe", "public", "private"] {
                 if m != self.syn.func_keyword && self.at_kw(m) {
                     if m == "export" { is_export = true; }
                     if m == "async" { is_async = true; }
+                    if m == "suspend" { is_suspend = true; }
                     self.i += 1; skipped = true;
                 }
             }
         }
-        let top_async = is_async;
+        let top_async = is_async || is_suspend;
         // Forms:  `func name(params) {..}`  (func_keyword set)   or   `Type name(params) {..}`
         let (mut name, mut ret, mut params);
         let mut tparams: Vec<String> = Vec::new();
