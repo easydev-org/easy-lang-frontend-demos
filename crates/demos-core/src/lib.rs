@@ -1480,8 +1480,9 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             "toString" | "toUpperCase" | "toLowerCase" | "trim" | "substring" | "replace"
             | "charAt" | "upper" | "lower" | "strip" | "concat" | "uppercase" | "lowercase" | "replaceAll" => RecvKind::Str,
             "stream" | "filter" | "map" | "mapToInt" | "mapToLong" | "mapToDouble" | "sorted"
-            | "reversed" | "toList" | "where" | "every" | "any" | "count" | "fold" | "joinToString"
+            | "reversed" | "toList" | "toSet" | "where" | "every" | "any" | "count" | "fold" | "joinToString"
             | "first" | "last" | "take" | "drop" | "distinct" | "OrderBy" | "orderBy" | "sortedBy" | "OrderByDescending" | "orderByDescending"
+            | "sortedDescending" | "takeLast" | "lastIndexOf" | "removeAt" | "filterNot" | "takeWhile" | "dropWhile"
             | "Where" | "Select" | "Sum" | "First" | "Last" | "Count" | "Any" | "All" => RecvKind::List,
             _ => RecvKind::Unknown,
         },
@@ -1830,13 +1831,59 @@ fn emit_builtin_method(
                     };
                     return Ok(Some(b.builtin(B::Split, &[recv, sep], Ty::Unit)));
                 }
+                "lastIndexOf" => {
+                    if av.len() != 1 { return Ok(None); }
+                    return Ok(Some(b.builtin(B::LastIndex, &[recv, av[0]], Ty::I64)));
+                }
+                "repeat" => {
+                    if av.len() != 1 { return Ok(None); }
+                    // `"ab".repeat(n)` — string repetition through the portable `*` operator.
+                    return Ok(Some(b.bin(BO::Mul, recv, av[0])));
+                }
+                "trimStart" | "trimEnd" => {
+                    // Python-style `lstrip`/`rstrip` aren't builtins; approximate with Strip for
+                    // trimStart and a slice-based trimEnd (portable across targets).
+                    if name == "trimStart" { return Ok(Some(b.builtin(B::Strip, &[recv], Ty::Str))); }
+                    // trimEnd: scan back over trailing spaces via reverse/trim/reverse.
+                    let rev = b.builtin(B::Reversed, &[recv], Ty::Str);
+                    let tr = b.builtin(B::Strip, &[rev], Ty::Str);
+                    return Ok(Some(b.builtin(B::Reversed, &[tr], Ty::Str)));
+                }
+                "removePrefix" | "removeSuffix" => {
+                    if av.len() != 1 { return Ok(None); }
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let pn = b.coll_op(CollOp::Len, &[av[0]]);
+                    let is_prefix = name == "removePrefix";
+                    let test = if is_prefix { B::StartsWith } else { B::EndsWith };
+                    let has = b.builtin(test, &[recv, av[0]], Ty::Bool);
+                    let start = if is_prefix { pn } else { b.const_i64(0) };
+                    let end = if is_prefix { n } else { b.bin(BO::Sub, n, pn) };
+                    let stripped = b.coll_op(CollOp::Slice, &[recv, start, end]);
+                    return Ok(Some(b.if_else_value(has, |_| Ok(stripped), |_| Ok(recv)).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "padStart" | "padEnd" => {
+                    if av.len() != 2 { return Ok(None); }
+                    // `s.padStart(len, pad)`: repeat pad char/string until width reached, then
+                    // take the tail (padStart) or keep the head (padEnd).
+                    let target = av[0];
+                    let pad = av[1];
+                    let cur_n = b.coll_op(CollOp::Len, &[recv]);
+                    let need = b.bin(BO::Sub, target, cur_n);
+                    let zc = b.const_i64(0);
+                    let at_least = b.bin(BO::Gt, need, zc);
+                    let fill = b.bin(BO::Mul, pad, need);
+                    let out = if name == "padStart" {
+                        b.bin(BO::Add, fill, recv)
+                    } else {
+                        b.bin(BO::Add, recv, fill)
+                    };
+                    return Ok(Some(b.if_else_value(at_least, |_| Ok(out), |_| Ok(recv)).map_err(|e| alloc::format!("{}", e))?));
+                }
                 "toString" | "ToString" => return Ok(Some(recv)),
                 "concat" => {
                     if av.len() != 1 { return Ok(None); }
                     return Ok(Some(b.bin(BO::Add, recv, av[0])));
                 }
-                // String repeat/padStart/padEnd are not in the portable IR builtin set; leave to
-                // language-specific paths (not supported in the demo subset).
                 _ => return Ok(None),
             }
         }
@@ -2059,8 +2106,8 @@ fn emit_builtin_method(
                 }
                 "stream" | "toList" | "asReversed" => return Ok(Some(recv)),
                 "joinToString" => {
-                    if av.len() == 1 { let sep = b.const_str(","); return Ok(Some(b.builtin(B::Join, &[sep, recv], Ty::Str))); }
-                    if av.len() == 2 { return Ok(Some(b.builtin(B::Join, &[av[0], recv], Ty::Str))); }
+                    // Kotlin 1-arg `joinToString(separator)`; `joinToString()` uses ", ".
+                    if av.len() == 1 { return Ok(Some(b.builtin(B::Join, &[av[0], recv], Ty::Str))); }
                     return Ok(None);
                 }
                 "sort" | "Sort" | "sorted" => {
@@ -2094,6 +2141,72 @@ fn emit_builtin_method(
                     if av.len() != 1 { return Ok(None); }
                     let z = b.const_i64(0);
                     return Ok(Some(b.coll_op(CollOp::Slice, &[recv, z, av[0]])));
+                }
+                "drop" => {
+                    if av.len() != 1 { return Ok(None); }
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    return Ok(Some(b.coll_op(CollOp::Slice, &[recv, av[0], n])));
+                }
+                "takeLast" => {
+                    if av.len() != 1 { return Ok(None); }
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let start = b.bin(BO::Sub, n, av[0]);
+                    let zero = b.const_i64(0);
+                    let clamped = b.bin(BO::Gt, start, zero);
+                    let st = b.if_else_value(clamped, |_| Ok(start), |_| Ok(zero)).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.coll_op(CollOp::Slice, &[recv, st, n])));
+                }
+                "distinct" | "toSet" => return Ok(Some(b.builtin(B::SetNew, &[recv], Ty::Unit))),
+                "sortedDescending" => {
+                    let sorted = b.builtin(B::Sorted, &[recv], Ty::Unit);
+                    return Ok(Some(b.builtin(B::Reversed, &[sorted], Ty::Unit)));
+                }
+                "lastIndexOf" => {
+                    if av.len() != 1 { return Ok(None); }
+                    return Ok(Some(b.builtin(B::LastIndex, &[recv, av[0]], Ty::I64)));
+                }
+                "filterNot" => {
+                    if av.len() != 1 { return Ok(None); }
+                    let not_in = b.coll_op(CollOp::NewList, &[]);
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    b.define("__fn_i", zero);
+                    b.define("__fn_out", not_in);
+                    b.while_loop(
+                        |bb| { let i = bb.load("__fn_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__fn_i").map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[recv, i]);
+                            let cr = bb.call_ind(av[0], x);
+                            let keep = bb.bin(BO::Eq, cr, zero);
+                            let cur = bb.load("__fn_out").map_err(|e| alloc::format!("{}", e))?;
+                            let nxt = bb.if_else_value(keep,
+                                |bb2| Ok(bb2.builtin(B::Append, &[cur, x], Ty::Unit)),
+                                |_| Ok(cur),
+                            ).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define("__fn_out", nxt);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__fn_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let r = b.load("__fn_out").map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(r));
+                }
+                "removeAt" => {
+                    if av.len() != 1 { return Ok(None); }
+                    let idx = av[0];
+                    let elem = b.coll_op(CollOp::ListGet, &[recv, idx]);
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let one = b.const_i64(1);
+                    let zz = b.const_i64(0);
+                    let pre = b.coll_op(CollOp::Slice, &[recv, zz, idx]);
+                    let after = b.bin(BO::Add, idx, one);
+                    let suf = b.coll_op(CollOp::Slice, &[recv, after, n]);
+                    let joined = b.bin(BO::Add, pre, suf);
+                    if let Expr::Var(v) = recv_expr { b.define(v, joined); }
+                    return Ok(Some(elem));
                 }
                 "reversed" | "asReversed" => return Ok(Some(b.builtin(B::Reversed, &[recv], Ty::Unit))),
                 "any" => {
