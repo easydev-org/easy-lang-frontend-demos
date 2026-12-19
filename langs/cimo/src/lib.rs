@@ -215,6 +215,19 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
             if p.at_op(";") { p.i += 1; }
             continue;
         }
+        // Class full specialization `template<> class Box<int> { ... }`: parse the generic body
+        // and register it under the generic name (methods are dispatchable by static receiver
+        // type; first-declared concrete class of a name wins). Partial class specialization in
+        // this subset is handled by the generic class body when type args are erased.
+        if p.at_kw("template") && matches!(p.peek_n(1), Tk::Op("<")) && matches!(p.peek_n(2), Tk::Op(">")) {
+            let mut j = p.i + 3;
+            if matches!(p.t.get(j), Some(Tk::Id(w)) if w == "class" || w == "struct") {
+                p.i = j;
+                let sd = p.parse_struct()?;
+                ast.structs.push(sd);
+                continue;
+            }
+        }
         if p.at_kw("struct") || p.at_kw("class") { ast.structs.push(p.parse_struct()?); }
         else if p.at_kw("template") {
             // `template<typename T> class Box { ... }` vs `template<typename T> T f(T a)`.
@@ -228,8 +241,25 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
                 }
                 j += 1;
             }
-            if matches!(p.t.get(j), Some(Tk::Id(w)) if w == "class" || w == "struct") { p.i = j; ast.structs.push(p.parse_struct()?); }
-            else { let f = p.parse_template_func()?; ast.funcs.push(f); }
+            // Collect template parameter names before parsing the class.
+            let mut tps: Vec<String> = Vec::new();
+            if p.at_op("<") {
+                let mut k = p.i + 1;
+                while k < j.saturating_sub(1) {
+                    if let Tk::Id(w) = &p.t[k] {
+                        if matches!(w.as_str(), "typename" | "class" | "int" | "size_t" | "long" | "bool") {
+                            if let Some(Tk::Id(n)) = p.t.get(k + 1) { tps.push(n.clone()); k += 2; continue; }
+                        }
+                    }
+                    k += 1;
+                }
+            }
+            if matches!(p.t.get(j), Some(Tk::Id(w)) if w == "class" || w == "struct") {
+                p.i = j;
+                let mut sd = p.parse_struct()?;
+                if sd.tparams.is_empty() { sd.tparams = tps; }
+                ast.structs.push(sd);
+            } else { let f = p.parse_template_func()?; ast.funcs.push(f); }
         }
         else if p.at_kw("extern") {
             // `extern int name(int a, int b) from "ext/<target>/...";`
@@ -399,24 +429,41 @@ impl P {
             self.i += 2;
             is_spec = true;
         }
+        // Template parameter list: `typename T` / `class T` / `int N` / `size_t N` / bare `T`.
         let mut tparams = Vec::new();
+        let mut tparam_is_value: Vec<bool> = Vec::new();
         if !is_spec {
             self.eat_op("<")?;
             while !self.at_op(">") {
-                // `typename T` / `class T` / bare `T`
-                if self.at_kw("typename") || self.at_kw("class") { self.i += 1; }
+                let is_ty = self.at_kw("typename") || self.at_kw("class");
+                let is_val = self.at_kw("int") || self.at_kw("size_t") || self.at_kw("long") || self.at_kw("bool");
+                if is_ty || is_val { self.i += 1; }
                 tparams.push(self.ident()?);
+                tparam_is_value.push(is_val);
                 if self.at_op(",") { self.i += 1; } else { break; }
             }
             self.eat_op(">")?;
         }
         let ret = self.ty()?;
         let mut name = self.ident()?;
+        // Explicit specialization argument list after the name: `name<int>` (full) or
+        // `name<T, int>` / `name<T*, int>` (partial).
         let mut spec_args: Vec<String> = Vec::new();
-        if is_spec && self.at_op("<") {
+        if self.at_op("<") {
             self.i += 1;
-            while !self.at_op(">") {
-                spec_args.push(self.ident()?);
+            while !self.at_op(">") && !matches!(self.peek(), Tk::Eof) {
+                let mut arg = self.ident()?;
+                // pointer/reference suffix: `T*` / `T&` -> pattern wildcard placeholder
+                if self.at_op("*") || self.at_op("&") { self.i += 1; arg.push('*'); }
+                // Value-parameter declaration `int N` / `typename U` / `size_t N` — only when a
+                // placeholder identifier follows. A bare `int` right before `>` or `,` is a
+                // concrete type argument.
+                let is_decl_head = is_builtin_kw(&arg) || matches!(arg.as_str(), "typename" | "class" | "size_t");
+                if is_decl_head && matches!(self.peek(), Tk::Id(_)) {
+                    arg = self.ident()?;
+                    if self.at_op("*") || self.at_op("&") { self.i += 1; arg.push('*'); }
+                }
+                spec_args.push(arg);
                 if self.at_op(",") { self.i += 1; } else { break; }
             }
             self.eat_op(">")?;
@@ -424,12 +471,40 @@ impl P {
         let params = self.parse_params()?;
         self.eat_op("{")?;
         let body = self.parse_block_body()?;
-        if is_spec && !spec_args.is_empty() {
-            // Register the specialization under its monomorphized name `name__<args>` so the call
-            // `name<int>(...)` resolves to it directly (the generic template is an ordinary Func
-            // created by parse_template_func; a specialization is just a concrete Func).
+        if !spec_args.is_empty() && is_spec {
+            // Full specialization: register under `name__<args>`.
             name = alloc::format!("{}__{}", name, spec_args.join("_"));
             return Ok(Func { name, tparams: Vec::new(), params, ret, body, is_static: false, is_export: false, defaults: Vec::new() });
+        }
+        if !spec_args.is_empty() && !is_spec {
+            // Partial specialization: pattern = spec_args with template-parameter placeholders as
+            // markers, concrete type arguments as literals. It is stored under the mangled
+            // partial name `name__partial__<sig>`; demos-core picks the most specialized match.
+            let mut pattern: Vec<String> = Vec::new();
+            for a in &spec_args {
+                let stem = a.trim_end_matches('*');
+                let is_placeholder = tparams.iter().any(|tp| tp == stem);
+                if is_placeholder && a.ends_with('*') {
+                    pattern.push(String::from("*ptr"));
+                } else if is_placeholder {
+                    pattern.push(String::from("*"));
+                } else {
+                    // Normalize concrete type tokens to the names used by call-site type args.
+                    let norm = match a.as_str() {
+                        "int" | "long" | "i64" => "i64",
+                        "string" | "String" | "str" => "str",
+                        "double" | "float" | "f64" => "f64",
+                        "bool" => "bool",
+                        other => other,
+                    };
+                    pattern.push(String::from(norm));
+                }
+            }
+            let pname = alloc::format!("{}__partial__{}", name, pattern.join("_"));
+            let mut f = Func { name: pname, tparams, params, ret, body, is_static: false, is_export: false, defaults: Vec::new() };
+            // Remember the original base/pattern in `defaults`? Keep in name; demos-core parses.
+            let _ = &mut f;
+            return Ok(f);
         }
         Ok(Func { name, tparams, params, ret, body, is_static: false, is_export: false, defaults: Vec::new() })
     }
@@ -461,13 +536,44 @@ impl P {
 
     fn parse_struct(&mut self) -> Result<StructDecl, String> {
         self.i += 1; // struct/class
-        let name = self.ident()?;
-        // generic `class Box<T>` -> tparams
+        let base_name = self.ident()?;
+        let mut name = base_name.clone();
+        // generic `class Box<T>` -> tparams; specialization `Box<int>` -> name Box<int>.
         let mut tparams = Vec::new();
         if self.at_op("<") {
             self.i += 1;
-            while !self.at_op(">") { tparams.push(self.ident()?); if self.at_op(",") { self.i += 1; } else { break; } }
+            while !self.at_op(">") {
+                let mut a = self.ident()?;
+                if self.at_op("*") || self.at_op("&") { self.i += 1; a.push('*'); }
+                tparams.push(a);
+                if self.at_op(",") { self.i += 1; } else { break; }
+            }
             self.eat_op(">")?;
+            // A specialization pattern `<int>` / `<T*>` / `<T, int>` (as opposed to a generic
+            // class declaration `Box<T>`). A single bare placeholder (`<T>`) is generic.
+            let is_specialization = !(tparams.len() == 1 && !tparams[0].ends_with('*') && !matches!(tparams[0].as_str(), "int" | "i64" | "long" | "string" | "String" | "str" | "double" | "float" | "f64" | "bool")) || tparams.iter().any(|t| t.ends_with('*') || matches!(t.as_str(), "int" | "i64" | "long" | "string" | "String" | "str" | "double" | "float" | "f64" | "bool"));
+            if is_specialization {
+                // Build pattern key: concrete types normalized; type placeholders `*`; `T*` -> `*ptr`.
+                let pats: Vec<String> = tparams.iter().map(|t| {
+                    if t.ends_with('*') {
+                        let stem = t.trim_end_matches('*');
+                        if matches!(stem, "int" | "i64" | "long") { String::from("int*") }
+                        else if matches!(stem, "string" | "String" | "str") { String::from("string*") }
+                        else if matches!(stem, "double" | "float" | "f64") { String::from("double*") }
+                        else { String::from("*ptr") }
+                    } else {
+                        match t.as_str() {
+                            "long" | "i64" | "int" => String::from("int"),
+                            "string" | "String" | "str" => String::from("string"),
+                            "double" | "float" | "f64" => String::from("double"),
+                            "bool" => String::from("bool"),
+                            other => { let _ = other; String::from("*") }
+                        }
+                    }
+                }).collect();
+                name = alloc::format!("{}<{}>", name, pats.join(","));
+            }
+            tparams.clear(); // specialization: no template parameters remain
         }
         // C++ inheritance: `class B : public A { ... }` (access specifiers skipped).
         let mut base: Option<String> = None;
@@ -523,7 +629,7 @@ impl P {
             if self.at_kw("virtual") || self.at_kw("override") || self.at_kw("inline") { self.i += 1; continue; }
             let save = self.i;
             // C++ constructor `P(int x) : x(x) {}` (name == class name, no return type).
-            if matches!(self.peek(), Tk::Id(w) if w == name.as_str()) && matches!(self.peek_n(1), Tk::Op("(")) {
+            if matches!(self.peek(), Tk::Id(w) if w == base_name.as_str() || w == name.as_str()) && matches!(self.peek_n(1), Tk::Op("(")) {
                 let _ = self.ident()?;
                 let params = self.parse_params()?;
                 // initializer list `: x(x), y(y)` or `: x(x) {}`
@@ -548,6 +654,8 @@ impl P {
                 continue;
             }
             let mt = self.ty()?;
+            // Pointer/reference member type suffix (`T* v;` / `T& v;`).
+            while self.at_op("*") || self.at_op("&") { self.i += 1; }
             let mname = self.ident()?;
             if self.at_op("(") {
                 let params = self.parse_params()?;
@@ -690,13 +798,26 @@ impl P {
         // Template-class declaration `Box<int> b(42);` / `Box<int> b;` — type args erased.
         if matches!(self.peek(), Tk::Id(w) if w != "std" && w != "vector") && matches!(self.peek_n(1), Tk::Op("<")) {
             let save = self.i;
-            let tname = self.ident()?;
+            let base_tname = self.ident()?;
+            let mut targs: Vec<String> = Vec::new();
             let mut depth = 0i32;
             while !matches!(self.peek(), Tk::Eof) {
-                if self.at_op("<") { depth += 1; }
+                if self.at_op("<") { depth += 1; if depth == 1 { self.i += 1; continue; } }
                 else if self.at_op(">") { depth -= 1; if depth == 0 { self.i += 1; break; } }
+                else if depth == 1 {
+                    if let Tk::Id(t) = self.peek().clone() {
+                        let mut t = t;
+                        if matches!(self.peek_n(1), Tk::Op("*") | Tk::Op("&")) {
+                            // pointer type argument `Box<int*>`
+                            self.i += 1;
+                            t.push('*');
+                        }
+                        targs.push(t);
+                    }
+                }
                 self.i += 1;
             }
+            let tname = if targs.is_empty() { base_tname } else { alloc::format!("{}<{}>", base_tname, targs.join(",")) };
             if matches!(self.peek(), Tk::Id(_)) {
                 let vname = self.ident()?;
                 let args = if self.at_op("(") {
@@ -1120,7 +1241,7 @@ impl P {
         if self.at_op("-") { self.i += 1; return Ok(Expr::Neg(alloc::boxed::Box::new(self.unary()?))); }
         if self.at_op("!") { self.i += 1; return Ok(Expr::Not(alloc::boxed::Box::new(self.unary()?))); }
         if self.at_op("*") { self.i += 1; let inner = self.unary()?; return Ok(Expr::Call(String::from("__deref"), alloc::vec![inner])); }
-        if self.at_op("&") { self.i += 1; return self.unary(); } // address-of: mock pass-through
+        if self.at_op("&") { self.i += 1; let inner = self.unary()?; return Ok(Expr::Call(String::from("__addr_of"), alloc::vec![inner])); } // address-of marker for template deduction
         self.postfix()
     }
     fn postfix(&mut self) -> Result<Expr, String> {
@@ -1163,8 +1284,28 @@ impl P {
             Tk::Id(w) if w == "nullptr" || w == "NULL" => Ok(Expr::Int(0)),
             Tk::Id(w) if w == "this" => { self.finish_call(String::from("this")) }
             Tk::Id(w) if w == "new" => {
-                // `new Type` / `new Type(args)` -> a record of that type.
-                let tyname = self.ident()?;
+                // `new Type` / `new Type(args)` -> a record of that type. Template class
+                // `new Box<int>(args)` keeps its type arguments so monomorphization can pick the
+                // right specialization.
+                let mut tyname = self.ident()?;
+                if self.at_op("<") {
+                    let mut targs: Vec<String> = Vec::new();
+                    self.i += 1;
+                    let mut ok = true;
+                    while !self.at_op(">") && !matches!(self.peek(), Tk::Eof) {
+                        if let Tk::Id(t) = self.peek().clone() {
+                            self.i += 1;
+                            let mut t = t;
+                            if self.at_op("*") || self.at_op("&") { self.i += 1; t.push('*'); }
+                            targs.push(t);
+                        } else { ok = false; break; }
+                        if self.at_op(",") { self.i += 1; } else { break; }
+                    }
+                    if ok && self.at_op(">") {
+                        self.i += 1;
+                        tyname = alloc::format!("{}<{}>", tyname, targs.join(","));
+                    }
+                }
                 let mut args = Vec::new();
                 if self.at_op("(") {
                     self.i += 1;
@@ -1211,7 +1352,7 @@ impl P {
                     let mut args = Vec::new();
                     let mut ok = true;
                     while !self.at_op(">") {
-                        match self.bump() { Tk::Id(t) => args.push(t), _ => { ok = false; break; } }
+                        match self.bump() { Tk::Id(t) => { let mut t = t; if self.at_op("*") || self.at_op("&") { self.i += 1; t.push('*'); } args.push(t) }, _ => { ok = false; break; } }
                         if self.at_op(",") { self.i += 1; } else { break; }
                     }
                     if ok && self.at_op(">") {

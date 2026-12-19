@@ -346,6 +346,8 @@ struct Emitter {
     class_ids: BTreeMap<String, i64>,
     /// Function templates by bare name (for C++ template argument deduction at call sites).
     templates: BTreeMap<String, Func>,
+    /// Partial specializations: base name -> [(pattern parts, Func)] in declaration order.
+    partial_specs: BTreeMap<String, Vec<(Vec<String>, Func)>>,
     /// Names of abstract/interface methods (empty body) — calls on a closure variable go indirect.
     abstract_methods: alloc::collections::BTreeSet<String>,
     memory: MemoryModel,
@@ -406,6 +408,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         class_chain: BTreeMap::new(),
         class_ids: BTreeMap::new(),
         templates: BTreeMap::new(),
+        partial_specs: BTreeMap::new(),
     };
     // Register structs with BASE FIELDS FLATTENED IN (single inheritance), so a subclass object
     // stores its superclass's fields too. Base-before-derived order keeps offsets/field names sane.
@@ -492,6 +495,17 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     let mut templates: BTreeMap<String, Func> = BTreeMap::new();
     let mut ordered: Vec<Func> = Vec::new();
     for f in &ast.funcs {
+        // Partial template specialization `template<typename T> ret f<T, int>(...)` arrives as a
+        // Func named `f__partial__*_i64`; record it under its base template for pattern matching.
+        if let Some((base, pats)) = f.name.split_once("__partial__") {
+            let pattern: Vec<String> = pats.split('_').map(|x| String::from(x)).collect();
+            em.partial_specs.entry(base.to_string()).or_default().push((pattern, f.clone()));
+            // Emit the specialized body as a concrete function under its mangled name.
+            let mut spec = f.clone();
+            spec.tparams.clear();
+            ordered.push(spec);
+            continue;
+        }
         if f.tparams.is_empty() { ordered.push(f.clone()); }
         else {
             templates.insert(f.name.clone(), f.clone());
@@ -1186,16 +1200,129 @@ fn deduce_template_args(tmpl: &Func, args: &[Expr]) -> Option<Vec<String>> {
     if tmpl.tparams.is_empty() || tmpl.tparams.len() > tmpl.params.len() { return None; }
     let mut deduced: Vec<String> = Vec::new();
     for (k, tp) in tmpl.tparams.iter().enumerate() {
+        let is_ptr = matches!(args.get(k), Some(Expr::Call(n, _)) if n == "__addr_of");
         let tyname = match args.get(k) {
-            Some(Expr::Int(_)) => "i64",
-            Some(Expr::Float(_)) => "f64",
-            Some(Expr::Str(_)) => "str",
+            Some(Expr::Call(n, _)) if n == "__addr_of" => {
+                match args.get(k).and_then(|a| if let Expr::Call(_, inner) = a { inner.first() } else { None }) {
+                    Some(Expr::Int(_)) => "int*",
+                    Some(Expr::Float(_)) => "double*",
+                    Some(Expr::Str(_)) => "string*",
+                    Some(Expr::Bool(_)) => "bool*",
+                    _ => "int*",
+                }
+            }
+            Some(Expr::Int(_)) => "int",
+            Some(Expr::Float(_)) => "double",
+            Some(Expr::Str(_)) => "string",
             Some(Expr::Bool(_)) => "bool",
             _ => tp.as_str(),
         };
+        let _ = is_ptr;
         deduced.push(if tp == "T" { String::from(tyname) } else { tp.clone() });
     }
     Some(deduced)
+}
+
+/// Select the most specialized partial specialization of `base` whose pattern matches every
+/// template argument. A pattern part `*` is a wildcard (binds any type/parameter); `i64`/`str`/`f64`
+/// concrete type tokens must match exactly. For value parameters (`int N` in `f<T, int>`) the
+/// argument is matched against a numeric literal when it parses as one. Returns the mangled
+/// function name (`base__partial__pattern`) or None.
+fn select_partial_spec(em: &Emitter, base: &str, targs: &[String]) -> Option<String> {
+    let specs = em.partial_specs.get(base)?;
+    let mut best: Option<(usize, String, Vec<String>)> = None;
+    for (pattern, f) in specs {
+        if pattern.len() != targs.len() { continue; }
+        let mut specificity = 0usize;
+        let mut binds: Vec<String> = Vec::new();
+        let mut ok = true;
+        for (p, a) in pattern.iter().zip(targs.iter()) {
+            let an = norm_type_name(a);
+            if p == "*" {
+                binds.push(a.clone());
+            } else if p == "*ptr" {
+                if a.ends_with('*') || a.ends_with('&') { binds.push(a.clone()); specificity += 1; }
+                else { ok = false; break; }
+            } else if p == "i64" || p == "int" {
+                // Concrete integer specialization: matches `int` or a numeric value argument.
+                if an == "int" || a.parse::<i64>().is_ok() { binds.push(a.clone()); specificity += 1; }
+                else { ok = false; break; }
+            } else if p == an {
+                specificity += 1;
+            } else {
+                ok = false; break;
+            }
+        }
+        if !ok { continue; }
+        if best.as_ref().map(|(sp, _, _)| specificity > *sp).unwrap_or(true) {
+            best = Some((specificity, f.name.clone(), binds));
+        }
+    }
+    best.map(|(_, name, _)| name)
+}
+
+/// Normalize a single C++ type-name token to the canonical internal spelling.
+fn norm_type_name(t: &str) -> &str {
+    match t {
+        "i64" | "long" | "int" => "int",
+        "str" | "String" | "string" => "string",
+        "f64" | "float" | "double" => "double",
+        "bool" => "bool",
+        other => other,
+    }
+}
+
+/// Normalize a C++ template instantiation spelling to the internal specialization key:
+/// `Box<int>`, `Box<long>` -> `Box<int>`, `Box<string>` / `Box<str>` -> `Box<string>`, etc.
+fn normalize_type_args(raw: &str) -> String {
+    let Some(lt) = raw.find('<') else { return String::from(raw); };
+    let Some(gt) = raw.rfind('>') else { return String::from(raw); };
+    let base = &raw[..lt];
+    let parts: Vec<String> = raw[lt + 1..gt].split(',').map(|x| {
+        match x.trim() {
+            "long" | "i64" | "int" => String::from("int"),
+            "string" | "String" | "str" => String::from("string"),
+            "double" | "float" | "f64" => String::from("double"),
+            other => String::from(other),
+        }
+    }).collect();
+    alloc::format!("{}<{}>", base, parts.join(","))
+}
+
+/// Resolve a C++ class-template instantiation spelling `Box<int*>` against declared structs:
+/// prefer an exact specialization (`Box<int>`), else the most specific partial specialization
+/// (`Box<*ptr>`, `Box<*>`), else the generic `Box`.
+fn resolve_class_spec(em: &Emitter, raw: &str) -> Option<String> {
+    if em.structs.contains_key(raw) { return Some(String::from(raw)); }
+    let Some(lt) = raw.find('<') else { return None; };
+    let Some(gt) = raw.rfind('>') else { return None; };
+    let base = &raw[..lt];
+    let targs: Vec<String> = raw[lt + 1..gt].split(',').map(|x| String::from(norm_type_name(x.trim()))).collect();
+    // exact normalized specialization
+    let key = alloc::format!("{}<{}>", base, targs.join(","));
+    if em.structs.contains_key(&key) { return Some(key); }
+    let mut best: Option<(usize, String)> = None;
+    for name in em.structs.keys() {
+        let Some((b, rest)) = name.split_once('<') else { continue; };
+        if b != base { continue; }
+        let Some(pats) = rest.strip_suffix('>') else { continue; };
+        let pats: Vec<&str> = pats.split(',').collect();
+        if pats.len() != targs.len() { continue; }
+        let mut spec = 0usize;
+        let mut ok = true;
+        for (p, a) in pats.iter().zip(targs.iter()) {
+            let p = p.trim();
+            if p == "*" { /* wildcard */ }
+            else if p == "*ptr" { if a.ends_with('*') || a.ends_with('&') { spec += 1; } else { ok = false; break; } }
+            else if p == a { spec += 1; }
+            else { ok = false; break; }
+        }
+        if !ok { continue; }
+        if best.as_ref().map(|(sp, _)| spec > *sp).unwrap_or(true) {
+            best = Some((spec, name.clone()));
+        }
+    }
+    best.map(|(_, n)| n)
 }
 
 /// `"max<T>"` -> Some(("max", ["T"])). Plain names -> None.
@@ -1255,6 +1382,14 @@ fn walk_expr_for_calls(e: &Expr, f: &mut impl FnMut(&str, &[Expr])) {
 /// Walk from concrete class `cls` up its base chain and return the first class that declares
 /// `mname` — i.e. the most-derived declaration (virtual dispatch on the receiver's real class).
 fn resolve_method_owner(em: &Emitter, cls: &str, mname: &str) -> Option<String> {
+    // Exact class (including a concrete/partial template specialization `Box<int>` / `Box<*ptr>`)
+    // first; fall back to the generic base name when no specialized class exists.
+    let resolved_owned = if em.structs.contains_key(cls) { Some(String::from(cls)) } else { resolve_class_spec(em, cls) };
+    let fallback;
+    let cls: &str = match &resolved_owned {
+        Some(c) => c.as_str(),
+        None => { fallback = String::from(cls.split('<').next().unwrap_or(cls)); &fallback }
+    };
     let mut cur = Some(cls.to_string());
     let mut guard = 0;
     while let Some(c) = cur {
@@ -1276,7 +1411,14 @@ fn resolve_method_owner(em: &Emitter, cls: &str, mname: &str) -> Option<String> 
 fn receiver_class_of(em: &Emitter, recv: &Expr) -> Option<String> {
     match recv {
         Expr::Var(n) => em.var_types.borrow().get(n).cloned(),
-        Expr::Call(n, _) if n.starts_with("__new_") => Some(n["__new_".len()..].to_string()),
+        Expr::Call(n, _) if n.starts_with("__new_") => {
+            let raw = &n["__new_".len()..];
+            if raw.contains('<') {
+                if let Some(spec) = resolve_class_spec(em, raw) { return Some(spec); }
+                return Some(raw.split('<').next().unwrap_or(raw).to_string());
+            }
+            Some(raw.to_string())
+        }
         Expr::Call(n, _) if em.structs.contains_key(n) => Some(n.clone()),
         _ => None,
     }
@@ -1502,7 +1644,8 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             _ => RecvKind::Unknown,
         },
         Expr::Call(n, _) if n.starts_with("__new_") => {
-            let ty = n["__new_".len()..].rsplit('.').next().unwrap_or("").trim_end_matches("<>");
+            let raw = &n["__new_".len()..];
+            let ty = raw.split('<').next().unwrap_or(raw).rsplit('.').next().unwrap_or("").trim_end_matches("<>");
             match ty {
                 "StringBuilder" | "StringBuffer" => RecvKind::StrBuilder,
                 "ArrayList" | "LinkedList" | "List" | "Vector" | "Array" => RecvKind::List,
@@ -3992,6 +4135,11 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if name == "__null" {
                 return Ok(b.const_i64(0));
             }
+            // `&x` address-of marker (cimo): value semantics — a pointer to a scalar is its value
+            // in this demo subset; kept as an explicit node so template deduction can see `T*`.
+            if name == "__addr_of" && args.len() == 1 {
+                return emit_expr(em, b, &args[0]);
+            }
             // `__cast(ty, e)` — Java cast `(int) x`: numeric truncation/float conversion.
             if name == "__cast" && args.len() == 2 {
                 let target = match &args[0] { Expr::Str(t) => t.clone(), _ => String::new() };
@@ -4481,7 +4629,16 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if let Some(tyname_full) = name.strip_prefix("__new_") {
                 // Qualified type names (`java.util.ArrayList`, `java.util.ArrayList<>`) use their last
                 // segment; `ArrayList`/`LinkedList` are built in the same new-list path.
-                let tyname = tyname_full.rsplit('.').next().unwrap_or(tyname_full).trim_end_matches("<>");
+                let raw_ty = tyname_full.rsplit('.').next().unwrap_or(tyname_full);
+                // `Box<int>` may name a concrete class template specialization; prefer it over
+                // the generic `Box` when present.
+                let tyname_owned: String = if raw_ty.contains('<') {
+                    resolve_class_spec(em, raw_ty).unwrap_or_else(|| String::from(raw_ty.split('<').next().unwrap_or(raw_ty)))
+                } else {
+                    let base = raw_ty.trim_end_matches("<>");
+                    if em.structs.contains_key(base) { String::from(base) } else { String::from(base) }
+                };
+                let tyname = tyname_owned.as_str();
                 // JS `new Set([...])`: a deduplicated list so `.has`/`.add`/`.delete`/`.size` work
                 // on every backend (no host Set object needed).
                 if em.host_js && tyname == "Set" {
@@ -4629,8 +4786,24 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 match em.generics {
                     // Erasure / Dictionary: all instantiations share the single bare impl.
                     GenericsStrategy::Erasure | GenericsStrategy::Dictionary => base,
-                    // Mono: a distinct function per instantiation.
-                    _ => if em.fns.contains_key(&mangle(&base, &targs)) { mangle(&base, &targs) } else { name_full.clone() },
+                    // Mono: a distinct function per instantiation. Partial specializations take
+                    // priority over the generic template when their pattern matches.
+                    _ => {
+                        if let Some(spec_name) = select_partial_spec(em, &base, &targs) {
+                            spec_name
+                        } else if em.fns.contains_key(&mangle(&base, &targs)) {
+                            mangle(&base, &targs)
+                        } else {
+                            // Deduce the template arguments from the call's arguments and
+                            // instantiate the generic template (e.g. `twice(21)`).
+                            if let Some(tmpl) = em.templates.get(&base) {
+                                if let Some(deduced) = deduce_template_args(tmpl, args) {
+                                    let m = mangle(&base, &deduced);
+                                    if em.fns.contains_key(&m) { m } else { name_full.clone() }
+                                } else { name_full.clone() }
+                            } else { name_full.clone() }
+                        }
+                    }
                 }
             } else if !em.fns.contains_key(name) && matches!(em.generics, GenericsStrategy::Mono) {
                 // C++ template argument deduction for a bare call `id(42)` where `id` is a function
@@ -4638,8 +4811,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let mut resolved = name_full.clone();
                 if let Some(tmpl) = em.templates.get(name) {
                     if let Some(deduced) = deduce_template_args(tmpl, args) {
-                        let m = mangle(name, &deduced);
-                        if em.fns.contains_key(&m) { resolved = m; }
+                        if let Some(spec_name) = select_partial_spec(em, name, &deduced) {
+                            resolved = spec_name;
+                        } else {
+                            let m = mangle(name, &deduced);
+                            if em.fns.contains_key(&m) { resolved = m; }
+                        }
                     }
                 }
                 resolved
