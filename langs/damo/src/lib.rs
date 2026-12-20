@@ -10,7 +10,8 @@
 //! seeded `Random` matching the Dart VM PRNG), `dart:convert` (`jsonEncode`/`jsonDecode`,
 //! `utf8.encode`/`decode`, `base64.encode`/`decode`), `dart:collection` (`Queue`, `HashSet`,
 //! `List.unmodifiable`), `Duration`, `DateTime.utc`, `StringBuffer`, `Uri.parse`, `RegExp`, and
-//! `dart:async` (`Timer`, `StreamController`, `Completer`).
+//! `dart:async` (`Timer`, `StreamController`, `Completer`), and `dart:io` (`File`/`Directory`
+//! read/write/append/copy/delete/list via real host filesystem intrinsics, `Platform`).
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
 use alloc::vec::Vec;

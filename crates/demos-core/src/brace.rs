@@ -229,8 +229,9 @@ fn tokenize_with(src: &str, interp: bool) -> Result<Vec<Tk>, String> {
         if c == b'"' || c == b'\'' {
             let quote = c;
             i += 1;
-            // Kotlin/Dart string templates: `"a$name b${expr}"` -> `"a" + str(name) + " b" + str(expr)`
-            if interp && quote == b'"' {
+            // Kotlin/Dart string templates: `"a$name b${expr}"` -> `"a" + str(name) + " b" + str(expr)`.
+            // Dart also interpolates single-quoted strings.
+            if interp {
                 let mut parts: Vec<Tk> = Vec::new();
                 let mut lit = String::new();
                 let mut started = false;
@@ -239,7 +240,7 @@ fn tokenize_with(src: &str, interp: bool) -> Result<Vec<Tk>, String> {
                 let mut templ = false;
                 loop {
                     if i >= b.len() { return Err("demo: unterminated string".to_string()); }
-                    if b[i] == b'"' { i += 1; break; }
+                    if b[i] == quote { i += 1; break; }
                     if b[i] == b'\\' && i + 1 < b.len() { i += 1; lit.push(match b[i] { b'n' => '\n', b't' => '\t', x => x as char }); i += 1; continue; }
                     if b[i] == b'$' && i + 1 < b.len() {
                         if b[i + 1] == b'{' {
@@ -3883,7 +3884,9 @@ impl P {
                         let lam = self.primary()?;
                         args.push(lam);
                     }
-                    let is_lib = (self.syn.dart && matches!(recv_path.as_str(), "DateTime" | "Uri" | "RegExp" | "List")) || matches!(recv_path.as_str(), "Math" | "System.Math" | "Integer" | "Long" | "Int32" | "Console" | "String"
+                    let is_lib = (self.syn.dart && (matches!(recv_path.as_str(), "DateTime" | "Uri" | "RegExp" | "List" | "Directory" | "Platform" | "File" | "FileMode" | "Process" | "Socket" | "HttpClient" | "InternetAddress" | "Isolate" | "RawReceivePort")
+                            || recv_path.starts_with("Directory.") || recv_path.starts_with("Platform.") || recv_path.starts_with("File.")
+                            || recv_path.starts_with("Process.") || recv_path.starts_with("Isolate."))) || matches!(recv_path.as_str(), "Math" | "System.Math" | "Integer" | "Long" | "Int32" | "Console" | "String"
                         | "Arrays" | "Collections" | "Objects" | "Character" | "Boolean" | "Double" | "Float" | "Short" | "Byte" | "System"
                         | "Optional" | "HashSet" | "LinkedHashSet" | "TreeSet" | "ArrayDeque" | "Deque" | "BigInteger"
                         | "int" | "long" | "double" | "float" | "bool" | "string" | "char" | "decimal"

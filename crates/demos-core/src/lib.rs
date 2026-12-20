@@ -756,6 +756,9 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
             kotlin_rewrite_coro_stmts(&mut f.body, &suspend_names);
         }
     }
+    if ast.dart {
+        for f in ordered.iter_mut() { dart_io_rewrite_stmts(&mut f.body); }
+    }
     let mut has_promise_cb = false;
     for f in ordered.iter_mut() {
         // Kotlin `suspend fun` bodies: create the result promise box, settle it on `return`, and
@@ -2942,6 +2945,10 @@ fn record_dart_type(em: &Emitter, var: &str, rhs: &Expr) {
             "Timer" => Some("Timer"),
             "__new_HashSet" => Some("HashSet"),
             "__new_Queue" => Some("Queue"),
+            "File" | "__new_File" => Some("File"),
+            "Directory" | "__new_Directory" => Some("Directory"),
+            "Directory.systemTemp" | "Directory.systemTemp.createTempSync" | "Directory.systemTemp.createTemp" => Some("Directory"),
+            "Stopwatch" => Some("Stopwatch"),
             _ => None,
         },
         Expr::List(_) => None,
@@ -2959,6 +2966,22 @@ fn record_dart_type(em: &Emitter, var: &str, rhs: &Expr) {
             em.var_type_args.borrow_mut().insert(String::from(var), t);
         }
         let _ = base;
+    }
+}
+
+/// Infer the Dart `dart:io` object class of a receiver expression (`File`, `Directory`).
+fn dart_obj_vars_cls_of(em: &Emitter, e: &Expr) -> Option<&'static str> {
+    match e {
+        Expr::Var(v) => match em.dart_obj_vars.borrow().get(v).map(|s| s.as_str()) {
+            Some("File") => Some("File"), Some("Directory") => Some("Directory"), _ => None,
+        },
+        Expr::Call(n, _) => match n.as_str() {
+            "File" => Some("File"), "Directory" => Some("Directory"),
+            "Directory.systemTemp" | "Directory.systemTemp.createTempSync" | "Directory.systemTemp.createTemp" => Some("Directory"),
+            _ => None,
+        },
+        Expr::Method(r, _, _) => dart_obj_vars_cls_of(em, r),
+        _ => None,
     }
 }
 
@@ -3066,6 +3089,20 @@ fn dart_builtin_ctor(n: &str) -> Option<&'static str> {
 }
 
 fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
+    if em.dart {
+        if let Expr::Method(_, m, _) = rhs {
+            if m == "copySync" || m == "copy" || m == "createSync" || m == "create" {
+                if let Some(c) = dart_obj_vars_cls_of(em, rhs) {
+                    em.dart_obj_vars.borrow_mut().insert(var.to_string(), String::from(c));
+                }
+                return;
+            }
+            if m == "resolveSymbolicLinksSync" {
+                em.dart_obj_vars.borrow_mut().insert(var.to_string(), String::from("File"));
+                return;
+            }
+        }
+    }
     if let Expr::Call(name, _) = rhs {
         if let Some(cls) = name.strip_prefix("__new_") {
             em.var_types.borrow_mut().insert(var.to_string(), cls.to_string());
@@ -5933,6 +5970,66 @@ fn expr_task_calls(e: &Expr) -> bool {
 }
 
 /// Does a statement body contain an `__await(...)` expression (outside nested lambdas)?
+/// Dart `dart:io` statement rewrites: `File.writeAsStringSync/append` return the File, so
+/// `f.writeAsStringSync(x)` is rewritten to `f = __dart_io_write_file(f, x, append)` and
+/// `f.createSync(...)`/`d.createSync(recursive: true)` update the variable with the same handle.
+fn dart_io_rewrite_stmts(body: &mut Vec<Stmt>) { for st in body.iter_mut() { dart_io_rewrite_stmt(st); } }
+fn dart_io_append_mode(args: &[Expr]) -> bool {
+    for a in args {
+        if let Expr::Call(n, na) = a {
+            if n == "__named" && na.len() == 2 {
+                if let Expr::Str(k) = &na[0] {
+                    if k == "mode" {
+                        return matches!(&na[1], Expr::Field(r, f) if f == "append" && matches!(&**r, Expr::Var(v) if v == "FileMode"));
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+fn dart_io_rewrite_stmt(st: &mut Stmt) {
+    match st {
+        Stmt::ExprStmt(e) => {
+            dart_io_rewrite_expr(e);
+            if let Expr::Method(recv, m, margs) = &*e {
+                if let Expr::Var(v) = &**recv {
+                    let (is_w, is_create) = (m == "writeAsStringSync" || m == "writeAsString", m == "createSync");
+                    if is_w && !margs.is_empty() {
+                        let d = margs[0].clone();
+                        let app = if dart_io_append_mode(margs) { Expr::Int(1) } else { Expr::Int(0) };
+                        *st = Stmt::Assign(v.clone(), Expr::Call(String::from("__dart_io_write_file"), alloc::vec![Expr::Var(v.clone()), d, app]));
+                        return;
+                    }
+                    if is_create {
+                        *st = Stmt::Assign(v.clone(), Expr::Call(String::from("__dart_io_create"), alloc::vec![Expr::Var(v.clone()), Expr::List(margs.clone())]));
+                        return;
+                    }
+                }
+            }
+        }
+        Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::Return(e) | Stmt::Throw(e) => dart_io_rewrite_expr(e),
+        Stmt::If(c, t, e) => { dart_io_rewrite_expr(c); dart_io_rewrite_stmts(t); dart_io_rewrite_stmts(e); }
+        Stmt::While(c, b) => { dart_io_rewrite_expr(c); dart_io_rewrite_stmts(b); }
+        Stmt::Block(b) => dart_io_rewrite_stmts(b),
+        Stmt::ForEach(_, c, b) => { dart_io_rewrite_expr(c); dart_io_rewrite_stmts(b); }
+        Stmt::Try(t, _, _, h, fin) => { dart_io_rewrite_stmts(t); dart_io_rewrite_stmts(h); dart_io_rewrite_stmts(fin); }
+        _ => {}
+    }
+}
+fn dart_io_rewrite_expr(e: &mut Expr) {
+    match e {
+        Expr::Bin(_, a, b) => { dart_io_rewrite_expr(a); dart_io_rewrite_expr(b); }
+        Expr::Neg(a) | Expr::Not(a) => dart_io_rewrite_expr(a),
+        Expr::Call(_, a) => for x in a { dart_io_rewrite_expr(x); },
+        Expr::Method(r, _, a) => { dart_io_rewrite_expr(r); for x in a { dart_io_rewrite_expr(x); } }
+        Expr::Index(a, b) => { dart_io_rewrite_expr(a); dart_io_rewrite_expr(b); }
+        Expr::List(xs) => for x in xs { dart_io_rewrite_expr(x); },
+        Expr::Lambda(_, b) | Expr::NamedLambda(_, _, b) => dart_io_rewrite_stmts(b),
+        _ => {}
+    }
+}
+
 fn body_has_await(body: &[Stmt]) -> bool {
     body.iter().any(stmt_has_await)
 }
@@ -7822,6 +7919,46 @@ fn emit_dart_call(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Expr]) ->
         b.obj_set(obj, "__running", z);
         return Ok(Some(obj));
     }
+    // ---- dart:io: File / Directory / Platform ----
+    if name == "File" || name.starts_with("__new_File") {
+        // File(path) -> path string (a File object is its path in this model).
+        let p = args.first().map(|a| emit_expr(em, b, a)).transpose()?.unwrap_or_else(|| b.const_str(""));
+        return Ok(Some(p));
+    }
+    if name == "Directory" || name.starts_with("__new_Directory") {
+        let p = args.first().map(|a| emit_expr(em, b, a)).transpose()?.unwrap_or_else(|| b.const_str(""));
+        return Ok(Some(p));
+    }
+    if (name == "Directory.systemTemp" || name == "Directory.systemTemp.createTempSync" || name == "Directory.systemTemp.createTemp") {
+        if name == "Directory.systemTemp" {
+            return Ok(Some(b.builtin(B::IoSystemTemp, &[], Ty::Str)));
+        }
+        let prefix = args.first().map(|a| emit_expr(em, b, a)).transpose()?.unwrap_or_else(|| b.const_str("tmp"));
+        return Ok(Some(b.builtin(B::IoDirTemp, &[prefix], Ty::Str)));
+    }
+    if name == "Platform.operatingSystem" || name == "Platform.isLinux" || name == "Platform.isWindows" || name == "Platform.isMacOS" {
+        if name == "Platform.operatingSystem" { return Ok(Some(b.builtin(B::IoPlatformOs, &[], Ty::Str))); }
+        let os = b.builtin(B::IoPlatformOs, &[], Ty::Str);
+        let want = if name == "Platform.isLinux" { "linux" } else if name == "Platform.isWindows" { "windows" } else { "macos" };
+        let w = b.const_str(want);
+        return Ok(Some(b.bin(BO::Eq, os, w)));
+    }
+    if name == "Platform.environment" && args.is_empty() {
+        // Platform.environment env map is not materialized as a map here; return empty dict.
+        return Ok(Some(b.coll_op(CollOp::NewDict, &[])));
+    }
+    if name == "Platform.pathSeparator" && args.is_empty() {
+        return Ok(Some(b.builtin(B::IoPlatformSep, &[], Ty::Str)));
+    }
+    if name == "Platform.environment" && args.len() == 1 {
+        let k = emit_expr(em, b, &args[0])?;
+        return Ok(Some(b.builtin(B::IoPlatformEnv, &[k], Ty::Str)));
+    }
+    if name == "exit" && args.len() == 1 {
+        // Dart `exit(code)` — in the demo model we simply return 0 (process termination not modeled).
+        let _ = emit_expr(em, b, &args[0])?;
+        return Ok(Some(b.const_i64(0)));
+    }
     // ---- StringBuffer / convert static aliases (utf8/base64) ----
     if name == "utf8.encode" && args.len() == 1 {
         let v = emit_expr(em, b, &args[0])?;
@@ -7879,11 +8016,12 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
     let recv_cls: Option<String> = match recv {
         Expr::Var(v) => em.dart_obj_vars.borrow().get(v).cloned(),
         Expr::Call(n, _) if n.starts_with("__new_") => Some(n["__new_".len()..].split('<').next().unwrap_or("").to_string()),
-        Expr::Call(n, _) if n == "Completer" || n == "StreamController" || n == "Random" || n == "StringBuffer" || n == "RegExp" || n == "Uri.parse" || n == "DateTime.utc" || n == "Duration" => {
+        Expr::Call(n, _) if n == "Completer" || n == "StreamController" || n == "Random" || n == "StringBuffer" || n == "RegExp" || n == "Uri.parse" || n == "DateTime.utc" || n == "Duration" || n == "File" || n == "Directory" || n == "Directory.systemTemp" || n == "Directory.systemTemp.createTempSync" || n == "Directory.systemTemp.createTemp" => {
             Some(match n.as_str() {
                 "Completer" => "Completer", "StreamController" => "StreamController", "Random" => "Random",
                 "StringBuffer" => "StringBuffer", "RegExp" => "RegExp", "Uri.parse" => "Uri",
-                "DateTime.utc" => "DateTime", _ => "Duration",
+                "DateTime.utc" => "DateTime", "File" => "File", "Directory" | "Directory.systemTemp" | "Directory.systemTemp.createTempSync" | "Directory.systemTemp.createTemp" => "Directory",
+                _ => "Duration",
             }.to_string())
         }
         Expr::Field(a, f) if f == "stream" => {
@@ -8008,6 +8146,81 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
             }
             if mname == "toString" && margs.is_empty() {
                 return Ok(Some(emit_expr(em, b, recv)?));
+            }
+            return Ok(None);
+        }
+        "Directory" => {
+            let rv = emit_expr(em, b, recv)?;
+            match mname {
+                "existsSync" | "exists" => return Ok(Some(b.builtin(B::IoDirExists, &[rv], Ty::Bool))),
+                "createSync" | "create" => {
+                    let rec = margs.iter().any(|a| match a {
+                        Expr::Call(n2, a2) if n2 == "__named" && a2.len() == 2 => match &a2[1] { Expr::Bool(true) => true, Expr::Var(v) => v == "true", _ => false },
+                        Expr::Bool(true) => true, _ => false,
+                    });
+                    let rc = if rec { b.const_i64(1) } else { b.const_i64(0) };
+                    let _ = b.builtin(B::IoDirCreate, &[rv, rc], Ty::Bool);
+                    return Ok(Some(rv));
+                }
+                "deleteSync" | "delete" => {
+                    let rec = margs.iter().any(|a| match a {
+                        Expr::Call(n2, a2) if n2 == "__named" && a2.len() == 2 => match &a2[1] { Expr::Bool(true) => true, Expr::Var(v) => v == "true", _ => false },
+                        Expr::Bool(true) => true, _ => false,
+                    });
+                    let rc = if rec { b.const_i64(1) } else { b.const_i64(0) };
+                    return Ok(Some(b.builtin(B::IoDirDelete, &[rv, rc], Ty::Bool)));
+                }
+                "listSync" | "list" => {
+                    let rec = margs.iter().any(|a| match a {
+                        Expr::Call(n2, a2) if n2 == "__named" && a2.len() == 2 => match &a2[1] { Expr::Bool(true) => true, Expr::Var(v) => v == "true", _ => false },
+                        Expr::Bool(true) => true, _ => false,
+                    });
+                    let rc = if rec { b.const_i64(1) } else { b.const_i64(0) };
+                    return Ok(Some(b.builtin(B::IoDirList, &[rv, rc], Ty::Unit)));
+                }
+                "path" => return Ok(Some(rv)),
+                _ => {}
+            }
+            return Ok(None);
+        }
+        "File" => {
+            // The receiver value is the path string.
+            let rv = emit_expr(em, b, recv)?;
+            match mname {
+                "existsSync" | "exists" => return Ok(Some(b.builtin(B::IoFileExists, &[rv], Ty::Bool))),
+                "readAsStringSync" | "readAsString" => return Ok(Some(b.builtin(B::IoFileRead, &[rv], Ty::Str))),
+                "readAsLinesSync" | "readAsLines" => return Ok(Some(b.builtin(B::IoFileLines, &[rv], Ty::Unit))),
+                "lengthSync" | "length" => return Ok(Some(b.builtin(B::IoFileLength, &[rv], Ty::I64))),
+                "deleteSync" | "delete" => return Ok(Some(b.builtin(B::IoFileDelete, &[rv], Ty::Bool))),
+                "copySync" | "copy" => {
+                    let dst = margs.first().map(|a| emit_expr(em, b, a)).transpose()?.unwrap_or_else(|| b.const_str(""));
+                    let _ = b.builtin(B::IoFileCopy, &[rv, dst], Ty::Bool);
+                    return Ok(Some(dst));
+                }
+                "writeAsStringSync" | "writeAsString" => {
+                    let data = margs.first().map(|a| emit_expr(em, b, a)).transpose()?.unwrap_or_else(|| b.const_str(""));
+                    let app = if dart_io_append_mode(margs) { b.const_i64(1) } else { b.const_i64(0) };
+                    let _ = b.builtin(B::IoFileWrite, &[rv, data, app], Ty::Bool);
+                    return Ok(Some(rv));
+                }
+                "writeAsBytesSync" | "writeAsBytes" => {
+                    let data = margs.first().map(|a| emit_expr(em, b, a)).transpose()?.unwrap_or_else(|| b.const_str(""));
+                    let app = if dart_io_append_mode(margs) { b.const_i64(1) } else { b.const_i64(0) };
+                    let _ = b.builtin(B::IoFileWrite, &[rv, data, app], Ty::Bool);
+                    return Ok(Some(rv));
+                }
+                "path" => return Ok(Some(rv)),
+                "createSync" | "create" => return Ok(Some(rv)),
+                _ => {}
+            }
+            // Directory-specific: other names route to Dir* builtins.
+            match mname {
+                "listSync" | "list" => {
+                    let recursive = margs.iter().any(|a| matches!(a, Expr::Call(n, na) if n == "__named" && na.len() == 2 && matches!(&na[1], Expr::Var(v) if v == "true") || matches!(&na[1], Expr::Bool(true))));
+                    let rec = if recursive { b.const_i64(1) } else { b.const_i64(0) };
+                    return Ok(Some(b.builtin(B::IoDirList, &[rv, rec], Ty::Unit)));
+                }
+                _ => {}
             }
             return Ok(None);
         }
@@ -8998,6 +9211,29 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
             if name == "__drain" && args.is_empty() {
                 return Ok(b.builtin(easy_lang_ir::B::MicrotaskDrain, &[], Ty::I64));
+            }
+            // `dart:io` mutating helpers inserted by dart_io_rewrite_stmts.
+            if name == "__dart_io_write_file" && args.len() == 3 {
+                let p = emit_expr(em, b, &args[0])?;
+                let d = emit_expr(em, b, &args[1])?;
+                let a = emit_expr(em, b, &args[2])?;
+                let _ = b.builtin(easy_lang_ir::B::IoFileWrite, &[p, d, a], Ty::Bool);
+                return Ok(p);
+            }
+            if name == "__dart_io_create" && args.len() == 2 {
+                let p = emit_expr(em, b, &args[0])?;
+                // createSync on a Directory (recursive:) creates the directory; on a File it is a
+                // no-op (paren`t dirs assumed to exist).
+                let rec = if let Expr::List(xs) = &args[1] {
+                    xs.iter().any(|a| match a {
+                        Expr::Call(n2, a2) if n2 == "__named" && a2.len() == 2 => match &a2[1] { Expr::Bool(true) => true, Expr::Var(v) => v == "true", _ => false },
+                        Expr::Bool(true) => true,
+                        _ => false,
+                    })
+                } else { false };
+                let rc = if rec { b.const_i64(1) } else { b.const_i64(0) };
+                let _ = b.builtin(easy_lang_ir::B::IoDirCreate, &[p, rc], Ty::Bool);
+                return Ok(p);
             }
             // `__kt_sched()` — the active coroutine scheduler, or 0 outside a coroutine.
             if name == "__kt_sched" && args.is_empty() {
@@ -11776,6 +12012,37 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
         }
         Expr::Field(a, fname) => {
+            // Dart `Platform.operatingSystem` / `Platform.isLinux` etc. and `Directory.systemTemp`
+            // (property-style dart:io access without parentheses).
+            if em.dart {
+                if let Expr::Var(base) = &**a {
+                    if base == "Platform" {
+                        match fname.as_str() {
+                            "operatingSystem" => return Ok(b.builtin(easy_lang_ir::B::IoPlatformOs, &[], Ty::Str)),
+                            "isLinux" | "isWindows" | "isMacOS" | "isAndroid" | "isIOS" => {
+                                let os = b.builtin(easy_lang_ir::B::IoPlatformOs, &[], Ty::Str);
+                                let want = if fname == "isLinux" { "linux" } else if fname == "isWindows" { "windows" } else if fname == "isMacOS" { "macos" } else if fname == "isAndroid" { "android" } else { "ios" };
+                                let w = b.const_str(want);
+                                return Ok(b.bin(BinOp::Eq, os, w));
+                            }
+                            "pathSeparator" => return Ok(b.builtin(easy_lang_ir::B::IoPlatformSep, &[], Ty::Str)),
+                            "environment" => return Ok(b.coll_op(easy_lang_ir::CollOp::NewDict, &[])),
+                            _ => {}
+                        }
+                    }
+                    if base == "Directory" && fname == "systemTemp" {
+                        return Ok(b.builtin(easy_lang_ir::B::IoSystemTemp, &[], Ty::Str));
+                    }
+                    if fname == "path" {
+                        if let Some(c) = em.dart_obj_vars.borrow().get(base) {
+                            if c == "File" || c == "Directory" { return Ok(emit_expr(em, b, a)?); }
+                        }
+                        if matches!(&**a, Expr::Call(n, _) if n == "File" || n == "Directory" || n == "Directory.systemTemp.createTempSync" || n == "Directory.systemTemp.createTemp") {
+                            return Ok(emit_expr(em, b, a)?);
+                        }
+                    }
+                }
+            }
             // ---- Kotlin runtime shims ----------
             if em.kotlin {
                 if let Expr::Var(base) = &**a {
