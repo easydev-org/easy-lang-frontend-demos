@@ -3925,8 +3925,11 @@ impl P {
                         | "Arrays" | "Collections" | "Objects" | "Character" | "Boolean" | "Double" | "Float" | "Short" | "Byte" | "System"
                         | "Optional" | "HashSet" | "LinkedHashSet" | "TreeSet" | "ArrayDeque" | "Deque" | "BigInteger"
                         | "LocalDate" | "LocalTime" | "LocalDateTime" | "Instant" | "Duration" | "Period" | "DateTimeFormatter" | "DayOfWeek" | "Month" | "Paths" | "Path" | "Files" | "Stream" | "IntStream" | "Collectors" | "Comparator"
+                        | "URI" | "URL" | "URLEncoder" | "URLDecoder" | "Timestamp" | "java.sql.Date" | "java.sql.Time" | "java.sql.Timestamp"
                         | "int" | "long" | "double" | "float" | "bool" | "string" | "char" | "decimal"
-                        | "JSON" | "Object" | "Array" | "Number" | "Date" | "RegExp" | "Promise" | "Task" | "Thread");
+                        | "JSON" | "Object" | "Array" | "Number" | "Date" | "RegExp" | "Promise" | "Task" | "Thread")
+                        // Java qualified static calls (`java.sql.Date.valueOf(...)`): keep the full path.
+                        || (self.syn.host_jvm && recv_path.starts_with("java."));
                     e = if is_lib {
                         // Static library call (`Math.max`, `String.format`, `Arrays.sort`, ...):
                         // the receiver is a class path, not a value, so keep it in the callee name.

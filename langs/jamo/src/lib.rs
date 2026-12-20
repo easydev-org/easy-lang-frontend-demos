@@ -11,8 +11,9 @@
 //! `DateTimeFormatter`), `java.nio.file` (`Paths`/`Path`/`Files`), and `java.util.stream`
 //! (`Stream`/`IntStream`/`Collectors` with lambdas adapted to JDK functional interfaces), and
 //! `java.util.concurrent` (atomics, `CountDownLatch`, `ConcurrentHashMap`, copy-on-write and
-//! concurrent collections, `ReentrantLock`, `Semaphore`, `TimeUnit`, `ThreadLocal`) on the JVM
-//! target, mirrored in the reference interpreter.
+//! concurrent collections, `ReentrantLock`, `Semaphore`, `TimeUnit`, `ThreadLocal`), and
+//! `java.net`/`java.sql` (`URLEncoder`/`URLDecoder`, `URI`, `URL`, `java.sql.Date`/`Time`/
+//! `Timestamp`) on the JVM target, mirrored in the reference interpreter.
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
 use alloc::vec::Vec;

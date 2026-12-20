@@ -237,7 +237,7 @@ fn is_lib_class(n: &str) -> bool {
         | "DateTimeFormatter" | "DayOfWeek" | "Month" | "ZoneId" | "ZoneOffset" | "Paths" | "Path" | "Files" | "Collectors" | "Stream" | "IntStream")
         || matches!(n, "Math" | "String" | "Arrays" | "Collections" | "Objects" | "Character" | "Boolean"
         | "Optional" | "HashSet" | "LinkedHashSet" | "TreeSet" | "ArrayDeque" | "Deque" | "BigInteger"
-        | "TimeUnit" | "ThreadLocal"
+        | "TimeUnit" | "ThreadLocal" | "URI" | "URL" | "URLEncoder" | "URLDecoder" | "Timestamp"
         | "Integer" | "Long" | "Int32" | "Console" | "Double" | "Float" | "Short" | "Byte" | "System"
         | "int" | "long" | "double" | "float" | "bool" | "string" | "char" | "decimal"
         | "JSON" | "Object" | "Array" | "Number" | "Date" | "RegExp" | "Promise" | "Task" | "Thread")
@@ -3166,6 +3166,13 @@ fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
         }
     }
     if em.host_jvm {
+        if let Some(cls) = jamo_net_class_of(em, rhs) {
+            em.var_types.borrow_mut().insert(var.to_string(), String::from(match cls {
+                "SqlDate" => "java/sql/Date", "SqlTime" => "java/sql/Time", "SqlTimestamp" => "java/sql/Timestamp",
+                "URI" => "java/net/URI", "URL" => "java/net/URL", other => other,
+            }));
+            return;
+        }
         if let Some(cls) = jamo_conc_class_of(em, rhs) {
             em.var_types.borrow_mut().insert(var.to_string(), String::from(cls));
             return;
@@ -4459,6 +4466,120 @@ fn jamo_conc_method(
     Ok(None)
 }
 
+/// `java.net` / `java.sql` class of a receiver expression, when statically known.
+fn jamo_net_class_of(em: &Emitter, e: &Expr) -> Option<&'static str> {
+    let simple = match e {
+        Expr::Var(v) => {
+            let c = em.var_types.borrow().get(v).cloned()?;
+            let last = c.rsplit(['.', '/']).next().unwrap_or(&c).trim_end_matches("<>").to_string();
+            match last.as_str() {
+                "URI" => String::from("URI"), "URL" => String::from("URL"),
+                "Date" => String::from("SqlDate"), "Time" => String::from("SqlTime"), "Timestamp" => String::from("SqlTimestamp"),
+                _ => return None,
+            }
+        }
+        Expr::Call(n, _) => {
+            let raw = n.strip_prefix("__new_").unwrap_or(n);
+            match raw {
+                "URI.create" | "URI.of" => String::from("URI"),
+                "java.sql.Date.valueOf" | "Date.valueOf" => String::from("SqlDate"),
+                "java.sql.Time.valueOf" | "Time.valueOf" => String::from("SqlTime"),
+                "java.sql.Timestamp.valueOf" | "Timestamp.valueOf" => String::from("SqlTimestamp"),
+                _ => raw.rsplit('.').next().unwrap_or(raw).trim_end_matches("<>").to_string(),
+            }
+        }
+        _ => return None,
+    };
+    Some(match simple.as_str() {
+        "URI" => "URI", "URL" => "URL",
+        "Date" | "java.sql.Date" | "SqlDate" => "SqlDate",
+        "Time" | "java.sql.Time" | "SqlTime" => "SqlTime",
+        "Timestamp" | "java.sql.Timestamp" | "SqlTimestamp" => "SqlTimestamp",
+        _ => return None,
+    })
+}
+
+/// Is `e` a `java.net` URI/URL or `java.sql` date/time expression (printed via Object.toString)?
+fn jamo_net_expr(em: &Emitter, e: &Expr) -> bool {
+    jamo_net_class_of(em, e).is_some()
+}
+
+fn jamo_net_method(
+    em: &Emitter, b: &mut FnBuilder, cls: &str, name: &str,
+    recv: u32, av: &[u32], margs: &[Expr],
+) -> Result<Option<u32>, String> {
+    use easy_lang_ir::Ty;
+    let obj = |b: &mut FnBuilder, owner: &str, m: &str, desc: &str, vals: &[u32], ty: Ty| -> u32 {
+        b.call_extern(&jvm_sym_obj(owner, m, desc), vals, ty)
+    };
+    let iface = |b: &mut FnBuilder, owner: &str, m: &str, desc: &str, vals: &[u32], ty: Ty| -> u32 {
+        b.call_extern(&jvm_sym_iface(owner, m, desc), vals, ty)
+    };
+    match cls {
+        "URI" => match name {
+            "getScheme" | "getProtocol" if av.is_empty() => return Ok(Some(obj(b, "java/net/URI", "getScheme", "()Ljava/lang/String;", &[recv], Ty::Str))),
+            "getHost" if av.is_empty() => return Ok(Some(obj(b, "java/net/URI", "getHost", "()Ljava/lang/String;", &[recv], Ty::Str))),
+            "getPort" if av.is_empty() => return Ok(Some(obj(b, "java/net/URI", "getPort", "()I", &[recv], Ty::I64))),
+            "getPath" | "getRawPath" if av.is_empty() => return Ok(Some(obj(b, "java/net/URI", "getPath", "()Ljava/lang/String;", &[recv], Ty::Str))),
+            "getQuery" | "getRawQuery" if av.is_empty() => return Ok(Some(obj(b, "java/net/URI", "getQuery", "()Ljava/lang/String;", &[recv], Ty::Str))),
+            "getFragment" | "getRawFragment" if av.is_empty() => return Ok(Some(obj(b, "java/net/URI", "getFragment", "()Ljava/lang/String;", &[recv], Ty::Str))),
+            "getAuthority" | "getRawAuthority" if av.is_empty() => return Ok(Some(obj(b, "java/net/URI", "getAuthority", "()Ljava/lang/String;", &[recv], Ty::Str))),
+            "isAbsolute" if av.is_empty() => return Ok(Some(obj(b, "java/net/URI", "isAbsolute", "()Z", &[recv], Ty::Bool))),
+            "isOpaque" if av.is_empty() => return Ok(Some(obj(b, "java/net/URI", "isOpaque", "()Z", &[recv], Ty::Bool))),
+            "toString" | "toASCIIString" if av.is_empty() => return Ok(Some(obj(b, "java/net/URI", "toString", "()Ljava/lang/String;", &[recv], Ty::Str))),
+            "normalize" if av.is_empty() => return Ok(Some(obj(b, "java/net/URI", "normalize", "()Ljava/net/URI;", &[recv], Ty::I64))),
+            "resolve" if av.len() == 1 => {
+                let s = b.call_extern("ext/jvm/box-str(J)J", &[av[0]], Ty::I64);
+                let raw = obj(b, "java/net/URI", "resolve", "(Ljava/lang/String;)Ljava/net/URI;", &[recv, s], Ty::I64);
+                return Ok(Some(raw));
+            }
+            "equals" if av.len() == 1 => {
+                let s = b.call_extern("ext/jvm/box-str(J)J", &[av[0]], Ty::I64);
+                return Ok(Some(obj(b, "java/net/URI", "equals", "(Ljava/lang/Object;)Z", &[recv, s], Ty::Bool)));
+            }
+            "toURL" if av.is_empty() => return Ok(Some(obj(b, "java/net/URI", "toURL", "()Ljava/net/URL;", &[recv], Ty::I64))),
+            _ => {}
+        },
+        "URL" => match name {
+            "getProtocol" if av.is_empty() => return Ok(Some(obj(b, "java/net/URL", "getProtocol", "()Ljava/lang/String;", &[recv], Ty::Str))),
+            "getHost" if av.is_empty() => return Ok(Some(obj(b, "java/net/URL", "getHost", "()Ljava/lang/String;", &[recv], Ty::Str))),
+            "getPort" if av.is_empty() => return Ok(Some(obj(b, "java/net/URL", "getPort", "()I", &[recv], Ty::I64))),
+            "getDefaultPort" if av.is_empty() => return Ok(Some(obj(b, "java/net/URL", "getDefaultPort", "()I", &[recv], Ty::I64))),
+            "getPath" if av.is_empty() => return Ok(Some(obj(b, "java/net/URL", "getPath", "()Ljava/lang/String;", &[recv], Ty::Str))),
+            "getQuery" if av.is_empty() => return Ok(Some(obj(b, "java/net/URL", "getQuery", "()Ljava/lang/String;", &[recv], Ty::Str))),
+            "getFile" if av.is_empty() => return Ok(Some(obj(b, "java/net/URL", "getFile", "()Ljava/lang/String;", &[recv], Ty::Str))),
+            "getRef" if av.is_empty() => return Ok(Some(obj(b, "java/net/URL", "getRef", "()Ljava/lang/String;", &[recv], Ty::Str))),
+            "getAuthority" if av.is_empty() => return Ok(Some(obj(b, "java/net/URL", "getAuthority", "()Ljava/lang/String;", &[recv], Ty::Str))),
+            "toString" | "toExternalForm" if av.is_empty() => return Ok(Some(obj(b, "java/net/URL", "toExternalForm", "()Ljava/lang/String;", &[recv], Ty::Str))),
+            "equals" if av.len() == 1 => {
+                let s = b.call_extern("ext/jvm/box-str(J)J", &[av[0]], Ty::I64);
+                return Ok(Some(obj(b, "java/net/URL", "equals", "(Ljava/lang/Object;)Z", &[recv, s], Ty::Bool)));
+            }
+            _ => {}
+        },
+        "SqlDate" => match name {
+            "getTime" if av.is_empty() => return Ok(Some(obj(b, "java/sql/Date", "getTime", "()J", &[recv], Ty::I64))),
+            "toString" if av.is_empty() => return Ok(Some(obj(b, "java/sql/Date", "toString", "()Ljava/lang/String;", &[recv], Ty::Str))),
+            _ => {}
+        },
+        "SqlTime" => match name {
+            "getTime" if av.is_empty() => return Ok(Some(obj(b, "java/sql/Time", "getTime", "()J", &[recv], Ty::I64))),
+            "toString" if av.is_empty() => return Ok(Some(obj(b, "java/sql/Time", "toString", "()Ljava/lang/String;", &[recv], Ty::Str))),
+            _ => {}
+        },
+        "SqlTimestamp" => match name {
+            "getTime" if av.is_empty() => return Ok(Some(obj(b, "java/sql/Timestamp", "getTime", "()J", &[recv], Ty::I64))),
+            "getNanos" if av.is_empty() => return Ok(Some(obj(b, "java/sql/Timestamp", "getNanos", "()I", &[recv], Ty::I64))),
+            "setNanos" if av.len() == 1 => { obj(b, "java/sql/Timestamp", "setNanos", "(I)V", &[recv, av[0]], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            "toString" if av.is_empty() => return Ok(Some(obj(b, "java/sql/Timestamp", "toString", "()Ljava/lang/String;", &[recv], Ty::Str))),
+            _ => {}
+        },
+        _ => {}
+    }
+    let _ = iface;
+    Ok(None)
+}
+
 fn emit_host_jvm_static(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Expr]) -> Result<Option<u32>, String> {
     use easy_lang_ir::Ty;
     let q = name.rsplit('.').next().unwrap_or(name);
@@ -4521,6 +4642,32 @@ fn emit_host_jvm_static(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Exp
         }
         ("Comparator", "reverseOrder") if args.is_empty() => {
             return Ok(Some(b.call_extern(&jvm_sym_type("java/util/Collections", "reverseOrder", "()Ljava/util/Comparator;"), &[], Ty::I64)));
+        }
+        ("URLEncoder", "encode") | ("URLDecoder", "decode") if args.len() >= 1 => {
+            let s = emit_expr(em, b, &args[0])?;
+            let enc = if args.len() >= 2 { emit_expr(em, b, &args[1])? } else { b.const_str("UTF-8") };
+            if q == "encode" {
+                return Ok(Some(b.call_extern(&jvm_sym_type("java/net/URLEncoder", "encode", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"), &[s, enc], Ty::Str)));
+            }
+            return Ok(Some(b.call_extern(&jvm_sym_type("java/net/URLDecoder", "decode", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"), &[s, enc], Ty::Str)));
+        }
+        ("URI", "create") | ("URI", "of") if !args.is_empty() => {
+            let mut vals = Vec::new();
+            for a in args { vals.push(emit_expr(em, b, a)?); }
+            let desc = if args.len() == 1 { "(Ljava/lang/String;)Ljava/net/URI;" } else { "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/net/URI;" };
+            return Ok(Some(b.call_extern(&jvm_sym_type("java/net/URI", q, desc), &vals, Ty::I64)));
+        }
+        ("java.sql.Date", "valueOf") if args.len() == 1 => {
+            let s = emit_expr(em, b, &args[0])?;
+            return Ok(Some(b.call_extern(&jvm_sym_type("java/sql/Date", "valueOf", "(Ljava/lang/String;)Ljava/sql/Date;"), &[s], Ty::I64)));
+        }
+        ("java.sql.Time", "valueOf") if args.len() == 1 => {
+            let s = emit_expr(em, b, &args[0])?;
+            return Ok(Some(b.call_extern(&jvm_sym_type("java/sql/Time", "valueOf", "(Ljava/lang/String;)Ljava/sql/Time;"), &[s], Ty::I64)));
+        }
+        ("java.sql.Timestamp", "valueOf") if args.len() == 1 => {
+            let s = emit_expr(em, b, &args[0])?;
+            return Ok(Some(b.call_extern(&jvm_sym_type("java/sql/Timestamp", "valueOf", "(Ljava/lang/String;)Ljava/sql/Timestamp;"), &[s], Ty::I64)));
         }
         ("ThreadLocal", "withInitial") if args.len() == 1 => {
             let lam = emit_expr(em, b, &args[0])?;
@@ -4744,6 +4891,10 @@ fn emit_host_jvm_method(
         }
         _ => None,
     };
+    // java.net URI/URL and java.sql Date/Time/Timestamp.
+    if let Some(ncls) = jamo_net_class_of(em, recv_expr) {
+        if let Some(v) = jamo_net_method(em, b, ncls, name, recv, av, margs)? { return Ok(Some(v)); }
+    }
     // java.util.concurrent / atomic / lock / thread-local classes.
     if let Some(ccls) = jamo_conc_class_of(em, recv_expr) {
         if let Some(v) = jamo_conc_method(em, b, ccls, name, recv, av, margs)? { return Ok(Some(v)); }
@@ -11536,6 +11687,31 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 if matches!(tyname, "ArrayList" | "LinkedList") {
                     return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[]));
                 }
+                // java.net URI/URL and java.sql Date/Time/Timestamp constructors.
+                if em.host_jvm {
+                    let net_ctor: Option<(&str, String)> = match tyname {
+                        "URI" => {
+                            let desc = match args.len() {
+                                1 => "(Ljava/lang/String;)V",
+                                3 => "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+                                4 => "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+                                _ => "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+                            };
+                            Some(("java/net/URI", String::from(desc)))
+                        }
+                        "URL" => Some(("java/net/URL", String::from(if args.len() == 1 { "(Ljava/lang/String;)V" } else { "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V" }))),
+                        "Date" if matches!(args.first(), Some(Expr::Int(_))) => Some(("java/sql/Date", String::from("(J)V"))),
+                        "Time" if matches!(args.first(), Some(Expr::Int(_))) => Some(("java/sql/Time", String::from("(J)V"))),
+                        "Timestamp" if matches!(args.first(), Some(Expr::Int(_))) => Some(("java/sql/Timestamp", String::from("(J)V"))),
+                        _ => None,
+                    };
+                    if let Some((owner, desc)) = net_ctor {
+                        let mut cargs = Vec::new();
+                        for a in args { cargs.push(emit_expr(em, b, a)?); }
+                        let sym = jvm_sym_new(owner, &desc);
+                        return Ok(b.call_extern(&sym, &cargs, Ty::Unit));
+                    }
+                }
                 // java.util.concurrent / atomic / lock / thread-local constructors -> real JDK objects.
                 if em.host_jvm {
                     let conc_owner: Option<&str> = match tyname {
@@ -12514,7 +12690,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                                     _ => {}
                                 }
                             }
-                            if jamo_stream_optional_expr(em, arg_e) {
+                            if jamo_stream_optional_expr(em, arg_e) || jamo_net_expr(em, arg_e) {
                                 v = b.call_extern("ext/jvm/obj-to-str(J)J", &[v], Ty::Str);
                             }
                         }
