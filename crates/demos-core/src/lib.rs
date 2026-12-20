@@ -315,10 +315,13 @@ pub struct Ast {
     pub annotations: Vec<AnnDecl>,
     /// Java annotation applications on classes, fields and methods.
     pub annotation_uses: Vec<AnnUse>,
+    /// Optional nested-struct field types: struct name -> field name -> class name (used by
+    /// C++ template instantiation to resolve `outer.inner.member` chains).
+    pub struct_field_classes: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl Default for Ast {
-    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono, externs: Vec::new(), static_init_classes: Vec::new(), extern_types: Vec::new(), extern_sigs: Vec::new(), host_jvm: false, host_clr: false, host_js: false, kotlin: false, dart: false, enums: Vec::new(), consts: Vec::new(), sealed_classes: Vec::new(), async_funcs: Vec::new(), annotations: Vec::new(), annotation_uses: Vec::new() } }
+    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono, externs: Vec::new(), static_init_classes: Vec::new(), extern_types: Vec::new(), extern_sigs: Vec::new(), host_jvm: false, host_clr: false, host_js: false, kotlin: false, dart: false, enums: Vec::new(), consts: Vec::new(), sealed_classes: Vec::new(), async_funcs: Vec::new(), annotations: Vec::new(), annotation_uses: Vec::new(), struct_field_classes: BTreeMap::new() } }
 }
 
 impl Ast {
@@ -449,6 +452,8 @@ struct Emitter {
     jamo_ann_obj_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
     /// Jamo: materialize the runtime reflection dispatch helpers.
     jamo_reflect_used: core::cell::Cell<bool>,
+    /// Nested struct field types (struct -> field -> class name), for `o.inner.member`.
+    struct_field_classes: BTreeMap<String, BTreeMap<String, String>>,
     /// Kotlin: whether a coroutine scheduler is present (for Thread.currentThread/coroutineContext).
     kotlin_sched_used: core::cell::Cell<bool>,
     /// Kotlin: variable names known to hold atomic boxes / lazy holders across function bodies
@@ -546,6 +551,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         jamo_class_obj_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         jamo_ann_obj_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         jamo_reflect_used: core::cell::Cell::new(false),
+        struct_field_classes: ast.struct_field_classes.clone(),
         kotlin_sched_used: core::cell::Cell::new(false),
         kotlin_atomic_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         kotlin_lazy_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
@@ -2844,7 +2850,9 @@ fn jamo_class_by_name_func(em: &Emitter) -> Func {
 
 fn receiver_class_of(em: &Emitter, recv: &Expr) -> Option<String> {
     match recv {
-        Expr::Var(n) => em.var_types.borrow().get(n).cloned(),
+        Expr::Var(n) => em.var_types.borrow().get(n).cloned().or_else(|| {
+            if n == "this" { let c = em.cur_class.borrow().clone(); if !c.is_empty() { Some(c) } else { None } } else { None }
+        }),
         Expr::Call(n, _) if n.starts_with("__new_") => {
             let raw = &n["__new_".len()..];
             if raw.contains('<') {
@@ -2854,6 +2862,11 @@ fn receiver_class_of(em: &Emitter, recv: &Expr) -> Option<String> {
             Some(raw.to_string())
         }
         Expr::Call(n, _) if em.structs.contains_key(n) => Some(n.clone()),
+        Expr::Field(base, fname) => {
+            let bcls = receiver_class_of(em, base)?;
+            let fcls = em.struct_field_classes.get(&bcls).and_then(|m| m.get(fname)).cloned()?;
+            if em.structs.contains_key(&fcls) { Some(fcls) } else { None }
+        }
         _ => None,
     }
 }
@@ -4832,7 +4845,10 @@ fn emit_func(em: &Emitter, f: &Func) -> Result<easy_lang_ir::Func, String> {
     }
     // Enclosing class for `super(...)` calls: the `Class__method` / `Class____ctor` prefix.
     if let Some((cls, _)) = f.name.split_once("__") {
-        if em.structs.contains_key(cls) { *em.cur_class.borrow_mut() = cls.to_string(); }
+        if em.structs.contains_key(cls) {
+            *em.cur_class.borrow_mut() = cls.to_string();
+            em.var_types.borrow_mut().insert(String::from("this"), cls.to_string());
+        }
     }
     let params: Vec<(&str, Ty)> = f.params.iter().map(|(n, t)| (n.strip_suffix("__va").unwrap_or(n), *t)).collect();
     let mut b = FnBuilder::new(&f.name, &params);
@@ -5187,7 +5203,7 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
         }
         Stmt::FieldAssign(a, fname, v) => {
             // Kotlin custom property setter `var x set(v) = ...`: call `__set_x` on the receiver.
-            if em.kotlin {
+            if em.kotlin && !matches!(&*a, Expr::Var(n) if n == "this") {
                 if let Some(cls) = receiver_class_of(em, a) {
                     let st = alloc::format!("__set_{}", fname);
                     if let Some(owner) = resolve_method_owner(em, &cls, &st) {
@@ -11899,7 +11915,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 }
             }
             // Kotlin custom property getter `val x get() = ...`: call `__get_x` on the receiver.
-            if em.kotlin {
+            if em.kotlin && !matches!(&**a, Expr::Var(n) if n == "this") {
                 if let Some(cls) = receiver_class_of(em, a) {
                     let g = alloc::format!("__get_{}", fname);
                     if let Some(owner) = resolve_method_owner(em, &cls, &g) {
@@ -12190,3 +12206,4 @@ mod generics_tests {
         assert!(!p.funcs.iter().any(|f| f.name == "twice__i64"), "erasure must NOT monomorphize");
     }
 }
+

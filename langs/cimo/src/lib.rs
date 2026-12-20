@@ -17,7 +17,9 @@
 //!     `enable_if<...>::type` return types with trait partial specializations; C++11 variadic
 //!     templates (type/parameter packs, `sizeof...(pack)`, pack expansion in calls/initializers,
 //!     fold expressions `(xs + ...)`) and C++20 concepts (`concept C = expr` / `requires(...)`,
-//!     constrained template parameters `template<C T>` with overload selection); type-level
+//!     constrained template parameters `template<C T>` with overload selection), template-template
+//!     parameters with nested instantiation (`C<T>`), C++23 `consteval`/`if consteval`, C++17
+//!     class-template argument deduction (deduction guides), and nested struct default construction; type-level
 //!     template metaprogramming: boolean/dependent partial specializations (`conditional`,
 //!     `remove_const<const T>`, `is_ptr<T*>`), `integral_constant<T, V>` with `typedef` aliases,
 //!     alias templates (`template<typename T> using Ptr = T*;`), `decltype`, `typename X::type`
@@ -196,7 +198,7 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
         last_was_meta: false, in_template: false, inst_depth: 0, last_pattern: None, known_templates: Vec::new(), last_func_spec: None,
         generated_consts: alloc::collections::BTreeMap::new(), generated_aliases: alloc::collections::BTreeMap::new(),
         meta_env_cache: alloc::collections::BTreeMap::new(), instantiating: alloc::collections::BTreeSet::new(),
-        const_funcs: alloc::collections::BTreeMap::new(), cur_aliases: Vec::new(), meta_type_args: alloc::collections::BTreeMap::new(), meta_func_headers: alloc::collections::BTreeMap::new(), last_error: None, local_var_types: BTreeMap::new(), concepts: alloc::collections::BTreeMap::new(), global_aliases: alloc::collections::BTreeMap::new(), alias_templates: alloc::collections::BTreeMap::new(), tmpl_arg_paren: false };
+        const_funcs: alloc::collections::BTreeMap::new(), cur_aliases: Vec::new(), meta_type_args: alloc::collections::BTreeMap::new(), meta_func_headers: alloc::collections::BTreeMap::new(), last_error: None, local_var_types: BTreeMap::new(), concepts: alloc::collections::BTreeMap::new(), global_aliases: alloc::collections::BTreeMap::new(), alias_templates: alloc::collections::BTreeMap::new(), tmpl_arg_paren: false, deduction_guides: Vec::new(), guide_map: alloc::collections::BTreeMap::new(), struct_field_types: alloc::collections::BTreeMap::new(), inst_field_classes: alloc::collections::BTreeMap::new(), cur_struct_fields: alloc::collections::BTreeSet::new(), cur_struct_locals: alloc::collections::BTreeSet::new(), consteval_funcs: alloc::collections::BTreeSet::new(), cur_consteval: false, deduced_vars: alloc::collections::BTreeMap::new() };
     let mut ast = Ast::new().with_memory(MemoryModel::Arc); // C++ objects => ARC
     while !matches!(p.peek(), Tk::Eof) {
         // File-scope alias `using Ptr = T*;` / `typedef <type> Name;`.
@@ -234,6 +236,52 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
                 }
             }
             continue;
+        }
+        // C++17 class-template argument deduction guide: `Box(int) -> Box<int>;`
+        // (parsed and recorded; the deduction path below uses constructor arguments to infer
+        // template arguments when the guide maps to a simple type mapping).
+        if matches!(p.peek(), Tk::Id(_)) && matches!(p.peek_n(1), Tk::Op("(")) {
+            let save_guide = p.i;
+            if let Ok(gname) = p.ident() {
+                p.i += 1; // '('
+                let mut params: Vec<String> = Vec::new();
+                let mut ok = true;
+                if !p.at_op(")") {
+                    loop {
+                        let start = p.i;
+                        let mut d = 0i32;
+                        while !matches!(p.peek(), Tk::Eof) {
+                            if p.at_op("(") || p.at_op("<") || p.at_op("[") { d += 1; }
+                            else if p.at_op(")") || p.at_op(">") || p.at_op("]") { if d == 0 { break; } d -= 1; }
+                            else if p.at_op(",") && d == 0 { break; }
+                            p.i += 1;
+                        }
+                        params.push(tokens_text(&p.t[start..p.i]));
+                        if p.at_op(",") { p.i += 1; } else { break; }
+                    }
+                }
+                if p.at_op(")") { p.i += 1; }
+                if p.at_op("->") {
+                    p.i += 1;
+                    let start = p.i;
+                    let mut d = 0i32;
+                    while !matches!(p.peek(), Tk::Eof) {
+                        if p.at_op("(") || p.at_op("<") || p.at_op("[") { d += 1; }
+                        else if p.at_op(")") || p.at_op(">") || p.at_op("]") { if d == 0 { break; } d -= 1; }
+                        else if p.at_op(";") && d == 0 { break; }
+                        p.i += 1;
+                    }
+                    let toks = p.t[start..p.i].to_vec();
+                    if p.at_op(";") { p.i += 1; }
+                    // Store a guide: base -> (param tokens, return tokens)
+                    if !p.guide_map.contains_key(&gname) { p.guide_map.insert(gname.clone(), (params.clone(), toks.clone(), p.decl_params.clone())); }
+                    p.deduction_guides.push((gname, params, toks, p.decl_params.clone()));
+                    continue;
+                }
+                ok = false;
+                let _ = ok;
+            }
+            p.i = save_guide;
         }
         // `using namespace std;` / `using std::cout;`
         if p.at_kw("using") {
@@ -326,6 +374,48 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
                 p.concepts.insert(cname, ConceptDef { params, toks });
                 continue;
             }
+            // Template deduction guide: `template<typename T> Box(T) -> Box<T>;`
+            if matches!(p.peek(), Tk::Id(_)) && matches!(p.peek_n(1), Tk::Op("(")) && !matches!(p.t.get(p.i + 2), Some(Tk::Id(w)) if matches!(w.as_str(), "typename" | "class")) {
+                let save_g = p.i;
+                if let Ok(gname) = p.ident() {
+                    p.i += 1;
+                    let mut gparams: Vec<String> = Vec::new();
+                    let mut ok = true;
+                    if !p.at_op(")") {
+                        loop {
+                            let st = p.i;
+                            let mut d = 0i32;
+                            while !matches!(p.peek(), Tk::Eof) {
+                                if p.at_op("(") || p.at_op("<") || p.at_op("[") { d += 1; }
+                                else if p.at_op(")") || p.at_op(">") || p.at_op("]") { if d == 0 { break; } d -= 1; }
+                                else if p.at_op(",") && d == 0 { break; }
+                                p.i += 1;
+                            }
+                            gparams.push(tokens_text(&p.t[st..p.i]));
+                            if p.at_op(",") { p.i += 1; } else { break; }
+                        }
+                    }
+                    if p.at_op(")") { p.i += 1; }
+                    if p.at_op("->") {
+                        p.i += 1;
+                        let st2 = p.i;
+                        let mut d = 0i32;
+                        while !matches!(p.peek(), Tk::Eof) {
+                            if p.at_op("(") || p.at_op("<") || p.at_op("[") { d += 1; }
+                            else if p.at_op(")") || p.at_op(">") || p.at_op("]") { if d == 0 { break; } d -= 1; }
+                            else if p.at_op(";") && d == 0 { break; }
+                            p.i += 1;
+                        }
+                        let toks = p.t[st2..p.i].to_vec();
+                        if p.at_op(";") { p.i += 1; }
+                        if !p.guide_map.contains_key(&gname) { p.guide_map.insert(gname.clone(), (gparams.clone(), toks.clone(), params.clone())); }
+                        p.deduction_guides.push((gname, gparams, toks, params.clone()));
+                        continue;
+                    } else { ok = false; }
+                    let _ = ok;
+                }
+                p.i = save_g;
+            }
             // Alias template: `template<typename T> using Ptr = T*;` — record base + type params;
             // uses `Ptr<int>` are resolved through global_aliases-style lookup in the type resolver.
             if p.at_kw("using") && matches!(p.peek_n(1), Tk::Id(_)) && matches!(p.peek_n(2), Tk::Op("=")) {
@@ -364,7 +454,7 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
                 {
                     let consts = core::mem::take(&mut p.cur_consts);
                     let aliases = core::mem::take(&mut p.cur_aliases);
-                    let mc = MetaClass { base: base.clone(), params: params.clone(), pattern, sd: sd.clone(), consts, aliases };
+                    let mc = MetaClass { base: base.clone(), params: params.clone(), pattern, sd: sd.clone(), consts, aliases, ftypes: p.struct_field_types.get(&base).cloned().unwrap_or_default() };
                     p.meta_classes.push(mc);
                     if is_meta {
                         p.class_params.insert(base.clone(), params.clone());
@@ -441,7 +531,7 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
             let consts = core::mem::take(&mut p.cur_consts);
             if !consts.is_empty() && !sd.name.contains('<') {
                 let aliases = core::mem::take(&mut p.cur_aliases);
-                p.meta_classes.push(MetaClass { base: sd.name.clone(), params: Vec::new(), pattern: Vec::new(), sd: sd.clone(), consts, aliases });
+                p.meta_classes.push(MetaClass { base: sd.name.clone(), params: Vec::new(), pattern: Vec::new(), sd: sd.clone(), consts, aliases, ftypes: p.struct_field_types.get(&sd.name).cloned().unwrap_or_default() });
             }
             ast.structs.push(sd);
             // A plain class may be used as a template argument (`enable_if<true, int>`): register
@@ -451,7 +541,7 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
                 // after `sd` is moved into `ast.structs`, read it back by name
                 if let Some(last) = ast.structs.last() {
                     if !last.name.contains('<') && !p.meta_classes.iter().any(|mc| mc.base == last.name && mc.params.is_empty()) {
-                        p.meta_classes.push(MetaClass { base: last.name.clone(), params: Vec::new(), pattern: Vec::new(), sd: last.clone(), consts: Vec::new(), aliases: Vec::new() });
+                        p.meta_classes.push(MetaClass { base: last.name.clone(), params: Vec::new(), pattern: Vec::new(), sd: last.clone(), consts: Vec::new(), aliases: Vec::new(), ftypes: p.struct_field_types.get(&last.name).cloned().unwrap_or_default() });
                     }
                 }
             }
@@ -484,7 +574,60 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
             ast.funcs.push(f);
         }
     }
+    // Nested struct default construction: `struct Outer { Inner c; }` -> `Outer()` default-
+    // constructs `c` as `Inner()`. Add such assignments to each struct's `__fieldinit` method.
+    {
+        let known: alloc::collections::BTreeSet<String> = ast.structs.iter().map(|s| s.name.clone()).collect();
+        let ftypes = p.struct_field_types.clone();
+        for s in ast.structs.iter_mut() {
+            let Some(ft) = ftypes.get(&s.name) else { continue; };
+            let mut extra: Vec<Stmt> = Vec::new();
+            for (fname, tname) in ft {
+                if tname != &s.name && known.contains(tname) {
+                    let rhs = Expr::Call(alloc::format!("__new_{}", tname), Vec::new());
+                    extra.push(Stmt::FieldAssign(Expr::Var(String::from("this")), fname.clone(), rhs));
+                }
+            }
+            if extra.is_empty() { continue; }
+            if let Some(fi) = s.methods.iter_mut().find(|m| m.name == "__fieldinit") {
+                fi.body.extend(extra);
+            } else {
+                s.methods.push(Func { name: String::from("__fieldinit"), tparams: Vec::new(), params: Vec::new(), ret: Ty::Unit, body: extra, is_static: false, is_export: false, defaults: Vec::new() });
+            }
+        }
+    }
     p.instantiate_meta_program(&mut ast)?;
+    {
+        let mut sf = alloc::collections::BTreeMap::new();
+        for (sname, ft) in &p.struct_field_types {
+            let mut m = alloc::collections::BTreeMap::new();
+            for (f, t) in ft { m.insert(f.clone(), t.clone()); }
+            sf.insert(sname.clone(), m);
+        }
+        for (sname, m) in &p.inst_field_classes {
+            if !m.is_empty() { sf.insert(sname.clone(), m.clone()); }
+        }
+        // Nested struct default construction for instantiated structs (e.g. `Wrap__Box_int`
+        // has field `c` of class `Box__int`).
+        let known: alloc::collections::BTreeSet<String> = ast.structs.iter().map(|s| s.name.clone()).collect();
+        for s in ast.structs.iter_mut() {
+            let Some(ft) = sf.get(&s.name) else { continue; };
+            let mut extra: Vec<Stmt> = Vec::new();
+            for (fname, tname) in ft {
+                if tname != &s.name && known.contains(tname) {
+                    let rhs = Expr::Call(alloc::format!("__new_{}", tname), Vec::new());
+                    extra.push(Stmt::FieldAssign(Expr::Var(String::from("this")), fname.clone(), rhs));
+                }
+            }
+            if extra.is_empty() { continue; }
+            if let Some(fi) = s.methods.iter_mut().find(|m| m.name == "__fieldinit") {
+                fi.body.extend(extra);
+            } else {
+                s.methods.push(Func { name: String::from("__fieldinit"), tparams: Vec::new(), params: Vec::new(), ret: Ty::Unit, body: extra, is_static: false, is_export: false, defaults: Vec::new() });
+            }
+        }
+        ast.struct_field_classes = sf;
+    }
     Ok(ast)
 }
 
@@ -611,6 +754,8 @@ struct MetaClass {
     sd: StructDecl,
     consts: Vec<(String, Vec<Tk>)>,
     aliases: Vec<(String, Vec<Tk>)>,
+    /// Declared field type names (possibly dependent: `T`, `C<T>`, `Trait<T>::type`).
+    ftypes: Vec<(String, String)>,
 }
 
 #[derive(Clone)]
@@ -643,10 +788,12 @@ struct MetaEnv {
     packs: alloc::collections::BTreeMap<String, Vec<String>>,
     /// Variadic template type packs bound to concrete type names (`Ts` -> [int, double, ...]).
     type_packs: alloc::collections::BTreeMap<String, Vec<String>>,
+    /// Template-template parameter bindings (`C` -> `Box`).
+    tt: alloc::collections::BTreeMap<String, String>,
 }
 
 impl MetaEnv {
-    fn new() -> Self { MetaEnv { vals: alloc::collections::BTreeMap::new(), types: alloc::collections::BTreeMap::new(), bools: alloc::collections::BTreeSet::new(), packs: alloc::collections::BTreeMap::new(), type_packs: alloc::collections::BTreeMap::new() } }
+    fn new() -> Self { MetaEnv { vals: alloc::collections::BTreeMap::new(), types: alloc::collections::BTreeMap::new(), bools: alloc::collections::BTreeSet::new(), packs: alloc::collections::BTreeMap::new(), type_packs: alloc::collections::BTreeMap::new(), tt: alloc::collections::BTreeMap::new() } }
 }
 
 fn tokens_text(toks: &[Tk]) -> String {
@@ -1126,7 +1273,7 @@ fn stmt_uses_meta_node(s: &Stmt) -> bool {
 }
 fn expr_uses_meta_node(e: &Expr) -> bool {
     match e {
-        Expr::Call(n, a) => matches!(n.as_str(), "__sizeof" | "__if_constexpr" | "__static_assert" | "__tmpl_new" | "__tmpl_type" | "__tmpl_static" | "__tmpl_call" | "__meta_class" | "__meta_static" | "__ptr_type")
+        Expr::Call(n, a) => matches!(n.as_str(), "__sizeof" | "__if_constexpr" | "__if_consteval" | "__static_assert" | "__tmpl_new" | "__tmpl_type" | "__tmpl_static" | "__tmpl_call" | "__meta_class" | "__meta_static" | "__ptr_type")
             || a.iter().any(expr_uses_meta_node),
         Expr::Bin(_, a, b) => expr_uses_meta_node(a) || expr_uses_meta_node(b),
         Expr::Neg(a) | Expr::Not(a) => expr_uses_meta_node(a),
@@ -1299,6 +1446,9 @@ impl<'a> CE<'a> {
         }
     }
     fn try_static_member(&mut self, base: &str, env: &MetaEnv, depth: usize) -> Option<i64> {
+        // Template-template parameter `C<T>::member` -> substitute C's bound template name.
+        let base = env.tt.get(base).cloned().unwrap_or_else(|| base.to_string());
+        let base = base.as_str();
         self.eat("<")?;
         let start = self.i;
         let mut d = 1i32;
@@ -1359,6 +1509,27 @@ struct P {
     /// Alias templates (`template<typename T> using Ptr = T*;`): name -> (type params, body tokens).
     alias_templates: alloc::collections::BTreeMap<String, (Vec<String>, Vec<Tk>)>,
     tmpl_arg_paren: bool,
+    /// C++17 deduction guides: (template name, param type tokens, return type tokens, template params).
+    deduction_guides: Vec<(String, Vec<String>, Vec<Tk>, Vec<TParam>)>,
+    /// deduction guide applied for implicit CTAD (template base -> return type tokens), filled
+    /// from the first guide whose param list matches the ctor argument count.
+    guide_map: alloc::collections::BTreeMap<String, (Vec<String>, Vec<Tk>, Vec<TParam>)>,
+    /// struct name -> [(field name, declared type name)] for nested-struct default construction.
+    struct_field_types: alloc::collections::BTreeMap<String, Vec<(String, String)>>,
+    /// instantiated struct name -> field -> resolved class name (for nested method dispatch).
+    inst_field_classes: alloc::collections::BTreeMap<String, alloc::collections::BTreeMap<String, String>>,
+    /// Field names of the struct whose methods are currently being rewritten (implicit `this.`
+    /// resolution inside meta-class method bodies).
+    cur_struct_fields: alloc::collections::BTreeSet<String>,
+    /// Local variable / parameter names of the method currently being rewritten (shadow fields).
+    cur_struct_locals: alloc::collections::BTreeSet<String>,
+    /// Names of functions declared `consteval` (immediate functions): `if consteval` is true.
+    consteval_funcs: alloc::collections::BTreeSet<String>,
+    /// While rewriting the body of a `consteval` function/constant evaluation context.
+    cur_consteval: bool,
+    /// Deduced-class variables (`Box b(5)`) -> (template base, template arg text) so static
+    /// members accessed through an instance (`b.sz`) can be resolved.
+    deduced_vars: alloc::collections::BTreeMap<String, (String, String)>,
 }
 
 #[derive(Clone)]
@@ -1393,9 +1564,14 @@ impl P {
     }
 
     fn parse_func(&mut self) -> Result<Func, String> {
-        while self.at_kw("constexpr") || self.at_kw("inline") { self.i += 1; }
+        let mut is_consteval = false;
+        while self.at_kw("constexpr") || self.at_kw("inline") || self.at_kw("consteval") {
+            if self.at_kw("consteval") { is_consteval = true; }
+            self.i += 1;
+        }
         let ret = self.ty()?;
         let name = self.ident()?;
+        if is_consteval { self.consteval_funcs.insert(name.clone()); }
         let params = self.parse_params()?;
         self.eat_op("{")?;
         let body = self.parse_block_body()?;
@@ -2120,6 +2296,8 @@ impl P {
         self.eat_op("{")?;
         let mut fields = Vec::new();
         let mut methods = Vec::new();
+        let mut field_inits: Vec<(String, Expr)> = Vec::new();
+        let mut field_type_names: Vec<(String, String)> = Vec::new();
         // Pre-scan field names so method bodies can resolve implicit member access
         // (`x` inside a method means `this.x`, like C++). A field looks like `Type name ;`
         // at depth 0 of this class body.
@@ -2132,10 +2310,13 @@ impl P {
                     Tk::Op("}") => { if depth == 0 { break; } depth -= 1; }
                     Tk::Id(_) if depth == 0 => {
                         // Pattern: Id(Type) Id(name) ';'  -> field name
-                        if let (Some(Tk::Id(fname)), Some(Tk::Op(";"))) = (self.t.get(j + 1), self.t.get(j + 2)) {
+                        let next_ok = matches!(self.t.get(j + 2), Some(Tk::Op(";")) | Some(Tk::Op("=")));
+                        if let (Some(Tk::Id(fname)), true) = (self.t.get(j + 1), next_ok) {
                             // ensure the token before j was a type (Id) and j is not preceded by '.'
                             let prev_ok = j == 0 || !matches!(self.t.get(j - 1), Some(Tk::Op(".")) | Some(Tk::Op("(")));
-                            if prev_ok {
+                            // Make sure the type before j is not `return`/`const`/template-ish keywords
+                            let type_ok = !matches!(self.t.get(j - 1), Some(Tk::Id(w)) if matches!(w.as_str(), "return" | "static" | "const" | "constexpr" | "using" | "typedef"));
+                            if prev_ok && type_ok {
                                 fields.push((fname.clone(), Ty::I64));
                             }
                         }
@@ -2264,6 +2445,7 @@ impl P {
             // Dependent/template member type: `T x;`, `C<T> c;`, `typename C<T>::type v;`,
             // `std::vector<T> xs;`.
             while self.at_kw("typename") || self.at_kw("const") || self.at_kw("struct") || self.at_kw("class") { self.i += 1; }
+            let dt_start = self.i;
             let mt = self.ty()?;
             if self.at_op("<") {
                 let mut depth = 0i32;
@@ -2276,6 +2458,7 @@ impl P {
             while self.at_op("::") && matches!(self.peek_n(1), Tk::Id(_)) { self.i += 2; }
             // Pointer/reference member type suffix (`T* v;` / `T& v;`).
             while self.at_op("*") || self.at_op("&") { self.i += 1; }
+            let declared_type = tokens_text(&self.t[dt_start..self.i]);
             let mname = self.ident()?;
             if self.at_op("(") {
                 let params = self.parse_params()?;
@@ -2285,7 +2468,16 @@ impl P {
                 self.cur_locals = prev_loc;
                 methods.push(Func { name: mname, tparams: Vec::new(), params, ret: mt, body, is_static: false, is_export: false, defaults: Vec::new() });
             } else {
+                let mut default_init: Option<Expr> = None;
+                if self.at_op("=") {
+                    self.i += 1;
+                    default_init = Some(self.expr()?);
+                }
                 self.eat_op(";")?;
+                if let Some(init) = default_init {
+                    field_inits.push((mname.clone(), init));
+                }
+                field_type_names.push((mname.clone(), declared_type));
                 fields.push((mname, mt));
                 let _ = save;
             }
@@ -2293,9 +2485,16 @@ impl P {
         self.eat_op("}")?;
         if self.at_op(";") { self.i += 1; }
         self.cur_fields = prev_fields;
+        if !field_inits.is_empty() {
+            let body: Vec<Stmt> = field_inits.into_iter()
+                .map(|(n, e)| Stmt::FieldAssign(Expr::Var(String::from("this")), n, e))
+                .collect();
+            methods.push(Func { name: String::from("__fieldinit"), tparams: Vec::new(), params: Vec::new(), ret: Ty::Unit, body, is_static: false, is_export: false, defaults: Vec::new() });
+        }
         // de-duplicate fields (prescan may have added them before the real pass)
         let mut seen = alloc::collections::BTreeSet::new();
         fields.retain(|(n, _)| seen.insert(n.clone()));
+        self.struct_field_types.insert(base_name.clone(), field_type_names);
         Ok(StructDecl { name, tparams, base, ifaces: extra_bases, fields, methods })
     }
 
@@ -2340,6 +2539,10 @@ impl P {
             return Ok(Stmt::Assign(name, rhs));
         }
         Ok(Stmt::ExprStmt(Expr::Var(name)))
+    }
+
+    fn at_op_after_kw_brace(&self) -> bool {
+        matches!(self.peek_n(1), Tk::Op("{"))
     }
 
     fn parse_block_as_stmts(&mut self) -> Result<Vec<Stmt>, String> {
@@ -2416,6 +2619,62 @@ impl P {
                 }
             }
             self.i = save_d;
+        }
+        // Implicit class-template declaration with deduction guide: `Box b(5);` / `Box b;`.
+        if matches!(self.peek(), Tk::Id(w) if !is_c_keyword(w))
+            && matches!(self.peek_n(1), Tk::Id(_))
+            && (matches!(self.peek_n(2), Tk::Op("(")) || matches!(self.peek_n(2), Tk::Op("=")) || matches!(self.peek_n(2), Tk::Op(";")))
+            && self.guide_map.contains_key(&match self.peek() { Tk::Id(w) => w.clone(), _ => String::new() })
+        {
+            let base = self.ident()?;
+            let nm = self.ident()?;
+            let args = if self.at_op("(") {
+                self.i += 1;
+                let mut a = Vec::new();
+                if !self.at_op(")") { loop { a.push(self.expr()?); if self.at_op(",") { self.i += 1; } else { break; } } }
+                self.eat_op(")")?;
+                a
+            } else if self.at_op("=") {
+                self.i += 1;
+                alloc::vec![self.expr()?]
+            } else { Vec::new() };
+            self.eat_op(";")?;
+            let (gp, rt_toks, tps) = self.guide_map.get(&base).cloned().unwrap();
+            // Bind template params from the guide's parameter types (e.g. `Box(T) -> Box<T>`
+            // with arg `5` binds T = int; `Box(int)` has no template params).
+            let mut subst: alloc::collections::BTreeMap<String, String> = alloc::collections::BTreeMap::new();
+            for (k, tp) in tps.iter().enumerate() {
+                let pty = gp.get(k).map(|x| tokens_text(&tokenize_simple(x))).unwrap_or_default();
+                let pty = pty.trim().to_string();
+                if pty == tp.name {
+                    let arg_ty = match args.get(k) {
+                        Some(Expr::Int(_)) => String::from("int"),
+                        Some(Expr::Float(_)) => String::from("double"),
+                        Some(Expr::Str(_)) => String::from("string"),
+                        Some(Expr::Bool(_)) => String::from("bool"),
+                        _ => String::from("int"),
+                    };
+                    subst.insert(tp.name.clone(), arg_ty);
+                } else if !pty.is_empty() {
+                    subst.insert(tp.name.clone(), pty);
+                }
+            }
+            let mut rt2: Vec<Tk> = Vec::new();
+            for tk in &rt_toks {
+                match tk {
+                    Tk::Id(w) if subst.contains_key(w) => rt2.extend(tokenize_simple(&subst[w])),
+                    _ => rt2.push(tk.clone()),
+                }
+            }
+            // Rebuild `Box<...>` text from the substituted tokens.
+            let ret_text = tokens_text(&rt2);
+            let tname = if ret_text.starts_with(&base) { ret_text.replace(' ', "") } else { alloc::format!("{}<{}>", base, ret_text.replace(' ', "")) };
+            if let Some(lt) = tname.find('<') {
+                if tname.ends_with('>') {
+                    self.deduced_vars.insert(nm.clone(), (tname[..lt].to_string(), tname[lt + 1..tname.len() - 1].to_string()));
+                }
+            }
+            return Ok(Stmt::Let(nm, None, Expr::Call(alloc::format!("__new_{}", tname), args)));
         }
         // User-type pointer/reference declaration `A *p = new B();` / `A &r = x;`.
         if matches!(self.peek(), Tk::Id(w) if !is_c_keyword(w)) {
@@ -2757,6 +3016,14 @@ impl P {
         }
         if self.at_kw("if") {
             self.i += 1;
+            // C++23 `if consteval { A } else { B }` — no condition; in a constant context the
+            // then-branch is taken. Treat the condition as `__if_consteval()`.
+            if self.at_kw("consteval") && self.at_op_after_kw_brace() {
+                self.i += 1;
+                let then = self.parse_block_as_stmts()?;
+                let els = if self.at_kw("else") { self.i += 1; self.parse_block_as_stmts()? } else { Vec::new() };
+                return Ok(Stmt::If(Expr::Call(String::from("__if_consteval"), Vec::new()), then, els));
+            }
             let is_ce = self.at_kw("constexpr") || self.at_kw("consteval");
             if is_ce { self.i += 1; }
             self.eat_op("(")?;
@@ -3093,7 +3360,7 @@ impl P {
                 meta_env_cache: alloc::collections::BTreeMap::new(), instantiating: alloc::collections::BTreeSet::new(),
                 const_funcs: alloc::collections::BTreeMap::new(), cur_aliases: Vec::new(), meta_type_args: alloc::collections::BTreeMap::new(),
                 meta_func_headers: alloc::collections::BTreeMap::new(), last_error: None, local_var_types: BTreeMap::new(),
-                concepts: alloc::collections::BTreeMap::new(), global_aliases: alloc::collections::BTreeMap::new(), alias_templates: alloc::collections::BTreeMap::new(), tmpl_arg_paren: false };
+                concepts: alloc::collections::BTreeMap::new(), global_aliases: alloc::collections::BTreeMap::new(), alias_templates: alloc::collections::BTreeMap::new(), tmpl_arg_paren: false, deduction_guides: Vec::new(), guide_map: alloc::collections::BTreeMap::new(), struct_field_types: alloc::collections::BTreeMap::new(), inst_field_classes: alloc::collections::BTreeMap::new(), cur_struct_fields: alloc::collections::BTreeSet::new(), cur_struct_locals: alloc::collections::BTreeSet::new(), consteval_funcs: alloc::collections::BTreeSet::new(), cur_consteval: false, deduced_vars: alloc::collections::BTreeMap::new() };
             sub.expr()
         };
         self.i = close + 1;
@@ -3547,6 +3814,11 @@ impl P {
                 let a = &args[ai];
                 ai += 1;
                 if !pat_match(pat, a, &mut env) { ok = false; break; }
+                if let Some(tp) = mc.params.get(ai - 1) {
+                    if tp.concept.as_deref() == Some("__template_template") {
+                        if let TArg::Type(tn) = a { env.tt.insert(tp.name.clone(), tn.clone()); }
+                    }
+                }
                 score += pat_specificity(pat);
                 // A pattern variable repeated across positions constrains the specialization
                 // (e.g. `is_same<A, A>`): count it as more specific than independent wildcards.
@@ -3671,6 +3943,16 @@ impl P {
         if let Some(lt) = t.iter().position(|tk| matches!(tk, Tk::Op("<"))) {
             let base = tokens_text(&t[..lt]);
             let bshort = base.rsplit("::").next().unwrap_or(&base);
+            // Template-template parameter `C<T>` bound to `Box` -> `Box<int>` resolved.
+            if let Some(tmpl_name) = env.tt.get(bshort).cloned() {
+                let pieces = Self::split_commas(&t[lt + 1..t.len().saturating_sub(1)]);
+                let mut targs = Vec::new();
+                for piece in &pieces { targs.push(self.eval_targ_piece(piece, env, depth + 1)?); }
+                let (_, cenv) = self.select_meta_class(&tmpl_name, &targs)?;
+                let m = Self::meta_class_mangle(&tmpl_name, &targs);
+                self.ensure_meta_class_instantiated(&tmpl_name, &targs, &cenv, depth + 1)?;
+                return Some(if is_ptr { alloc::format!("{}*", m) } else { m });
+            }
             // Alias template `Ptr<int>` / `Ptr<T>`.
             if let Some((ap, abody)) = self.alias_templates.get(bshort).cloned() {
                 let pieces = Self::split_commas(&t[lt + 1..t.len().saturating_sub(1)]);
@@ -3881,6 +4163,23 @@ impl P {
             }
         }
         self.generated_aliases.insert(mangled.clone(), aliases);
+        // Resolve field declared types (nested structs / template-template fields) for method
+        // dispatch and default construction.
+        let mut fcls: alloc::collections::BTreeMap<String, String> = alloc::collections::BTreeMap::new();
+        if let Some(ft) = Some(mc.ftypes.clone()) {
+            for (fname, tname) in ft {
+                let toks = tokenize_simple(&tname);
+                if let Some(rt) = self.resolve_meta_type_tokens(&toks, env, depth + 1) {
+                    let base_n = rt.split("__").next().unwrap_or(&rt).to_string();
+                    if self.meta_classes.iter().any(|m| m.base == base_n) || rt.contains("__") {
+                        fcls.insert(fname, rt);
+                    } else {
+                        fcls.insert(fname, rt);
+                    }
+                }
+            }
+        }
+        self.inst_field_classes.insert(mangled.clone(), fcls);
         // rewrite methods
         let mut sd = mc.sd.clone();
         sd.name = mangled.clone();
@@ -3889,13 +4188,21 @@ impl P {
             let btoks = tokenize_simple(&b);
             sd.base = self.resolve_meta_type_tokens(&btoks, env, depth + 1);
         }
+        let saved_cf = core::mem::replace(&mut self.cur_struct_fields, sd.fields.iter().map(|(n, _)| n.clone()).collect());
+        let saved_ce = core::mem::replace(&mut self.cur_consteval, false);
         for f in sd.methods.iter_mut() {
             let saved_locals = core::mem::take(&mut self.local_var_types);
+            let mut locs: alloc::collections::BTreeSet<String> = f.params.iter().map(|(n, _)| n.clone()).collect();
+            Self::collect_local_names(&f.body, &mut locs);
+            let saved_l = core::mem::replace(&mut self.cur_struct_locals, locs);
             let body = core::mem::take(&mut f.body);
             let rw = self.rewrite_stmts(body, env, depth + 1);
+            self.cur_struct_locals = saved_l;
             self.local_var_types = saved_locals;
             f.body = rw.unwrap_or_default();
         }
+        self.cur_struct_fields = saved_cf;
+        self.cur_consteval = saved_ce;
         self.generated_structs.push(sd);
         Some(mangled)
     }
@@ -4282,6 +4589,7 @@ impl P {
                 None
             }
             Expr::Call(n, args) if n == "__if_constexpr" => { if let Some(a) = args.first() { ev(self, a, env) } else { None } }
+            Expr::Call(n, _) if n == "__if_consteval" => Some(if self.cur_consteval { 1 } else { 0 }),
             Expr::Call(n, args) if n == "__tmpl_call" => {
                 if args.len() == 3 {
                     let base = if let Expr::Str(b) = &args[0] { b.clone() } else { return None };
@@ -4743,6 +5051,23 @@ impl P {
 
     // ---- AST rewriting during template instantiation ----
 
+    /// Collect local variable and parameter names in a method body (they shadow struct fields).
+    fn collect_local_names(body: &[Stmt], out: &mut alloc::collections::BTreeSet<String>) {
+        for st in body {
+            match st {
+                Stmt::Let(n, _, _) | Stmt::ForEach(n, _, _) => { out.insert(n.clone()); }
+                Stmt::If(_, t, e) => { Self::collect_local_names(t, out); Self::collect_local_names(e, out); }
+                Stmt::While(_, b) | Stmt::Block(b) => Self::collect_local_names(b, out),
+                Stmt::Try(t, cv, _, h, fin) => {
+                    Self::collect_local_names(t, out); Self::collect_local_names(h, out); Self::collect_local_names(fin, out);
+                    if let Some(v) = cv { out.insert(v.clone()); }
+                }
+                Stmt::Labeled(_, inner) => Self::collect_local_names(core::slice::from_ref(inner), out),
+                _ => {}
+            }
+        }
+    }
+
     fn rewrite_stmts(&mut self, body: Vec<Stmt>, env: &MetaEnv, depth: usize) -> Option<Vec<Stmt>> {
         if depth > 384 { return None; }
         let mut out = Vec::new();
@@ -4798,6 +5123,13 @@ impl P {
             Stmt::FieldAssign(a, f, v) => Stmt::FieldAssign(self.rewrite_expr(a, env, depth)?, f, self.rewrite_expr(v, env, depth)?),
             Stmt::If(c, t, e) => {
                 if let Expr::Call(ref n, ref args) = c {
+                    if n == "__if_consteval" {
+                        return Some(if self.cur_consteval {
+                            Stmt::Block(self.rewrite_stmts(t, env, depth)?)
+                        } else {
+                            Stmt::Block(self.rewrite_stmts(e, env, depth)?)
+                        });
+                    }
                     if n == "__if_constexpr" {
                         let cond = self.eval_const_ast(args.first()?, env, depth)?;
                         return if cond != 0 { Some(Stmt::Block(self.rewrite_stmts(t, env, depth)?)) }
@@ -5025,13 +5357,27 @@ impl P {
                 if let Some(t) = env.types.get(&n) {
                     let _ = t;
                 }
+                if self.cur_struct_fields.contains(&n) && !self.cur_struct_locals.contains(&n) {
+                    return Some(Expr::Field(alloc::boxed::Box::new(Expr::Var(String::from("this"))), n));
+                }
                 Expr::Var(n)
             }
             Expr::Bin(op, a, b) => Expr::Bin(op, alloc::boxed::Box::new(rw(self, *a)?), alloc::boxed::Box::new(rw(self, *b)?)),
             Expr::Neg(a) => Expr::Neg(alloc::boxed::Box::new(rw(self, *a)?)),
             Expr::Not(a) => Expr::Not(alloc::boxed::Box::new(rw(self, *a)?)),
             Expr::Index(a, i) => Expr::Index(alloc::boxed::Box::new(rw(self, *a)?), alloc::boxed::Box::new(rw(self, *i)?)),
-            Expr::Field(a, f) => Expr::Field(alloc::boxed::Box::new(rw(self, *a)?), f),
+            Expr::Field(a, f) => {
+                if let Expr::Var(v) = &*a {
+                    if let Some((base, targ_text)) = self.deduced_vars.get(v).cloned() {
+                        let targs: Vec<TArg> = P::split_commas(&tokenize_simple(&targ_text)).iter()
+                            .filter_map(|p| self.eval_targ_tokens(p, env, depth + 1)).collect();
+                        if let Some(val) = self.eval_class_const(&base, &targs, &f, depth + 1) {
+                            return Some(Expr::Int(val));
+                        }
+                    }
+                }
+                Expr::Field(alloc::boxed::Box::new(rw(self, *a)?), f)
+            }
             Expr::List(xs) => {
                 let mut o = Vec::new();
                 for x in xs {
@@ -5054,6 +5400,19 @@ impl P {
             Expr::LambdaCases(cases) => { let mut o = Vec::new(); for (p, b) in cases { o.push((p, self.rewrite_stmts(b, env, depth)?)); } Expr::LambdaCases(o) }
             Expr::TryWith(b, arms) => { let b2 = rw(self, *b)?; let mut a2 = Vec::new(); for (t, v, h) in arms { a2.push((t, v, rw(self, h)?)); } Expr::TryWith(alloc::boxed::Box::new(b2), a2) }
             Expr::Call(n, args) => {
+                // C++ implicit member call on a field: `c.get()` inside a method parses as
+                // `Call("get", [Field(Var("this"), "c")])`. A free function/method named `get` is
+                // not visible unqualified; route it to a method on the field's class.
+                if args.len() >= 1 && !self.meta_funcs.iter().any(|mf| mf.func.name == n) && !self.const_funcs.contains_key(&n) && !self.concrete_funcs.contains(&n) {
+                    let is_field = matches!(&args[0], Expr::Field(b, _) if matches!(&**b, Expr::Var(v) if v == "this"))
+                        || matches!(&args[0], Expr::Var(v) if self.cur_struct_fields.contains(v));
+                    if is_field {
+                        let recv = rw(self, args[0].clone())?;
+                        let mut rest = Vec::new();
+                        for a in args.iter().skip(1) { rest.push(rw(self, a.clone())?); }
+                        return Some(Expr::Method(alloc::boxed::Box::new(recv), n, rest));
+                    }
+                }
                 // Pack expansion `xs...` as a call argument: splice the expanded elements.
                 if n != "__pack_expand" {
                     if let Some(Some(exp)) = self.expand_pack_call(&n, &args, env, depth) { return Some(exp); }
@@ -5091,11 +5450,22 @@ impl P {
                         if let Expr::Str(member) = &args[1] {
                             // Rewrite the template-argument expressions (but keep the class node
                             // shape so `class_expr_parts` can recover the base name + arguments).
+                            // Type-name arguments (e.g. template-template `Box`) may parse as bare
+                            // Vars; recover them as type arguments.
                             let cls0 = match &args[0] {
                                 Expr::Call(cn, cargs) if cn == "__tmpl_type" || cn == "__meta_class" => {
                                     let mut na = Vec::new();
                                     if let Some(first) = cargs.first() { na.push(first.clone()); }
-                                    for a in cargs.iter().skip(1) { na.push(rw(self, a.clone())?); }
+                                    for a in cargs.iter().skip(1) {
+                                        if let Expr::Var(v) = a {
+                                            if !env.vals.contains_key(v) && !self.const_funcs.contains_key(v) && !self.meta_consts.contains_key(v) && !self.concrete_funcs.contains(v) {
+                                                // possible type name: encode as string literal
+                                                na.push(Expr::Str(v.clone()));
+                                                continue;
+                                            }
+                                        }
+                                        na.push(rw(self, a.clone())?);
+                                    }
                                     Expr::Call(cn.clone(), na)
                                 }
                                 other => other.clone(),
@@ -5120,6 +5490,9 @@ impl P {
                             return Some(Expr::Int(sz));
                         }
                         return None;
+                    }
+                    "__if_consteval" => {
+                        return Some(Expr::Bool(self.cur_consteval));
                     }
                     "__if_constexpr" => {
                         if let Some(a) = args.first() {
@@ -5217,7 +5590,7 @@ impl P {
         // ordinary lowered code, so only aliases/constants captured at parse time are visible.
         for sd in &ast.structs {
             if !sd.name.contains('<') && !self.meta_classes.iter().any(|mc| mc.base == sd.name) {
-                self.meta_classes.push(MetaClass { base: sd.name.clone(), params: Vec::new(), pattern: Vec::new(), sd: sd.clone(), consts: Vec::new(), aliases: Vec::new() });
+                self.meta_classes.push(MetaClass { base: sd.name.clone(), params: Vec::new(), pattern: Vec::new(), sd: sd.clone(), consts: Vec::new(), aliases: Vec::new(), ftypes: self.struct_field_types.get(&sd.name).cloned().unwrap_or_default() });
             }
         }
         // TOP-LEVEL static_asserts (keys starting with "__sa_").
@@ -5236,6 +5609,7 @@ impl P {
         let mut new_funcs: Vec<Func> = Vec::new();
         for mut f in funcs {
             self.local_var_types.clear();
+            self.cur_consteval = self.consteval_funcs.contains(&f.name);
             let body = core::mem::take(&mut f.body);
             let rr = self.rewrite_stmts(body.clone(), &env, 0);
             match rr {
@@ -5259,8 +5633,15 @@ impl P {
             let mut ms = Vec::new();
             for mut m in core::mem::take(&mut sd.methods) {
                 self.local_var_types.clear();
+                self.cur_consteval = false;
+                let saved_cf = core::mem::replace(&mut self.cur_struct_fields, sd.fields.iter().map(|(n, _)| n.clone()).collect());
+                let mut locs: alloc::collections::BTreeSet<String> = m.params.iter().map(|(n, _)| n.clone()).collect();
+                Self::collect_local_names(&m.body, &mut locs);
+                let saved_l = core::mem::replace(&mut self.cur_struct_locals, locs);
                 let body = core::mem::take(&mut m.body);
                 m.body = self.rewrite_stmts(body, &env, 0).unwrap_or_default();
+                self.cur_struct_locals = saved_l;
+                self.cur_struct_fields = saved_cf;
                 ms.push(m);
             }
             sd.methods = ms;

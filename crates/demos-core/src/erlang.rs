@@ -1557,5 +1557,6 @@ pub fn parse(src: &str) -> Result<Ast, String> {
         async_funcs: Vec::new(),
         annotations: Vec::new(),
         annotation_uses: Vec::new(),
+        struct_field_classes: alloc::collections::BTreeMap::new(),
     })
 }
