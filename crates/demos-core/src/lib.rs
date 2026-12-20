@@ -449,6 +449,13 @@ struct Emitter {
     jamo_ann_obj_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
     /// Jamo: materialize the runtime reflection dispatch helpers.
     jamo_reflect_used: core::cell::Cell<bool>,
+    /// Kotlin: whether a coroutine scheduler is present (for Thread.currentThread/coroutineContext).
+    kotlin_sched_used: core::cell::Cell<bool>,
+    /// Kotlin: variable names known to hold atomic boxes / lazy holders across function bodies
+    /// (lifted lambdas that capture them see them as plain I64 params, so the per-function
+    /// var_types map no longer records the class).
+    kotlin_atomic_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
+    kotlin_lazy_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
 }
 
 /// Compile an AST to the canonical `easy_lang_ir::Program`.
@@ -539,6 +546,9 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         jamo_class_obj_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         jamo_ann_obj_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         jamo_reflect_used: core::cell::Cell::new(false),
+        kotlin_sched_used: core::cell::Cell::new(false),
+        kotlin_atomic_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
+        kotlin_lazy_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         enums: ast.enums.clone(),
         rec_fields: core::cell::RefCell::new(BTreeMap::new()),
         list_lits: core::cell::RefCell::new(BTreeMap::new()),
@@ -775,8 +785,16 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     if ordered.iter().any(|f| body_has_task_calls(&f.body)) { has_promise_cb = true; }
     // Kotlin coroutine helpers (`__coro_run`/`__coro_spawn`/`__delay`/`__await`/`__promise_*`)
     // need the shared promise boxes + microtask queue too.
-    if ast.kotlin && ordered.iter().any(|f| ["__coro_driver", "__coro_launch", "__coro_scope", "__coro_timeout", "__coro_suspend", "__coro_settle", "__delay", "__await", "__promise_make", "__promise_settle", "__promise_coerce"]
+    // Note: the coroutine helpers block below also emits `__cur_thread`/`__cur_ctx_name`/
+    // `__kt_lazy_get`/`__kt_sched`; any reference to them (even outside a coroutine builder, e.g.
+    // `Thread.currentThread().name` or `lazy { }.value`) must pull in the helper block.
+    if ast.kotlin && ordered.iter().any(|f| ["__coro_driver", "__coro_launch", "__coro_launch_opt", "__coro_start_box", "__coro_with_context", "__coro_scope", "__coro_timeout", "__coro_suspend", "__coro_settle", "__delay", "__await", "__promise_make", "__promise_settle", "__promise_coerce", "__kt_ctx_plus", "__kt_lazy_get", "__cur_thread", "__cur_ctx_name", "__kt_sched", "__kt_await_all_box"]
         .iter().any(|n| body_has_call(&f.body, n))) { has_promise_cb = true; }
+    // Kotlin helpers also back `lazy { }.value`, `Thread.currentThread().name` and the
+    // coroutine-context accessors, which appear in the AST as stdlib calls/fields rather than
+    // as helper calls.
+    if ast.kotlin && ordered.iter().any(|f| body_has_call(&f.body, "lazy") || body_has_call(&f.body, "Thread.currentThread") || body_has_call(&f.body, "newSingleThreadContext") || body_has_call(&f.body, "CoroutineName") || body_has_call(&f.body, "awaitAll"))
+    { has_promise_cb = true; }
     if ast.dart && ordered.iter().any(|f| body_has_call(&f.body, "__promise_settle")) { has_promise_cb = true; }
     if has_promise_cb {
         for h in promise_helper_funcs() { ordered.push(h); }
@@ -806,10 +824,11 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 ret: Ty::I64, body, is_static: false, is_export: false, defaults: Vec::new(),
             };
 
-            // __sched_new() -> [clock, pending, scopes, cur_child]: the 4th slot remembers whether
-            // the currently-running entry is a scope child, so its continuations inherit that flag
-            // (a coroutineScope waits for descendants, not just direct children).
-            ordered.push(mkfn("__sched_new", alloc::vec![], alloc::vec![Stmt::Return(E::List(alloc::vec![iv(0), E::List(alloc::vec![]), E::List(alloc::vec![]), iv(0)]))]));
+            // __sched_new() -> [clock, pending, scopes, cur_child, cur_thread, cur_ctx]
+            //   slot 3: current child-flag (scope children keep their scope open)
+            //   slot 4: current thread name (string, "main" by default)
+            //   slot 5: current CoroutineName (string, "" by default)
+            ordered.push(mkfn("__sched_new", alloc::vec![], alloc::vec![Stmt::Return(E::List(alloc::vec![iv(0), E::List(alloc::vec![]), E::List(alloc::vec![]), iv(0), E::Str(String::from("main")), E::Str(String::from(""))]))]));
 
             // __delay(ms) -> delay marker box [2, 0, [], ms]
             ordered.push(mkfn("__delay", alloc::vec![("ms", Ty::I64)], alloc::vec![
@@ -880,7 +899,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
             // carries a 6th field `1` marking it as a child of the scope (the scope's completion
             // waits for child entries; plain continuations waiting on the scope do not count).
             ordered.push(mkfn("__coro_launch", alloc::vec![("sched", Ty::I64), ("scope", Ty::I64), ("fn", Ty::I64)], alloc::vec![
-                letset("__b", call("__promise_make", alloc::vec![iv(2), iv(0)])),
+                letset("__b", call("__promise_make_ctx", alloc::vec![iv(2), iv(0), idx(v("sched"), 4), idx(v("sched"), 5)])),
                 letset("__run", E::Lambda(Vec::new(), alloc::vec![
                     Stmt::ExprStmt(call("__apply", alloc::vec![v("fn"), v("__b"), v("sched"), v("scope")])),
                 ])),
@@ -901,7 +920,9 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 set(v("sched"), 2, v("__scopes")),
                 // The body settles its own box when done; the scope box becomes "body done" (3)
                 // only then, and the driver settles the scope box (1) once its children finish.
-                letset("__bb", call("__promise_make", alloc::vec![iv(2), iv(0)])),
+                // The body box carries the active dispatcher thread / CoroutineName so suspension
+                // continuations of the body resume in the same context.
+                letset("__bb", call("__promise_make_ctx", alloc::vec![iv(2), iv(0), idx(v("sched"), 4), idx(v("sched"), 5)])),
                 letset("__breact", E::Lambda(Vec::new(), alloc::vec![
                     // carry the body's result value into the scope box (slot 3), then mark body done
                     set(v("__sb"), 3, idx(v("__bb"), 1)),
@@ -929,7 +950,9 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
 
             // __is_active(box) -> bool
             ordered.push(mkfn("__is_active", alloc::vec![("box", Ty::I64)], alloc::vec![
-                Stmt::Return(eq(idx(v("box"), 0), iv(2))),
+                Stmt::Return(land(eq(idx(v("box"), 0), iv(2)), E::Bin(BinOp::Or,
+                    Box::new(E::Bin(BinOp::Lt, Box::new(len(v("box"))), Box::new(iv(7)))),
+                    Box::new(eq(idx(v("box"), 4), iv(0)))))),
             ]));
 
             // __coro_driver(sched, fn) -> result: run fn(box) synchronously, then repeatedly pick
@@ -963,6 +986,10 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 set(v("sched"), 1, v("__rest")),
                 set(v("sched"), 0, idx(v("__e"), 0)),
                 set(v("sched"), 3, idx(v("__e"), 5)),
+                Stmt::If(E::Bin(BinOp::Ge, Box::new(len(idx(v("__e"), 1))), Box::new(iv(7))), alloc::vec![
+                    set(v("sched"), 4, idx(idx(v("__e"), 1), 5)),
+                    set(v("sched"), 5, idx(idx(v("__e"), 1), 6)),
+                ], alloc::vec![]),
                 // A coroutine cancelled while suspended does not resume at its next continuation.
                 // A coroutine box is pending at state 2; a coroutineScope box stays pending while
                 // its body runs (2) and while children are outstanding (3) — both are resumable.
@@ -1001,6 +1028,185 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                     assign("__si", add(v("__si"), iv(1))),
                 ]),
             ];
+            // __promise_make_ctx(st, val, thread, ctx): coroutine box with execution context.
+            //   [state, value, reactions, entry, lazy_not_started, thread_name, ctx_name]
+            ordered.push(mkfn("__promise_make_ctx", alloc::vec![("st", Ty::I64), ("val", Ty::I64), ("thread", Ty::I64), ("ctx", Ty::I64)], alloc::vec![
+                Stmt::Return(E::List(alloc::vec![v("st"), v("val"), E::List(alloc::vec![]), iv(0), iv(0), v("thread"), v("ctx")])),
+            ]));
+
+            // __coro_launch_opt(sched, scope, fn, ctx, lazy) -> box
+            //   ctx = [kind, dispatcher_name, coroutine_name] (empty/inherit when len < 3)
+            //     kind 0: inherit current dispatcher, 1: Default/IO worker, 2: Unconfined, 3: single
+            //   lazy = 1: create the job box inactive; start()/join()/await() enqueues its entry.
+            ordered.push(mkfn("__coro_launch_opt", alloc::vec![("sched", Ty::I64), ("scope", Ty::I64), ("fn", Ty::I64), ("ctx", Ty::I64), ("lazy", Ty::I64)], alloc::vec![
+                letset("__kind", iv(0)),
+                letset("__dname", E::Str(String::from(""))),
+                letset("__cname", E::Str(String::from(""))),
+                Stmt::If(E::Bin(BinOp::Ge, Box::new(len(v("ctx"))), Box::new(iv(3))), alloc::vec![
+                    assign("__kind", idx(v("ctx"), 0)),
+                    assign("__dname", idx(v("ctx"), 1)),
+                    assign("__cname", idx(v("ctx"), 2)),
+                ], alloc::vec![]),
+                letset("__thr", idx(v("sched"), 4)),
+                Stmt::If(eq(v("__kind"), iv(1)), alloc::vec![assign("__thr", E::Str(String::from("DefaultDispatcher-worker-1")))], alloc::vec![]),
+                Stmt::If(eq(v("__kind"), iv(3)), alloc::vec![assign("__thr", v("__dname"))], alloc::vec![]),
+                letset("__cn", idx(v("sched"), 5)),
+                Stmt::If(E::Bin(BinOp::Ne, Box::new(v("__cname")), Box::new(E::Str(String::from("")))), alloc::vec![assign("__cn", v("__cname"))], alloc::vec![]),
+                letset("__b", call("__promise_make_ctx", alloc::vec![iv(2), iv(0), v("__thr"), v("__cn")])),
+                letset("__run", E::Lambda(Vec::new(), alloc::vec![
+                    Stmt::ExprStmt(call("__apply", alloc::vec![v("fn"), v("__b"), v("sched"), v("scope")])),
+                ])),
+                letset("__ent", E::List(alloc::vec![idx(v("sched"), 0), v("__b"), v("__run"), v("scope"), iv(0), iv(1)])),
+                Stmt::If(E::Bin(BinOp::Eq, Box::new(v("lazy")), Box::new(iv(1))), alloc::vec![
+                    set(v("__b"), 3, v("__ent")),
+                    set(v("__b"), 4, iv(1)),
+                ], alloc::vec![
+                    Stmt::If(eq(v("__kind"), iv(2)), alloc::vec![
+                        // Unconfined starts eagerly in the caller thread until the first suspension.
+                        Stmt::ExprStmt(call("__apply", alloc::vec![v("fn"), v("__b"), v("sched"), v("scope")])),
+                    ], alloc::vec![
+                        assign("__pendlist", call("__list_push", alloc::vec![idx(v("sched"), 1), v("__ent")])),
+                        set(v("sched"), 1, v("__pendlist")),
+                    ]),
+                ]),
+                Stmt::Return(v("__b")),
+            ]));
+
+            // __coro_start_box(sched, box) -> box: start a LAZY job (mark active, enqueue entry).
+            ordered.push(mkfn("__coro_start_box", alloc::vec![("sched", Ty::I64), ("box", Ty::I64)], alloc::vec![
+                Stmt::If(eq(v("sched"), iv(0)), alloc::vec![Stmt::Return(v("box"))], alloc::vec![]),
+                Stmt::If(E::Bin(BinOp::And,
+                    Box::new(E::Bin(BinOp::Ge, Box::new(len(v("box"))), Box::new(iv(7)))),
+                    Box::new(eq(idx(v("box"), 4), iv(1)))), alloc::vec![
+                    set(v("box"), 4, iv(0)),
+                    letset("__ent", idx(v("box"), 3)),
+                    set(v("box"), 3, iv(0)),
+                    assign("__pendlist", call("__list_push", alloc::vec![idx(v("sched"), 1), v("__ent")])),
+                    set(v("sched"), 1, v("__pendlist")),
+                ], alloc::vec![]),
+                Stmt::Return(v("box")),
+            ]));
+
+            // __coro_with_context(sched, ctx, fn) -> scope box: run `fn` with the dispatcher /
+            // CoroutineName from ctx (see __coro_launch_opt), restoring the caller's context.
+            ordered.push(mkfn("__coro_with_context", alloc::vec![("sched", Ty::I64), ("ctx", Ty::I64), ("fn", Ty::I64)], alloc::vec![
+                letset("__old_t", idx(v("sched"), 4)),
+                letset("__old_c", idx(v("sched"), 5)),
+                letset("__kind", iv(0)),
+                letset("__dname", E::Str(String::from(""))),
+                letset("__cname", E::Str(String::from(""))),
+                Stmt::If(E::Bin(BinOp::Ge, Box::new(len(v("ctx"))), Box::new(iv(3))), alloc::vec![
+                    assign("__kind", idx(v("ctx"), 0)),
+                    assign("__dname", idx(v("ctx"), 1)),
+                    assign("__cname", idx(v("ctx"), 2)),
+                ], alloc::vec![]),
+                Stmt::If(eq(v("__kind"), iv(1)), alloc::vec![set(v("sched"), 4, E::Str(String::from("DefaultDispatcher-worker-1")))], alloc::vec![]),
+                Stmt::If(eq(v("__kind"), iv(3)), alloc::vec![set(v("sched"), 4, v("__dname"))], alloc::vec![]),
+                Stmt::If(eq(v("__kind"), iv(2)), alloc::vec![set(v("sched"), 4, E::Str(String::from("main")))], alloc::vec![]),
+                Stmt::If(E::Bin(BinOp::Ne, Box::new(v("__cname")), Box::new(E::Str(String::from("")))), alloc::vec![set(v("sched"), 5, v("__cname"))], alloc::vec![]),
+                letset("__sb", call("__coro_scope", alloc::vec![v("sched"), v("fn")])),
+                set(v("sched"), 4, v("__old_t")),
+                set(v("sched"), 5, v("__old_c")),
+                Stmt::Return(v("__sb")),
+            ]));
+
+            // __kt_ctx_plus(a, b) -> merged context list [kind, dispatcher_name, coroutine_name].
+            ordered.push(mkfn("__kt_ctx_plus", alloc::vec![("a", Ty::I64), ("b", Ty::I64)], alloc::vec![
+                letset("__k", idx(v("a"), 0)),
+                Stmt::If(eq(v("__k"), iv(0)), alloc::vec![assign("__k", idx(v("b"), 0))], alloc::vec![]),
+                letset("__n", idx(v("a"), 1)),
+                Stmt::If(eq(len(v("__n")), iv(0)), alloc::vec![assign("__n", idx(v("b"), 1))], alloc::vec![]),
+                letset("__c", idx(v("a"), 2)),
+                Stmt::If(eq(len(v("__c")), iv(0)), alloc::vec![assign("__c", idx(v("b"), 2))], alloc::vec![]),
+                Stmt::Return(E::List(alloc::vec![v("__k"), v("__n"), v("__c")])),
+            ]));
+
+            // __cur_thread(sched) -> current thread name (string).
+            ordered.push(mkfn("__cur_thread", alloc::vec![("sched", Ty::I64)], alloc::vec![
+                Stmt::If(eq(v("sched"), iv(0)), alloc::vec![Stmt::Return(E::Str(String::from("main")))], alloc::vec![]),
+                Stmt::Return(idx(v("sched"), 4)),
+            ]));
+            // __cur_ctx_name(sched) -> current CoroutineName (string, "" when absent).
+            ordered.push(mkfn("__cur_ctx_name", alloc::vec![("sched", Ty::I64)], alloc::vec![
+                Stmt::If(eq(v("sched"), iv(0)), alloc::vec![Stmt::Return(E::Str(String::from("")))], alloc::vec![]),
+                Stmt::Return(idx(v("sched"), 5)),
+            ]));
+            // __list_new() -> empty list; __kt_fill_zeros(l, n) -> list of n zeros;
+            // __kt_list_set(l, i, v) -> 0 sets element i in place (grows if needed).
+            ordered.push(mkfn("__list_new", alloc::vec![], alloc::vec![Stmt::Return(E::List(Vec::new()))]));
+            ordered.push(mkfn("__kt_fill_zeros", alloc::vec![("__l", Ty::I64), ("__n", Ty::I64)], alloc::vec![
+                letset("__i", iv(0)),
+                Stmt::While(lt(v("__i"), v("__n")), alloc::vec![
+                    assign("__l", call("__list_push", alloc::vec![v("__l"), iv(0)])),
+                    assign("__i", add(v("__i"), iv(1))),
+                ]),
+                Stmt::Return(v("__l")),
+            ]));
+            ordered.push(mkfn("__kt_list_set", alloc::vec![("l", Ty::I64), ("i", Ty::I64), ("v", Ty::I64)], alloc::vec![
+                Stmt::IndexAssign(v("l"), v("i"), v("v")),
+                Stmt::Return(iv(0)),
+            ]));
+            // __kt_await_all_box(list) -> promise box fulfilled with the list of awaited values.
+            // Each element is a coroutine box (or plain value): attach a reaction that stores its
+            // result at the same index and settles the result box once all elements are done.
+            ordered.push(mkfn("__kt_await_all_box", alloc::vec![("xs", Ty::I64)], alloc::vec![
+                letset("__n", len(v("xs"))),
+                letset("__out", call("__promise_make", alloc::vec![iv(2), iv(0)])),
+                letset("__res", call("__list_new", alloc::vec![iv(0)])),
+                letset("__res", call("__kt_fill_zeros", alloc::vec![v("__res"), v("__n")])),
+                set(v("__out"), 1, v("__res")),
+                letset("__pend", v("__n")),
+                Stmt::If(eq(v("__pend"), iv(0)), alloc::vec![
+                    Stmt::ExprStmt(call("__coro_settle", alloc::vec![iv(0), v("__out"), v("__res")])),
+                    Stmt::Return(v("__out")),
+                ], alloc::vec![]),
+                letset("__i", iv(0)),
+                Stmt::While(lt(v("__i"), v("__n")), alloc::vec![
+                    letset("__item", E::Index(Box::new(v("xs")), Box::new(v("__i")))),
+                    // plain value (not a 7/5/3-slot box)? store and count down.
+                    Stmt::If(E::Bin(BinOp::Or,
+                        Box::new(E::Bin(BinOp::Eq, Box::new(len(v("__item"))), Box::new(iv(0)))),
+                        Box::new(E::Bin(BinOp::Lt, Box::new(len(v("__item"))), Box::new(iv(3))))), alloc::vec![
+                        Stmt::ExprStmt(call("__kt_list_set", alloc::vec![v("__res"), v("__i"), v("__item")])),
+                        assign("__pend", sub(v("__pend"), iv(1))),
+                        Stmt::If(eq(v("__pend"), iv(0)), alloc::vec![
+                            Stmt::ExprStmt(call("__coro_settle", alloc::vec![iv(0), v("__out"), v("__res")])),
+                        ], alloc::vec![]),
+                    ], alloc::vec![
+                        // box: reaction closure capturing index
+                        letset("__idx", v("__i")),
+                        letset("__item2", v("__item")),
+                        letset("__react", E::Lambda(Vec::new(), alloc::vec![
+                            Stmt::ExprStmt(call("__kt_list_set", alloc::vec![v("__res"), v("__idx"), call("__box_value", alloc::vec![v("__item2")])])),
+                            assign("__pend", sub(v("__pend"), iv(1))),
+                            Stmt::If(eq(v("__pend"), iv(0)), alloc::vec![
+                                Stmt::ExprStmt(call("__coro_settle", alloc::vec![iv(0), v("__out"), v("__res")])),
+                            ], alloc::vec![]),
+                        ])),
+                        // settled box -> copy directly; pending -> queue reaction
+                        Stmt::If(eq(idx(v("__item"), 0), iv(2)), alloc::vec![
+                            assign("__q", call("__list_push", alloc::vec![idx(v("__item"), 2), v("__react")])),
+                            set(v("__item"), 2, v("__q")),
+                        ], alloc::vec![
+                            Stmt::ExprStmt(call("__kt_list_set", alloc::vec![v("__res"), v("__i"), call("__box_value", alloc::vec![v("__item")])])),
+                            assign("__pend", sub(v("__pend"), iv(1))),
+                            Stmt::If(eq(v("__pend"), iv(0)), alloc::vec![
+                                Stmt::ExprStmt(call("__coro_settle", alloc::vec![iv(0), v("__out"), v("__res")])),
+                            ], alloc::vec![]),
+                        ]),
+                    ]),
+                    assign("__i", add(v("__i"), iv(1))),
+                ]),
+                Stmt::Return(v("__out")),
+            ]));
+            // __kt_lazy_get(lazy_obj) -> value: compute the thunk once then memoize.
+            ordered.push(mkfn("__kt_lazy_get", alloc::vec![("o", Ty::I64)], alloc::vec![
+                Stmt::If(eq(idx(v("o"), 0), iv(0)), alloc::vec![
+                    set(v("o"), 1, call("__apply", alloc::vec![idx(v("o"), 2)])),
+                    set(v("o"), 0, iv(1)),
+                ], alloc::vec![]),
+                Stmt::Return(idx(v("o"), 1)),
+            ]));
             // __coro_timeout(sched, ms, fn): run fn as a scope with a deadline; returns its result
             // when it completes before the deadline, else 0 (null) after cancelling it.
             ordered.push(mkfn("__coro_timeout", alloc::vec![("sched", Ty::I64), ("ms", Ty::I64), ("fn", Ty::I64)], alloc::vec![
@@ -1065,7 +1271,8 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 Stmt::Return(idx(v("__sb"), 3)),
             ]));
             ordered.push(mkfn("__coro_driver", alloc::vec![("sched", Ty::I64), ("fn", Ty::I64)], alloc::vec![
-                letset("__box", call("__promise_make", alloc::vec![iv(2), iv(0)])),
+                // The driver's coroutine box carries the root execution context ("main" thread).
+                letset("__box", call("__promise_make_ctx", alloc::vec![iv(2), iv(0), idx(v("sched"), 4), idx(v("sched"), 5)])),
                 Stmt::ExprStmt(call("__apply", alloc::vec![v("fn"), v("__box"), v("sched"), iv(0)])),
                 letset("__guard", iv(0)),
                 Stmt::While(
@@ -1409,9 +1616,15 @@ fn collect_used_expr(e: &Expr, used: &mut alloc::collections::BTreeSet<String>) 
     collect_used_expr_scoped(e, used, &alloc::collections::BTreeSet::new())
 }
 
+/// Names that refer to global namespaces / library classes / built-in coroutine-context objects
+/// and must never be captured as lambda free variables.
+fn is_global_name(n: &str) -> bool {
+    matches!(n, "Dispatchers" | "CoroutineStart" | "CoroutineName" | "coroutineContext" | "Thread" | "System" | "Math" | "String" | "Integer" | "Long" | "Object" | "AtomicInteger" | "AtomicBoolean" | "AtomicReference" | "AtomicLong" | "CoroutineStart")
+}
+
 fn collect_used_expr_scoped(e: &Expr, used: &mut alloc::collections::BTreeSet<String>, enclosing: &alloc::collections::BTreeSet<String>) {
     match e {
-        Expr::Var(n) => { used.insert(n.clone()); }
+        Expr::Var(n) => { if !is_global_name(n) { used.insert(n.clone()); } }
         Expr::Bin(_, a, b) => { collect_used_expr_scoped(a, used, enclosing); collect_used_expr_scoped(b, used, enclosing); }
         Expr::Neg(a) | Expr::Not(a) => collect_used_expr_scoped(a, used, enclosing),
         Expr::Call(n, a) => {
@@ -1425,7 +1638,12 @@ fn collect_used_expr_scoped(e: &Expr, used: &mut alloc::collections::BTreeSet<St
         Expr::Record(fs) => for (_, v) in fs { collect_used_expr_scoped(v, used, enclosing); },
         Expr::Dict(kv) => for (k, v) in kv { collect_used_expr_scoped(k, used, enclosing); collect_used_expr_scoped(v, used, enclosing); },
         Expr::List(xs) => for x in xs { collect_used_expr_scoped(x, used, enclosing); },
-        Expr::Field(a, _) => collect_used_expr_scoped(a, used, enclosing),
+        Expr::Field(a, _) => {
+            if let Expr::Var(n) = &**a {
+                if is_global_name(n) { return; }
+            }
+            collect_used_expr_scoped(a, used, enclosing);
+        }
         Expr::ClosureRef(_, caps) => {
             // A lifted nested lambda references its captured variables through this node; when
             // lifting an enclosing lambda those captures must themselves be captured (passed
@@ -2847,6 +3065,12 @@ fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
             "Arrays.asList" | "List.of" | "Collections.emptyList" | "Collections.singletonList" => { em.var_types.borrow_mut().insert(var.to_string(), String::from("java/util/ArrayList")); return; }
             "Collections.emptySet" | "Collections.singleton" => { em.var_types.borrow_mut().insert(var.to_string(), String::from("Set")); return; }
             "Collections.emptyMap" | "Collections.singletonMap" => { em.var_types.borrow_mut().insert(var.to_string(), String::from("Map")); return; }
+            "atomic" | "AtomicInteger" | "AtomicBoolean" | "AtomicReference" | "AtomicLong" => { em.var_types.borrow_mut().insert(var.to_string(), String::from("Atomic")); em.kotlin_atomic_vars.borrow_mut().insert(var.to_string()); return; }
+            "lazy" => { em.var_types.borrow_mut().insert(var.to_string(), String::from("Lazy")); em.kotlin_lazy_vars.borrow_mut().insert(var.to_string()); return; }
+            "thread" => { em.var_types.borrow_mut().insert(var.to_string(), String::from("Thread")); return; }
+            "newSingleThreadContext" => { em.var_types.borrow_mut().insert(var.to_string(), String::from("CoroutineDispatcher")); return; }
+            "CoroutineName" => { em.var_types.borrow_mut().insert(var.to_string(), String::from("CoroutineName")); return; }
+            "Thread.currentThread" => { em.var_types.borrow_mut().insert(var.to_string(), String::from("KtThread")); return; }
             _ => {}
         }
         // A bare constructor call `X(...)` where X is a known struct.
@@ -6430,8 +6654,10 @@ fn promise_helper_funcs() -> Vec<Func> {
             // result]). Both are passed through; anything else is wrapped in a fulfilled box.
             Stmt::If(
                 Expr::Bin(BinOp::Or,
-                    Box::new(Expr::Bin(BinOp::Eq, Box::new(Expr::Call(String::from("len"), alloc::vec![v("x")])), Box::new(int(3)))),
-                    Box::new(Expr::Bin(BinOp::Eq, Box::new(Expr::Call(String::from("len"), alloc::vec![v("x")])), Box::new(int(5))))),
+                    Box::new(Expr::Bin(BinOp::Or,
+                        Box::new(Expr::Bin(BinOp::Eq, Box::new(Expr::Call(String::from("len"), alloc::vec![v("x")])), Box::new(int(3)))),
+                        Box::new(Expr::Bin(BinOp::Eq, Box::new(Expr::Call(String::from("len"), alloc::vec![v("x")])), Box::new(int(5)))))),
+                    Box::new(Expr::Bin(BinOp::Eq, Box::new(Expr::Call(String::from("len"), alloc::vec![v("x")])), Box::new(int(7))))),
                 alloc::vec![Stmt::Return(v("x"))],
                 alloc::vec![Stmt::Return(Expr::Call(String::from("__promise_make"), alloc::vec![int(1), v("x")]))],
             ),
@@ -6578,6 +6804,43 @@ fn kotlin_rewrite_coro_expr(e: &mut Expr, suspend_names: &[String], ctr: &mut us
         Expr::TryWith(b, arms) => { kotlin_rewrite_coro_expr(b, suspend_names, ctr); for (_, _, h) in arms.iter_mut() { kotlin_rewrite_coro_expr(h, suspend_names, ctr); } }
         _ => {}
     }
+    // `coroutineContext[CoroutineName]?.name` (or `.name`): read the active coroutine name.
+    if let Expr::Call(nm, na) = e {
+        if nm == "__safe" && na.len() == 2 {
+            if let Expr::Index(base, key) = &na[0] {
+                if matches!(&**base, Expr::Var(v) if v == "coroutineContext") && matches!(&**key, Expr::Var(k) if k == "CoroutineName") {
+                    *e = Expr::Call(String::from("__cur_ctx_name"), alloc::vec![Expr::Call(String::from("__kt_sched"), Vec::new())]);
+                    return;
+                }
+            }
+        }
+        if nm == "__elvis" && na.len() == 2 {
+            if let Expr::Index(base, key) = &na[0] {
+                if matches!(&**base, Expr::Var(v) if v == "coroutineContext") && matches!(&**key, Expr::Var(k) if k == "CoroutineName") {
+                    let name = Expr::Call(String::from("__cur_ctx_name"), alloc::vec![Expr::Call(String::from("__kt_sched"), Vec::new())]);
+                    let fb = na[1].clone();
+                    *e = Expr::Bin(BinOp::Or, Box::new(name), Box::new(fb));
+                    return;
+                }
+            }
+        }
+    }
+    // Context expression combination: `Dispatchers.X + CoroutineName("n")` is a coroutine
+    // context merge, not list concatenation.
+    if let Expr::Bin(BinOp::Add, a, b) = e {
+        let ctx_like = |x: &Expr| -> bool {
+            match x {
+                Expr::Field(r, _) => matches!(&**r, Expr::Var(v) if v == "Dispatchers" || v == "CoroutineName"),
+                Expr::Call(n, _) if matches!(n.as_str(), "CoroutineName" | "newSingleThreadContext" | "__kt_ctx_plus") => true,
+                Expr::Bin(BinOp::Add, x, y) => matches!(&**x, Expr::Field(r, _) if matches!(&**r, Expr::Var(v) if v == "Dispatchers")) || matches!(&**y, Expr::Call(n, _) if n == "CoroutineName" || n == "__kt_ctx_plus"),
+                _ => false,
+            }
+        };
+        if ctx_like(a) && ctx_like(b) {
+            let l = a.clone(); let r = b.clone();
+            *e = Expr::Call(String::from("__kt_ctx_plus"), alloc::vec![*l, *r]);
+        }
+    }
     match e {
         Expr::Call(name, args) => {
             let n = name.clone();
@@ -6599,11 +6862,43 @@ fn kotlin_rewrite_coro_expr(e: &mut Expr, suspend_names: &[String], ctr: &mut us
                 if let Some(last) = args.last_mut() {
                     let body_opt = match last { Expr::Lambda(_, body) => Some(core::mem::take(body)), _ => None };
                     if let Some(body) = body_opt {
+                        // Parse optional dispatcher/context arguments and `start = CoroutineStart.LAZY`.
+                        let mut ctx_expr: Option<Expr> = None;
+                        let mut lazy_expr = Expr::Int(0);
+                        for a in args.iter() {
+                            if let Expr::Call(nm, na) = a {
+                                if nm == "__named" && na.len() == 2 {
+                                    if let Expr::Str(key) = &na[0] {
+                                        if key == "start" {
+                                            if matches!(&na[1], Expr::Field(r, f) if f == "LAZY" && matches!(&**r, Expr::Var(v) if v == "CoroutineStart")) {
+                                                lazy_expr = Expr::Int(1);
+                                            }
+                                            continue;
+                                        }
+                                        if key == "context" {
+                                            ctx_expr = Some(na[1].clone());
+                                            continue;
+                                        }
+                                        continue;
+                                    }
+                                }
+                                if nm == "CoroutineStart" { continue; }
+                            }
+                            if matches!(a, Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_)) { continue; }
+                            if matches!(a, Expr::Field(r, _) if matches!(&**r, Expr::Var(v) if v == "CoroutineStart")) { continue; }
+                            // A positional dispatcher/context argument.
+                            let merged = match ctx_expr.take() {
+                                Some(prev) => Expr::Call(String::from("__kt_ctx_plus"), alloc::vec![prev, a.clone()]),
+                                None => a.clone(),
+                            };
+                            ctx_expr = Some(merged);
+                        }
+                        let ctx = ctx_expr.unwrap_or(Expr::List(Vec::new()));
                         let mut found = false;
                         let transformed = kotlin_chain(body, "__box", &mut found, 0, ctr);
                         let lam = kotlin_coro_lambda(transformed);
-                        let call = Expr::Call(String::from("__coro_launch"), alloc::vec![
-                            Expr::Var(String::from("__sched")), Expr::Var(String::from("__scope")), lam,
+                        let call = Expr::Call(String::from("__coro_launch_opt"), alloc::vec![
+                            Expr::Var(String::from("__sched")), Expr::Var(String::from("__scope")), lam, ctx, lazy_expr,
                         ]);
                         // `launch` is not a suspension point (returns the job box immediately);
                         // `async` likewise returns a deferred box.
@@ -6628,16 +6923,18 @@ fn kotlin_rewrite_coro_expr(e: &mut Expr, suspend_names: &[String], ctr: &mut us
                 }
             }
             if n == "withContext" && args.len() >= 2 {
-                // withContext(Dispatchers.X) { body }: dispatch is cooperative in this subset; the
-                // body runs like a coroutineScope and its result is awaited.
+                // withContext(ctx) { body }: run the body as a scope under the dispatcher /
+                // CoroutineName in ctx; continuations inherit it and the caller's context is
+                // restored afterwards.
+                let ctx = args[0].clone();
                 if let Some(last) = args.last_mut() {
                     let body_opt = match last { Expr::Lambda(_, body) => Some(core::mem::take(body)), _ => None };
                     if let Some(body) = body_opt {
                         let mut found = false;
                         let transformed = kotlin_chain(body, "__box", &mut found, 0, ctr);
                         let lam = kotlin_coro_lambda(transformed);
-                        let call = Expr::Call(String::from("__coro_scope"), alloc::vec![
-                            Expr::Var(String::from("__sched")), lam,
+                        let call = Expr::Call(String::from("__coro_with_context"), alloc::vec![
+                            Expr::Var(String::from("__sched")), ctx, lam,
                         ]);
                         *e = Expr::Call(String::from("__await"), alloc::vec![call]);
                         return;
@@ -6731,12 +7028,28 @@ fn kotlin_rewrite_coro_expr(e: &mut Expr, suspend_names: &[String], ctr: &mut us
             let m = mname.clone();
             if m == "await" || m == "join" {
                 let r = (**recv).clone();
-                *e = Expr::Call(String::from("__await"), alloc::vec![r]);
+                // join()/await() on a LAZY coroutine starts it first.
+                let started = Expr::Call(String::from("__coro_start_box"), alloc::vec![
+                    Expr::Call(String::from("__kt_sched"), Vec::new()), r,
+                ]);
+                *e = Expr::Call(String::from("__await"), alloc::vec![started]);
+                return;
+            }
+            if m == "start" {
+                let r = (**recv).clone();
+                *e = Expr::Call(String::from("__coro_start_box"), alloc::vec![
+                    Expr::Call(String::from("__kt_sched"), Vec::new()), r,
+                ]);
                 return;
             }
             if m == "cancel" {
                 let r = (**recv).clone();
                 *e = Expr::Call(String::from("__cancel"), alloc::vec![r]);
+                return;
+            }
+            if m == "awaitAll" {
+                let r = (**recv).clone();
+                *e = Expr::Call(String::from("__await"), alloc::vec![Expr::Call(String::from("__kt_await_all_box"), alloc::vec![r])]);
                 return;
             }
         }
@@ -7766,6 +8079,34 @@ fn recv_cls_kind(em: &Emitter, e: &Expr) -> Option<String> {
     }
 }
 
+/// Is `e` a Kotlin atomic box (`AtomicInteger(..)`, `atomic(..)`, or a var holding one)?
+fn is_kotlin_atomic(em: &Emitter, e: &Expr) -> bool {
+    match e {
+        Expr::Var(v) => em.var_types.borrow().get(v).map(|c| c == "Atomic").unwrap_or(false) || em.kotlin_atomic_vars.borrow().contains(v),
+        Expr::Call(n, _) => matches!(n.as_str(), "atomic" | "AtomicInteger" | "AtomicBoolean" | "AtomicReference" | "AtomicLong"),
+        _ => false,
+    }
+}
+/// Is `e` a Kotlin `lazy { ... }` holder?
+fn is_kotlin_lazy(em: &Emitter, e: &Expr) -> bool {
+    match e {
+        Expr::Var(v) => em.var_types.borrow().get(v).map(|c| c == "Lazy").unwrap_or(false) || em.kotlin_lazy_vars.borrow().contains(v),
+        Expr::Call(n, _) => n == "lazy",
+        _ => false,
+    }
+}
+/// Is `e` a Kotlin `Dispatchers`/context expression (`Dispatchers.Default`, `CoroutineName(..)`,
+/// `newSingleThreadContext(..)`, or a combination via `+`)?
+fn kotlin_ctx_expr(e: &Expr) -> bool {
+    match e {
+        Expr::Field(r, _) => matches!(&**r, Expr::Var(v) if v == "Dispatchers"),
+        Expr::Call(n, _) => matches!(n.as_str(), "CoroutineName" | "newSingleThreadContext" | "__kt_ctx_plus"),
+        Expr::Bin(BinOp::Add, a, b) => kotlin_ctx_expr(a) || kotlin_ctx_expr(b),
+        Expr::Var(v) => matches!(v.as_str(), "Dispatchers" | "CoroutineName"),
+        _ => false,
+    }
+}
+
 fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
     Ok(match e {
         Expr::Int(n) => b.const_i64(*n),
@@ -7889,6 +8230,82 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             b.load(&res_name).map_err(|e| alloc::format!("{}", e))?
         }
         Expr::Call(name, args) => {
+            // ---- Kotlin stdlib / java.util.concurrent.atomic runtime shims ----
+            if em.kotlin {
+                match name.as_str() {
+                    "Object" if args.is_empty() => return Ok(b.const_i64(0)),
+                    "Thread.currentThread" if args.is_empty() => {
+                        let sched = b.load("__sched").unwrap_or_else(|_| b.const_i64(0));
+                        let nm = b.call(helper_index(em, "__cur_thread"), &[sched], Ty::Str);
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[nm]));
+                    }
+                    "CoroutineName" if args.len() == 1 => {
+                        let n = emit_expr(em, b, &args[0])?;
+                        let k = b.const_i64(0);
+                        let d = b.const_str("");
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[k, d, n]));
+                    }
+                    "newSingleThreadContext" if !args.is_empty() => {
+                        let n = emit_expr(em, b, &args[0])?;
+                        let k = b.const_i64(3);
+                        let c = b.const_str("");
+                        let ctx = b.coll_op(easy_lang_ir::CollOp::NewList, &[k, n, c]);
+                        // The dispatcher object also exposes `.name` (`Dispatchers` naming).
+                        return Ok(ctx);
+                    }
+                    "atomic" | "AtomicInteger" | "AtomicBoolean" | "AtomicReference" | "AtomicLong" => {
+                        let init = if args.is_empty() { if name == "AtomicBoolean" { b.const_bool(false) } else { b.const_i64(0) } }
+                            else { emit_expr(em, b, &args[0])? };
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[init]));
+                    }
+                    "lazy" if args.len() == 1 => {
+                        // `lazy { thunk }` -> [computed=0, value=0, thunk]; the thunk is evaluated
+                        // at most once on `.value`. The coroutine/lambda lifting pass may already
+                        // have turned the lambda into a ClosureRef, so accept both forms.
+                        let is_thunk = matches!(&args[0], Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_));
+                        let thunk = if is_thunk {
+                            emit_expr(em, b, &args[0])?
+                        } else {
+                            emit_expr(em, b, &args[0])?
+                        };
+                        let zero = b.const_i64(0);
+                        let obj = if is_thunk {
+                            b.coll_op(easy_lang_ir::CollOp::NewList, &[zero, zero, thunk])
+                        } else {
+                            let one = b.const_i64(1);
+                            b.coll_op(easy_lang_ir::CollOp::NewList, &[one, thunk, zero])
+                        };
+                        return Ok(obj);
+                    }
+                    "thread" if !args.is_empty() => {
+                        // Kotlin `thread { body }` returns a joinable Thread; the body runs eagerly
+                        // in this cooperative single-VM model (real OS threads are out of scope).
+                        let is_fn = matches!(&args[0], Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_));
+                        let fv = emit_expr(em, b, &args[0])?;
+                        if is_fn { let _ = b.apply(fv, &[]); }
+                        let z = b.const_i64(0);
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[z]));
+                    }
+                    "synchronized" if args.len() == 2 => {
+                        // `synchronized(lock) { body }`: exclusive in the single-VM model; run the
+                        // block and return its value (the block has no argument).
+                        let _ = emit_expr(em, b, &args[0])?;
+                        let body_expr = match &args[1] {
+                            Expr::Lambda(ps, body) if ps.len() == 1 && ps[0] == "it" => Expr::Lambda(Vec::new(), body.clone()),
+                            other => other.clone(),
+                        };
+                        let is_fn = matches!(&body_expr, Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_));
+                        let fv = emit_expr(em, b, &body_expr)?;
+                        if is_fn { return Ok(b.apply(fv, &[])); }
+                        return Ok(fv);
+                    }
+                    "runBlocking" if args.len() >= 1 => {
+                        // A non-rewritten runBlocking (e.g. called outside a coroutine body).
+                        // Handled by the coroutine rewrite normally; fall through otherwise.
+                    }
+                    _ => {}
+                }
+            }
             // Dart truncating integer division `a ~/ b`.
             if name == "__dart_int_div" && args.len() == 2 {
                 let a = emit_expr(em, b, &args[0])?;
@@ -8566,6 +8983,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if name == "__drain" && args.is_empty() {
                 return Ok(b.builtin(easy_lang_ir::B::MicrotaskDrain, &[], Ty::I64));
             }
+            // `__kt_sched()` — the active coroutine scheduler, or 0 outside a coroutine.
+            if name == "__kt_sched" && args.is_empty() {
+                return Ok(b.load("__sched").unwrap_or_else(|_| b.const_i64(0)));
+            }
             // `__cast(ty, e)` — Java cast `(int) x`: numeric truncation/float conversion.
             if name == "__cast" && args.len() == 2 {
                 let target = match &args[0] { Expr::Str(t) => t.clone(), _ => String::new() };
@@ -9066,8 +9487,20 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 };
                 if let Some(body) = body_opt {
                     for st in &body {
-                        if let Stmt::ExprStmt(Expr::Call(en, ea)) = st {
-                            if en == "emit" && ea.len() == 1 { vals.push(emit_expr(em, b, &ea[0])?); }
+                        // Unwrap a trailing-return rewrite (`emit(v)` as `Return(Call("emit",[v]))`)
+                        // and any block/if wrappers the parser or CPS pass may have introduced.
+                        let mut cur = st;
+                        loop {
+                            match cur {
+                                Stmt::ExprStmt(e) | Stmt::Return(e) => {
+                                    if let Expr::Call(en, ea) = e {
+                                        if en == "emit" && ea.len() == 1 { vals.push(emit_expr(em, b, &ea[0])?); }
+                                    }
+                                    break;
+                                }
+                                Stmt::Block(b) if b.len() == 1 => { cur = &b[0]; }
+                                _ => break,
+                            }
                         }
                     }
                 }
@@ -9094,9 +9527,17 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     if let Expr::Lambda(_, body) = a {
                         // Collect emitted values by walking statements (literal emit(v) calls).
                         for st in body {
-                            if let Stmt::ExprStmt(Expr::Call(en, ea)) = st {
-                                if en == "emit" && ea.len() == 1 {
-                                    vals.push(emit_expr(em, b, &ea[0])?);
+                            let mut cur = st;
+                            loop {
+                                match cur {
+                                    Stmt::ExprStmt(e) | Stmt::Return(e) => {
+                                        if let Expr::Call(en, ea) = e {
+                                            if en == "emit" && ea.len() == 1 { vals.push(emit_expr(em, b, &ea[0])?); }
+                                        }
+                                        break;
+                                    }
+                                    Stmt::Block(b) if b.len() == 1 => { cur = &b[0]; }
+                                    _ => break,
                                 }
                             }
                         }
@@ -10516,6 +10957,84 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
         }
         Expr::Method(recv, mname, margs) => {
+            // ---- Kotlin runtime shims: AtomicInteger/Boolean/Reference, Lazy.value, Thread.join,
+            //      CoroutineDispatcher.close, CoroutineName.name ----------
+            if em.kotlin {
+                if is_kotlin_atomic(em, recv) {
+                    let rv = emit_expr(em, b, recv)?;
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let cur = b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, zero]);
+                    match mname.as_str() {
+                        "get" => return Ok(cur),
+                        "set" if margs.len() == 1 => {
+                            let v = emit_expr(em, b, &margs[0])?;
+                            let _ = b.coll_op(easy_lang_ir::CollOp::ListSet, &[rv, zero, v]);
+                            return Ok(b.const_i64(0));
+                        }
+                        "incrementAndGet" => {
+                            let nv = b.bin(BinOp::Add, cur, one);
+                            let _ = b.coll_op(easy_lang_ir::CollOp::ListSet, &[rv, zero, nv]);
+                            return Ok(nv);
+                        }
+                        "decrementAndGet" => {
+                            let nv = b.bin(BinOp::Sub, cur, one);
+                            let _ = b.coll_op(easy_lang_ir::CollOp::ListSet, &[rv, zero, nv]);
+                            return Ok(nv);
+                        }
+                        "getAndIncrement" | "getAndAdd" | "addAndGet" => {
+                            let d = if margs.is_empty() { one } else { emit_expr(em, b, &margs[0])? };
+                            let nv = b.bin(BinOp::Add, cur, d);
+                            let _ = b.coll_op(easy_lang_ir::CollOp::ListSet, &[rv, zero, nv]);
+                            return Ok(if mname == "addAndGet" { nv } else { cur });
+                        }
+                        "compareAndSet" if margs.len() == 2 => {
+                            let exp = emit_expr(em, b, &margs[0])?;
+                            let upd = emit_expr(em, b, &margs[1])?;
+                            let ok = b.bin(BinOp::Eq, cur, exp);
+                            let res = b.if_else_value(ok, |bb| {
+                                let _ = bb.coll_op(easy_lang_ir::CollOp::ListSet, &[rv, zero, upd]);
+                                Ok(bb.const_bool(true))
+                            }, |bb| Ok(bb.const_bool(false))).map_err(|e| alloc::format!("{}", e))?;
+                            return Ok(res);
+                        }
+                        "isAlive" => return Ok(b.const_bool(false)),
+                        _ => {}
+                    }
+                }
+                if is_kotlin_lazy(em, recv) {
+                    match mname.as_str() {
+                        "value" | "getValue" => {
+                            let rv = emit_expr(em, b, recv)?;
+                            return Ok(b.call(helper_index(em, "__kt_lazy_get"), &[rv], Ty::I64));
+                        }
+                        _ => {}
+                    }
+                }
+                // `Thread.join()` / `CoroutineDispatcher.close()` / `CoroutineName.name`.
+                match mname.as_str() {
+                    "join" if margs.is_empty() && matches!(&**recv, Expr::Var(v) if em.var_types.borrow().get(v).map(|c| c == "Thread").unwrap_or(false)) => {
+                        return Ok(b.const_i64(0));
+                    }
+                    "close" if margs.is_empty() => {
+                        if let Expr::Var(v) = &**recv {
+                            if em.var_types.borrow().get(v).map(|c| c == "CoroutineDispatcher").unwrap_or(false) {
+                                return Ok(b.const_i64(0));
+                            }
+                        }
+                    }
+                    "name" if margs.is_empty() => {
+                        if let Expr::Var(v) = &**recv {
+                            if em.var_types.borrow().get(v).map(|c| c == "CoroutineName").unwrap_or(false) {
+                                let rv = emit_expr(em, b, recv)?;
+                                let two = b.const_i64(2);
+                                return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, two]));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
             // Java (jamo) reflection / annotation metadata. All annotation data is compile-time
             // metadata attached to Class objects (`[id, name, classAnns, methodNames, methodAnns,
             // fieldNames, fieldAnns]`) and annotation instances (`[annName, membersText]`).
@@ -10875,9 +11394,9 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         return emit_array_method(em, b, "filter", xs, f);
                     }
                     "awaitAll" if margs.is_empty() => {
-                        // List<Deferred>.awaitAll(): each element is already its value in the
-                        // synchronous subset; return the list itself.
-                        return emit_expr(em, b, recv);
+                        // List<Deferred>.awaitAll(): await each deferred and return the results.
+                        let rv = emit_expr(em, b, recv)?;
+                        return Ok(b.call(helper_index(em, "__kt_await_all"), &[rv], Ty::I64));
                     }
                     _ => {}
                 }
@@ -11241,6 +11760,57 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
         }
         Expr::Field(a, fname) => {
+            // ---- Kotlin runtime shims ----------
+            if em.kotlin {
+                if let Expr::Var(base) = &**a {
+                    if base == "Dispatchers" {
+                        // Dispatcher context values: [kind, name, ""]. Default/IO are multi-thread
+                        // worker dispatchers (kind 1); Unconfined runs on the caller thread (kind 2).
+                        let (k, nm) = match fname.as_str() {
+                            "Unconfined" => (2i64, ""),
+                            "IO" => (1i64, "DefaultDispatcher-worker-1"),
+                            _ => (1i64, "DefaultDispatcher-worker-1"),
+                        };
+                        let kr = b.const_i64(k);
+                        let nr = b.const_str(nm);
+                        let e = b.const_str("");
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[kr, nr, e]));
+                    }
+                    if base == "CoroutineStart" {
+                        return Ok(b.const_str(fname));
+                    }
+                }
+                // `lazyHolder.value`
+                if fname == "value" && is_kotlin_lazy(em, a) {
+                    let rv = emit_expr(em, b, a)?;
+                    return Ok(b.call(helper_index(em, "__kt_lazy_get"), &[rv], Ty::I64));
+                }
+                // `Thread.currentThread().name` (current thread object is `[name]`).
+                if fname == "name" {
+                    let is_cur_thread = matches!(&**a, Expr::Call(n, args) if n == "Thread.currentThread" && args.is_empty())
+                        || matches!(&**a, Expr::Var(v) if em.var_types.borrow().get(v).map(|c| c == "KtThread").unwrap_or(false));
+                    if is_cur_thread {
+                        let tv = emit_expr(em, b, a)?;
+                        let zero = b.const_i64(0);
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[tv, zero]));
+                    }
+                    if let Expr::Var(v) = &**a {
+                        if em.var_types.borrow().get(v).map(|c| c == "CoroutineName").unwrap_or(false) {
+                            let rv = emit_expr(em, b, a)?;
+                            let two = b.const_i64(2);
+                            return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, two]));
+                        }
+                    }
+                }
+                // `coroutineContext[CoroutineName]?.name` (when not rewritten by the coroutine pass)
+                if let Expr::Index(base, key) = &**a {
+                    if matches!(&**base, Expr::Var(v) if v == "coroutineContext") && matches!(&**key, Expr::Var(k) if k == "CoroutineName") {
+                        let sched = b.load("__sched").unwrap_or_else(|_| b.const_i64(0));
+                        let nm = b.call(helper_index(em, "__cur_ctx_name"), &[sched], Ty::Str);
+                        return Ok(nm);
+                    }
+                }
+            }
             // Dart `dart:mirrors`: `MirrorSystem.getName` used as a function value.
             if em.dart && fname == "getName" && matches!(&**a, Expr::Var(v) if v == "MirrorSystem") {
                 return match em.fns.get("__mirror_get_name") {

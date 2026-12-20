@@ -4,7 +4,11 @@
 //! `coroutineScope`/`supervisorScope`/`withContext`/`withTimeoutOrNull`, `delay`/`yield`/`join`/
 //! `await`/`cancel`, suspension inside loops and branches (CPS transform), `flow`/`flowOf`/
 //! `collect`/`map`/`filter`, `Channel` send/receive, `Mutex.withLock`, and `try/finally` cleanup
-//! on cancellation.
+//! on cancellation. Dispatcher/coroutine-context parity: `Dispatchers.Default`/`IO`/`Unconfined`,
+//! `newSingleThreadContext`, `withContext`, `CoroutineName` + `coroutineContext[CoroutineName]`
+//! inheritance, `CoroutineStart.LAZY` (`isActive`/`start()`/`join()`/`await()`), atomics
+//! (`AtomicInteger`/`AtomicBoolean`/`AtomicReference`), `synchronized`, `thread { }.join()`,
+//! `lazy { }.value`, `Thread.currentThread().name`, and `async` × `awaitAll()`.
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
 use alloc::vec::Vec;

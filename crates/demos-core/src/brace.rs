@@ -3915,9 +3915,13 @@ impl P {
             } else if self.at_op("[") {
                 self.i += 1; let idx = self.expr()?; self.eat_op("]")?;
                 e = Expr::Index(Box::new(e), Box::new(idx));
-            } else if self.syn.kotlin && self.at_op("{") && matches!(&e, Expr::Var(n) if matches!(n.as_str(), "runBlocking" | "launch" | "async" | "coroutineScope" | "supervisorScope" | "flow")) {
-                // Kotlin coroutine builders `runBlocking { ... }`: block is a zero-arg lambda.
-                let body = self.parse_block_as_stmts()?;
+            } else if self.syn.kotlin && self.at_op("{") && matches!(&e, Expr::Var(n) if matches!(n.as_str(), "runBlocking" | "launch" | "async" | "coroutineScope" | "supervisorScope" | "flow" | "lazy" | "thread" | "synchronized")) {
+                // Kotlin coroutine builders / stdlib adapters `runBlocking { ... }` / `lazy { ... }`:
+                // block is a zero-arg lambda; a trailing expression is its value.
+                let mut body = self.parse_block_as_stmts()?;
+                if let Some(Stmt::ExprStmt(_)) = body.last() {
+                    if let Some(Stmt::ExprStmt(last)) = body.pop() { body.push(Stmt::Return(last)); }
+                }
                 let n = match e { Expr::Var(n) => n, _ => String::new() };
                 e = Expr::Call(n, alloc::vec![Expr::Lambda(Vec::new(), body)]);
                 continue;
@@ -3957,7 +3961,9 @@ impl P {
                     e = Expr::Call(match e { Expr::Var(n) => n, _ => String::new() }, args);
                     continue;
                 }
-                // Kotlin/Dart trailing lambda: `repeat(4) { s += 1 }` / `fold(0) { a, b -> a + b }`.
+                // Kotlin/Dart trailing lambda: `repeat(4) { s += 1 }` / `fold(0) { a, b -> a + b }`
+                // and coroutine adapters `withContext(Dispatchers.IO) { ... }`, `lazy { ... }`,
+                // `synchronized(o) { ... }`, `thread { ... }`.
                 if (self.syn.kotlin || self.syn.dart) && self.at_op("{") && self.is_brace_lambda_at(1) {
                     let mut lam = self.primary()?;
                     if let Expr::Var(nm) = &e {
