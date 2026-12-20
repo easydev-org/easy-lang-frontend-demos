@@ -7,9 +7,10 @@
 //! metadata, with runtime class-id dispatch for receivers whose static class is unknown.
 //! Standard library: hosted JDK calls for `List`/`Map`/`StringBuilder`/`String.format`/`Arrays`,
 //! plus `HashSet`/`ArrayDeque`/`Optional`/`Objects`/`Character`/`Integer`/`Long`/`Math`/`String.join`,
-//! and `java.time` (`LocalDate`/`LocalTime`/`LocalDateTime`/`Instant`/`Duration`/`Period`,
-//! `DateTimeFormatter`) + `java.nio.file` (`Paths`/`Path`/`Files`) on the JVM target, mirrored in
-//! the reference interpreter.
+//! `java.time` (`LocalDate`/`LocalTime`/`LocalDateTime`/`Instant`/`Duration`/`Period`,
+//! `DateTimeFormatter`), `java.nio.file` (`Paths`/`Path`/`Files`), and `java.util.stream`
+//! (`Stream`/`IntStream`/`Collectors` with lambdas adapted to JDK functional interfaces) on the
+//! JVM target, mirrored in the reference interpreter.
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
 use alloc::vec::Vec;
