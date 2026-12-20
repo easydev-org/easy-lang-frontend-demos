@@ -3207,6 +3207,8 @@ fn record_dart_type(em: &Emitter, var: &str, rhs: &Expr) {
             "JsonDecoder" => Some("JsonDecoder"),
             "Process.runSync" | "Process.run" => Some("ProcessResult"),
             "HttpServer.bind" => Some("HttpServer"),
+            "ServerSocket.bind" => Some("ServerSocket"),
+            "Socket.connect" => Some("Socket"),
             "HttpClient" => Some("HttpClient"),
             "InternetAddress.loopbackIPv4" => Some("InternetAddress"),
             _ => None,
@@ -7590,6 +7592,8 @@ fn dart_io_rewrite_stmts(body: &mut Vec<Stmt>) { for st in body.iter_mut() { dar
 fn dart_http_cls_of(e: &Expr, vars: &BTreeMap<String, String>) -> Option<&'static str> {
     match e {
         Expr::Call(n, _) if n == "HttpServer.bind" => Some("HttpServer"),
+        Expr::Call(n, _) if n == "ServerSocket.bind" => Some("ServerSocket"),
+        Expr::Call(n, _) if n == "Socket.connect" => Some("Socket"),
         Expr::Call(n, _) if n == "HttpClient" || n == "__new_HttpClient" => Some("HttpClient"),
         Expr::Method(r, m, _) => {
             let rc = match &**r {
@@ -9791,6 +9795,25 @@ fn emit_dart_call(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Expr]) ->
         let port = emit_expr(em, b, &args[1])?;
         return Ok(Some(b.builtin(B::IoHttpBind, &[port], Ty::Unit)));
     }
+    if name == "ServerSocket.bind" && args.len() >= 2 {
+        let port = emit_expr(em, b, &args[1])?;
+        let raw = b.builtin(B::IoServerSocketBind, &[port], Ty::Unit);
+        let obj = b.new_obj(&["sid", "port", "handler"]);
+        let z = b.const_i64(0);
+        let sid = b.coll_op(CollOp::ListGet, &[raw, z]);
+        let one = b.const_i64(1);
+        let prt = b.coll_op(CollOp::ListGet, &[raw, one]);
+        b.obj_set(obj, "sid", sid);
+        b.obj_set(obj, "port", prt);
+        b.obj_set(obj, "handler", z);
+        return Ok(Some(obj));
+    }
+    if name == "Socket.connect" && args.len() >= 2 {
+        let host = emit_expr(em, b, &args[0])?;
+        let port = emit_expr(em, b, &args[1])?;
+        let obj = b.builtin(B::IoSocketConnect, &[host, port], Ty::Unit);
+        return Ok(Some(obj));
+    }
     if name == "InternetAddress.loopbackIPv4" || name == "InternetAddress.loopbackIPv6" {
         return Ok(Some(b.const_str("127.0.0.1")));
     }
@@ -9962,6 +9985,32 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
         }
     }
     // Receiver that is a variable with a known dart: library static type.
+    // Dart socket-like fallbacks: a `ServerSocket`/`Socket` value passed as a lambda parameter
+    // has no static class; `listen`/`write`/`close` on such a receiver route to the raw socket
+    // builtins (runtime distinguishes server vs connected socket by object fields).
+    if matches!(mname, "listen" | "write" | "close") && matches!(recv, Expr::Var(_)) {
+        let known = em.dart_obj_vars.borrow().get(match recv { Expr::Var(v) => v, _ => unreachable!() }).cloned();
+        if known.is_none() {
+            let rv = emit_expr(em, b, recv)?;
+            return match mname {
+                "listen" if margs.len() == 1 => {
+                    let cb = emit_expr(em, b, &margs[0])?;
+                    let _ = b.builtin(B::IoSocketListen, &[rv, cb], Ty::I64);
+                    Ok(Some(rv))
+                }
+                "write" if margs.len() == 1 => {
+                    let v = emit_expr(em, b, &margs[0])?;
+                    let _ = b.builtin(B::IoSocketWrite, &[rv, v], Ty::I64);
+                    Ok(Some(b.const_i64(0)))
+                }
+                "close" if margs.is_empty() => {
+                    let _ = b.builtin(B::IoSocketClose, &[rv], Ty::I64);
+                    Ok(Some(b.const_i64(0)))
+                }
+                _ => Ok(None),
+            };
+        }
+    }
     let recv_cls: Option<String> = match recv {
         Expr::Var(v) => em.dart_obj_vars.borrow().get(v).cloned().or_else(|| recv_cls_of(em, recv)),
         Expr::Call(n, _) if n.starts_with("__new_") => Some(n["__new_".len()..].split('<').next().unwrap_or("").to_string()),
@@ -10250,6 +10299,40 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
             }
             if mname == "done" && margs.is_empty() {
                 return Ok(Some(emit_expr(em, b, recv)?));
+            }
+            return Ok(None);
+        }
+        "ServerSocket" => {
+            if mname == "listen" && margs.len() == 1 {
+                let rv = emit_expr(em, b, recv)?;
+                let handler = emit_expr(em, b, &margs[0])?;
+                let _ = b.builtin(B::IoServerSocketListen, &[rv, handler], Ty::I64);
+                return Ok(Some(rv));
+            }
+            if mname == "close" && margs.is_empty() {
+                let rv = emit_expr(em, b, recv)?;
+                let _ = b.builtin(B::IoServerSocketClose, &[rv], Ty::I64);
+                return Ok(Some(b.const_i64(0)));
+            }
+            return Ok(None);
+        }
+        "Socket" => {
+            if mname == "listen" && margs.len() == 1 {
+                let rv = emit_expr(em, b, recv)?;
+                let cb = emit_expr(em, b, &margs[0])?;
+                let _ = b.builtin(B::IoSocketListen, &[rv, cb], Ty::I64);
+                return Ok(Some(rv));
+            }
+            if mname == "write" && margs.len() == 1 {
+                let rv = emit_expr(em, b, recv)?;
+                let v = emit_expr(em, b, &margs[0])?;
+                let _ = b.builtin(B::IoSocketWrite, &[rv, v], Ty::I64);
+                return Ok(Some(b.const_i64(0)));
+            }
+            if mname == "close" && margs.is_empty() {
+                let rv = emit_expr(em, b, recv)?;
+                let _ = b.builtin(B::IoSocketClose, &[rv], Ty::I64);
+                return Ok(Some(b.const_i64(0)));
             }
             return Ok(None);
         }
@@ -14732,7 +14815,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         let rv = emit_expr(em, b, a)?;
                         return Ok(b.obj_get(rv, "__headers"));
                     }
-                    if cls == "HttpServer" && fname == "port" {
+                    if (cls == "HttpServer" || cls == "ServerSocket") && fname == "port" {
                         let rv = emit_expr(em, b, a)?;
                         return Ok(b.obj_get(rv, "port"));
                     }

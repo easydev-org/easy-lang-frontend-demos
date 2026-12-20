@@ -3942,7 +3942,7 @@ impl P {
                         let lam = self.primary()?;
                         args.push(lam);
                     }
-                    let is_lib = (self.syn.dart && (matches!(recv_path.as_str(), "DateTime" | "Uri" | "RegExp" | "List" | "Directory" | "Platform" | "File" | "FileMode" | "Process" | "Socket" | "HttpClient" | "HttpServer" | "InternetAddress" | "Isolate" | "RawReceivePort")
+                    let is_lib = (self.syn.dart && (matches!(recv_path.as_str(), "DateTime" | "Uri" | "RegExp" | "List" | "Directory" | "Platform" | "File" | "FileMode" | "Process" | "Socket" | "ServerSocket" | "HttpClient" | "HttpServer" | "InternetAddress" | "Isolate" | "RawReceivePort")
                             || recv_path.starts_with("Directory.") || recv_path.starts_with("Platform.") || recv_path.starts_with("File.")
                             || recv_path.starts_with("Process.") || recv_path.starts_with("Isolate."))) || matches!(recv_path.as_str(), "Math" | "System.Math" | "Integer" | "Long" | "Int32" | "Console" | "String"
                         | "Arrays" | "Collections" | "Objects" | "Character" | "Boolean" | "Double" | "Float" | "Short" | "Byte" | "System"

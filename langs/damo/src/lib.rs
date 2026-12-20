@@ -16,7 +16,7 @@
 //! JSON `null`) plus a backtracking `RegExp` engine (capture/named groups, lookaround,
 //! backreferences, word boundaries, flags, replace/split, `unicode: true` `\p{...}` property
 //! escapes), and `dart:io` process/environment/HTTP support (`Process.runSync`,
-//! `Platform.environment`, loopback `HttpServer`/`HttpClient`).
+//! `Platform.environment`, loopback `HttpServer`/`HttpClient`, raw `ServerSocket`/`Socket`).
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
 use alloc::vec::Vec;
