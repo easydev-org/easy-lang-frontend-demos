@@ -769,6 +769,9 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     }
     if ast.dart {
         for f in ordered.iter_mut() { dart_io_rewrite_stmts(&mut f.body); }
+        // Annotate awaited HTTP values with their static class so the async-continuation
+        // split does not lose the receiver type of `var x = await ...`.
+        for f in ordered.iter_mut() { dart_annotate_await_types(&mut f.body); }
     }
     let mut has_promise_cb = false;
     for f in ordered.iter_mut() {
@@ -1862,7 +1865,8 @@ fn collect_used_expr(e: &Expr, used: &mut alloc::collections::BTreeSet<String>) 
 /// Names that refer to global namespaces / library classes / built-in coroutine-context objects
 /// and must never be captured as lambda free variables.
 fn is_global_name(n: &str) -> bool {
-    matches!(n, "Dispatchers" | "CoroutineStart" | "CoroutineName" | "coroutineContext" | "Thread" | "System" | "Math" | "String" | "Integer" | "Long" | "Object" | "AtomicInteger" | "AtomicBoolean" | "AtomicReference" | "AtomicLong" | "CoroutineStart")
+    matches!(n, "Dispatchers" | "CoroutineStart" | "CoroutineName" | "coroutineContext" | "Thread" | "System" | "Math" | "String" | "Integer" | "Long" | "Object" | "AtomicInteger" | "AtomicBoolean" | "AtomicReference" | "AtomicLong" | "CoroutineStart"
+        | "utf8" | "base64" | "base64Url" | "ascii" | "json" | "HttpClient" | "HttpServer" | "InternetAddress" | "Platform" | "Directory" | "File" | "Process" | "RegExp" | "Uri" | "DateTime" | "Duration" | "Timer" | "Completer" | "StreamController" | "JsonEncoder" | "LineSplitter")
 }
 
 fn collect_used_expr_scoped(e: &Expr, used: &mut alloc::collections::BTreeSet<String>, enclosing: &alloc::collections::BTreeSet<String>) {
@@ -3164,6 +3168,18 @@ fn emit_user_method(
 /// runtime checks and `runtimeType`.
 fn record_dart_type(em: &Emitter, var: &str, rhs: &Expr) {
     if !em.dart { return; }
+    if let Expr::Call(n, a) = rhs {
+        if n == "__await" && a.len() == 1 {
+            record_dart_type(em, var, &a[0]);
+            return;
+        }
+        if n == "__dart_typed" && a.len() == 2 {
+            if let Expr::Str(cls) = &a[0] {
+                em.dart_obj_vars.borrow_mut().insert(String::from(var), cls.clone());
+                return;
+            }
+        }
+    }
     // dart: library receiver objects (StreamController/Completer/Random/Duration/DateTime/Uri/
     // RegExp/StringBuffer) — tracked by class name for method dispatch.
     let lib_cls = match rhs {
@@ -3190,9 +3206,16 @@ fn record_dart_type(em: &Emitter, var: &str, rhs: &Expr) {
             "JsonDecoder" | "jsonDecode" if false => None,
             "JsonDecoder" => Some("JsonDecoder"),
             "Process.runSync" | "Process.run" => Some("ProcessResult"),
+            "HttpServer.bind" => Some("HttpServer"),
+            "HttpClient" => Some("HttpClient"),
+            "InternetAddress.loopbackIPv4" => Some("InternetAddress"),
             _ => None,
         },
         Expr::Method(r, m, _) if m == "withIndent" && matches!(&**r, Expr::Var(v) if v == "JsonEncoder") => Some("JsonEncoder"),
+        Expr::Method(_, m, _) if matches!(m.as_str(), "getUrl" | "postUrl" | "openUrl" | "open" | "get" | "post") => Some("HttpClientRequest"),
+        Expr::Method(r, m, _) if matches!(m.as_str(), "listen") => {
+            if matches!(recv_cls_of(em, r).as_deref(), Some("HttpServer")) { Some("HttpServer") } else { None }
+        }
         Expr::Method(_, m, _) if matches!(m.as_str(), "firstMatch" | "matchAsPrefix") => Some("RegExpMatch"),
         Expr::List(_) => None,
         _ => None,
@@ -3212,9 +3235,41 @@ fn record_dart_type(em: &Emitter, var: &str, rhs: &Expr) {
     }
 }
 
+/// Infer the Dart `dart:io` object class of an arbitrary receiver expression (variable,
+/// call, or field chain), used for HTTP object dispatch.
+fn recv_cls_of(em: &Emitter, e: &Expr) -> Option<String> {
+    match e {
+        Expr::Call(n, a) if n == "__await" && a.len() == 1 => recv_cls_of(em, &a[0]),
+        Expr::Call(n, a) if n == "__dart_typed" && a.len() == 2 => match &a[0] { Expr::Str(c) => Some(c.clone()), _ => None },
+        Expr::Var(v) => em.dart_obj_vars.borrow().get(v).cloned(),
+        Expr::Call(n, _) if n == "HttpClient" => Some(String::from("HttpClient")),
+        Expr::Call(n, _) if n == "HttpServer.bind" => Some(String::from("HttpServer")),
+        Expr::Method(r, m, _) => match m.as_str() {
+            "getUrl" | "postUrl" | "openUrl" | "open" | "get" | "post" => Some(String::from("HttpClientRequest")),
+            "close" => {
+                // `req.close()` is a response when the receiver is an HttpClientRequest.
+                match recv_cls_of(em, r).as_deref() {
+                    Some("HttpClientRequest") => Some(String::from("HttpClientResponse")),
+                    _ => None,
+                }
+            }
+            "listen" => recv_cls_of(em, r),
+            "transform" => Some(String::from("HttpClientResponse")),
+            _ => None,
+        },
+        Expr::Field(r, f) => match f.as_str() {
+            "response" => Some(String::from("HttpResponse")),
+            "uri" => Some(String::from("Uri")),
+            _ => recv_cls_of(em, r),
+        },
+        _ => None,
+    }
+}
+
 /// Infer the Dart `dart:io` object class of a receiver expression (`File`, `Directory`).
 fn dart_obj_vars_cls_of(em: &Emitter, e: &Expr) -> Option<&'static str> {
     match e {
+        Expr::Call(n, a) if n == "__await" && a.len() == 1 => dart_obj_vars_cls_of(em, &a[0]),
         Expr::Var(v) => match em.dart_obj_vars.borrow().get(v).map(|s| s.as_str()) {
             Some("File") => Some("File"), Some("Directory") => Some("Directory"), _ => None,
         },
@@ -6772,6 +6827,12 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
             if let Expr::Var(n) = a { b.define(n, updated); }
         }
         Stmt::FieldAssign(a, fname, v) => {
+            if em.dart && fname == "statusCode" && recv_cls_of(em, a).as_deref() == Some("HttpResponse") {
+                let rv = emit_expr(em, b, a)?;
+                let vv = emit_expr(em, b, v)?;
+                let _ = b.builtin(easy_lang_ir::B::IoHttpConnStatus, &[rv, vv], Ty::I64);
+                return Ok(());
+            }
             if em.kotlin && fname == "value" {
                 if let Expr::Var(vn) = &*a {
                     let is_state = em.kt_state_vars.borrow().contains(vn) || { let vt = em.var_types.borrow(); vt.get(vn).map(|c| c == "KtStateFlow").unwrap_or(false) };
@@ -7524,6 +7585,75 @@ fn expr_task_calls(e: &Expr) -> bool {
 /// `f.writeAsStringSync(x)` is rewritten to `f = __dart_io_write_file(f, x, append)` and
 /// `f.createSync(...)`/`d.createSync(recursive: true)` update the variable with the same handle.
 fn dart_io_rewrite_stmts(body: &mut Vec<Stmt>) { for st in body.iter_mut() { dart_io_rewrite_stmt(st); } }
+
+/// Syntactic dart:io HTTP class of an expression given the local variable class map.
+fn dart_http_cls_of(e: &Expr, vars: &BTreeMap<String, String>) -> Option<&'static str> {
+    match e {
+        Expr::Call(n, _) if n == "HttpServer.bind" => Some("HttpServer"),
+        Expr::Call(n, _) if n == "HttpClient" || n == "__new_HttpClient" => Some("HttpClient"),
+        Expr::Method(r, m, _) => {
+            let rc = match &**r {
+                Expr::Var(v) => vars.get(v).cloned(),
+                _ => None,
+            };
+            match m.as_str() {
+                "getUrl" | "postUrl" | "openUrl" | "get" | "post" if rc.as_deref() == Some("HttpClient") => Some("HttpClientRequest"),
+                "close" if rc.as_deref() == Some("HttpClientRequest") => Some("HttpClientResponse"),
+                "transform" => Some("HttpClientResponse"),
+                "listen" if rc.as_deref() == Some("HttpServer") => Some("HttpServer"),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Walk a Dart body and wrap awaited HTTP values as `__dart_typed("<cls>", inner)` so the
+/// async-transform continuations keep the receiver class after `await`.
+fn dart_annotate_await_types(body: &mut Vec<Stmt>) {
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
+    dart_annotate_stmts(body, &mut vars);
+}
+fn dart_annotate_stmts(body: &mut Vec<Stmt>, vars: &mut BTreeMap<String, String>) {
+    for st in body.iter_mut() {
+        match st {
+            Stmt::Let(n, _, e) => {
+                let mut cls: Option<&'static str> = None;
+                if let Expr::Call(aw, a) = &*e {
+                    if aw == "__await" && a.len() == 1 {
+                        cls = dart_http_cls_of(&a[0], vars);
+                        if let Some(c) = cls {
+                            let inner = a[0].clone();
+                            *e = Expr::Call(String::from("__await"), alloc::vec![Expr::Call(String::from("__dart_typed"), alloc::vec![Expr::Str(String::from(c)), inner])]);
+                        }
+                    }
+                }
+                if cls.is_none() { cls = dart_http_cls_of(e, vars); }
+                if let Some(c) = cls { vars.insert(n.clone(), String::from(c)); }
+            }
+            Stmt::If(c, t, e) => {
+                let mut v1 = vars.clone();
+                dart_annotate_stmts(t, &mut v1);
+                let mut v2 = vars.clone();
+                dart_annotate_stmts(e, &mut v2);
+            }
+            Stmt::While(_, b) | Stmt::Block(b) => { let mut v = vars.clone(); dart_annotate_stmts(b, &mut v); }
+            Stmt::ForEach(_, _, b) => { let mut v = vars.clone(); dart_annotate_stmts(b, &mut v); }
+            Stmt::Try(t, _, _, h, fin) => { let mut v = vars.clone(); dart_annotate_stmts(t, &mut v); dart_annotate_stmts(h, &mut v); dart_annotate_stmts(fin, &mut v); }
+            Stmt::ExprStmt(e) | Stmt::Assign(_, e) | Stmt::Return(e) => {
+                if let Expr::Call(aw, a) = e {
+                    if aw == "__await" && a.len() == 1 {
+                        if let Some(c) = dart_http_cls_of(&a[0], vars) {
+                            let inner = a[0].clone();
+                            *e = Expr::Call(String::from("__await"), alloc::vec![Expr::Call(String::from("__dart_typed"), alloc::vec![Expr::Str(String::from(c)), inner])]);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
 fn dart_io_append_mode(args: &[Expr]) -> bool {
     for a in args {
         if let Expr::Call(n, na) = a {
@@ -7674,6 +7804,25 @@ fn dart_async_chain(body: Vec<Stmt>, out: &str, found: &mut bool) -> Vec<Stmt> {
             let mut rest = body;
             let mut after: Vec<Stmt> = rest.split_off(i);
             let mut await_stmt = after.remove(0);
+            // `let x = await __dart_typed("C", inner)`: keep the class annotation on the
+            // continuation binding `let x = __dart_typed("C", __av)`.
+            if let Stmt::Let(n, dt, Expr::Call(aw, a)) = &await_stmt {
+                if aw == "__await" && a.len() == 1 {
+                    if let Expr::Call(tn, ta) = &a[0] {
+                        if tn == "__dart_typed" && ta.len() == 2 {
+                            let cls = ta[0].clone();
+                            let inner = ta[1].clone();
+                            await_stmt = Stmt::Let(n.clone(), *dt, Expr::Call(String::from("__dart_typed"), alloc::vec![cls, Expr::Var(String::from("__av"))]));
+                            let mut cont_body: Vec<Stmt> = alloc::vec![Stmt::ExprStmt(Expr::Var(out.to_string())), await_stmt];
+                            cont_body.extend(dart_async_chain(after, out, found));
+                            let cont = Expr::Lambda(alloc::vec![String::from("__av")], cont_body);
+                            let box_e = promise_box_of(&inner);
+                            rest.push(Stmt::ExprStmt(Expr::Call(String::from("__promise_await"), alloc::vec![box_e, cont])));
+                            return rest;
+                        }
+                    }
+                }
+            }
             let awaited = take_await_stmt(&mut await_stmt).unwrap_or(Expr::Int(0));
             let box_e = promise_box_of(&awaited);
             // Continuation lambda: the await statement now references `__av` (bound to the awaited
@@ -9638,6 +9787,20 @@ fn emit_dart_call(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Expr]) ->
         let argv = emit_expr(em, b, &args[1])?;
         return Ok(Some(b.builtin(B::IoProcessRunSync, &[exe, argv], Ty::Unit)));
     }
+    if name == "HttpServer.bind" && args.len() >= 2 {
+        let port = emit_expr(em, b, &args[1])?;
+        return Ok(Some(b.builtin(B::IoHttpBind, &[port], Ty::Unit)));
+    }
+    if name == "InternetAddress.loopbackIPv4" || name == "InternetAddress.loopbackIPv6" {
+        return Ok(Some(b.const_str("127.0.0.1")));
+    }
+    if name == "HttpClient" || name.starts_with("__new_HttpClient") {
+        let z = b.const_i64(0);
+        let obj = b.new_obj(&["__is_http_client", "__closed"]);
+        b.obj_set(obj, "__is_http_client", z);
+        b.obj_set(obj, "__closed", z);
+        return Ok(Some(obj));
+    }
     if name == "Platform.pathSeparator" && args.is_empty() {
         return Ok(Some(b.builtin(B::IoPlatformSep, &[], Ty::Str)));
     }
@@ -9800,7 +9963,7 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
     }
     // Receiver that is a variable with a known dart: library static type.
     let recv_cls: Option<String> = match recv {
-        Expr::Var(v) => em.dart_obj_vars.borrow().get(v).cloned(),
+        Expr::Var(v) => em.dart_obj_vars.borrow().get(v).cloned().or_else(|| recv_cls_of(em, recv)),
         Expr::Call(n, _) if n.starts_with("__new_") => Some(n["__new_".len()..].split('<').next().unwrap_or("").to_string()),
         Expr::Call(n, _) if n == "Completer" || n == "StreamController" || n == "Random" || n == "StringBuffer" || n == "RegExp" || n == "Uri.parse" || n == "DateTime.utc" || n == "Duration" || n == "File" || n == "Directory" || n == "Directory.systemTemp" || n == "Directory.systemTemp.createTempSync" || n == "Directory.systemTemp.createTemp" || n == "LineSplitter" || n == "JsonEncoder" || n == "JsonDecoder" => {
             Some(match n.as_str() {
@@ -9819,7 +9982,7 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
             if matches!(recv_cls_kind(em, r).as_deref(), Some("StreamController")) { Some(String::from("Stream")) } else { None }
         }
         Expr::Method(r, m, _) if m == "withIndent" && matches!(&**r, Expr::Var(v) if v == "JsonEncoder") => Some(String::from("JsonEncoder")),
-        _ => None,
+        _ => recv_cls_of(em, recv),
     };
     let cls = match recv_cls.as_deref() {
         Some(c) => c.to_string(),
@@ -10087,6 +10250,119 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
             }
             if mname == "done" && margs.is_empty() {
                 return Ok(Some(emit_expr(em, b, recv)?));
+            }
+            return Ok(None);
+        }
+        "HttpServer" => {
+            if mname == "listen" && margs.len() == 1 {
+                let rv = emit_expr(em, b, recv)?;
+                let handler = emit_expr(em, b, &margs[0])?;
+                let _ = b.builtin(B::IoHttpListen, &[rv, handler], Ty::I64);
+                return Ok(Some(rv));
+            }
+            if mname == "close" && margs.is_empty() {
+                let rv = emit_expr(em, b, recv)?;
+                let _ = b.builtin(B::IoHttpClose, &[rv], Ty::I64);
+                return Ok(Some(b.const_i64(0)));
+            }
+            return Ok(None);
+        }
+        "HttpClient" => {
+            if mname == "close" && margs.is_empty() {
+                let rv = emit_expr(em, b, recv)?;
+                let _ = b.builtin(B::IoHttpClientClose, &[rv], Ty::I64);
+                return Ok(Some(b.const_i64(0)));
+            }
+            if matches!(mname, "getUrl" | "postUrl" | "openUrl" | "get" | "post") && margs.len() >= 1 {
+                let rv = emit_expr(em, b, recv)?;
+                let uri = emit_expr(em, b, &margs[0])?;
+                let method = match mname { "postUrl" | "post" => "POST", _ => "GET" };
+                let ms = b.const_str(method);
+                let obj = b.new_obj(&["__is_http_req", "__client", "__method", "__uri", "__body", "__done"]);
+                let z = b.const_i64(0);
+                b.obj_set(obj, "__is_http_req", z);
+                b.obj_set(obj, "__client", rv);
+                b.obj_set(obj, "__method", ms);
+                b.obj_set(obj, "__uri", uri);
+                b.obj_set(obj, "__body", z);
+                b.obj_set(obj, "__done", z);
+                return Ok(Some(obj));
+            }
+            return Ok(None);
+        }
+        "HttpClientRequest" => {
+            if mname == "close" && margs.is_empty() {
+                let rv = emit_expr(em, b, recv)?;
+                let raw = b.builtin(B::IoHttpRequest, &[rv], Ty::Unit);
+                let obj = b.new_obj(&["__is_http_resp", "__status", "__body", "__headers"]);
+                let z = b.const_i64(0);
+                let st = b.coll_op(CollOp::ListGet, &[raw, z]);
+                let one = b.const_i64(1);
+                let hd = b.coll_op(CollOp::ListGet, &[raw, one]);
+                let two = b.const_i64(2);
+                let bd = b.coll_op(CollOp::ListGet, &[raw, two]);
+                b.obj_set(obj, "__is_http_resp", z);
+                b.obj_set(obj, "__status", st);
+                b.obj_set(obj, "__body", bd);
+                b.obj_set(obj, "__headers", hd);
+                return Ok(Some(obj));
+            }
+            if mname == "write" && margs.len() == 1 {
+                let rv = emit_expr(em, b, recv)?;
+                let v = emit_expr(em, b, &margs[0])?;
+                let cur = b.obj_get(rv, "__body");
+                let z = b.const_i64(0);
+                let cond = b.bin(BO::Ne, cur, z);
+                let cur_s = b.if_else_value(cond, |_| Ok(cur), |bb| Ok(bb.const_str(""))).map_err(|e| alloc::format!("{}", e))?;
+                let vs = b.builtin(B::Str, &[v], Ty::Str);
+                let nv = b.bin(BO::Add, cur_s, vs);
+                b.obj_set(rv, "__body", nv);
+                return Ok(Some(b.const_i64(0)));
+            }
+            return Ok(None);
+        }
+        "HttpClientResponse" => {
+            if mname == "join" && margs.is_empty() {
+                if let Expr::Method(inner2, tm, _) = recv {
+                    if tm == "transform" {
+                        let rv = emit_expr(em, b, inner2)?;
+                        let bd = b.obj_get(rv, "__body");
+                        return Ok(Some(bd));
+                    }
+                }
+            }
+            if mname == "transform" && margs.len() == 1 {
+                // `resp.transform(utf8.decoder)` -> the decoded body string (which `.join()`
+                // returns as-is).
+                let rv = emit_expr(em, b, recv)?;
+                let bd = b.obj_get(rv, "__body");
+                return Ok(Some(bd));
+            }
+            if mname == "join" && margs.is_empty() {
+                let rv = emit_expr(em, b, recv)?;
+                let bd = b.obj_get(rv, "__body");
+                return Ok(Some(bd));
+            }
+            if mname == "listen" && margs.len() == 1 {
+                let rv = emit_expr(em, b, recv)?;
+                let bd = b.obj_get(rv, "__body");
+                let cb = emit_expr(em, b, &margs[0])?;
+                let _ = b.call_ind(cb, bd);
+                return Ok(Some(b.const_i64(0)));
+            }
+            return Ok(None);
+        }
+        "HttpResponse" => {
+            if mname == "write" && margs.len() == 1 {
+                let rv = emit_expr(em, b, recv)?;
+                let v = emit_expr(em, b, &margs[0])?;
+                let _ = b.builtin(B::IoHttpConnWrite, &[rv, v], Ty::I64);
+                return Ok(Some(b.const_i64(0)));
+            }
+            if mname == "close" && margs.is_empty() {
+                let rv = emit_expr(em, b, recv)?;
+                let _ = b.builtin(B::IoHttpConnClose, &[rv], Ty::I64);
+                return Ok(Some(b.const_i64(0)));
             }
             return Ok(None);
         }
@@ -11125,6 +11401,9 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // `await e` — in the demo subset a Promise is its resolved value, so await is identity.
             if name == "__await" && args.len() == 1 {
                 return Ok(emit_expr(em, b, &args[0])?);
+            }
+            if name == "__dart_typed" && args.len() == 2 {
+                return Ok(emit_expr(em, b, &args[1])?);
             }
             // `__linq(coll, where_fn, select_fn)` — LINQ `from x in coll where f(x) select g(x)`.
             if name == "__linq" && args.len() == 3 {
@@ -14427,6 +14706,35 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         if matches!(&**a, Expr::Call(n, _) if n == "File" || n == "Directory" || n == "Directory.systemTemp.createTempSync" || n == "Directory.systemTemp.createTemp") {
                             return Ok(emit_expr(em, b, a)?);
                         }
+                    }
+                }
+            }
+            // Dart `InternetAddress.loopbackIPv4` constant.
+            if em.dart && fname == "loopbackIPv4" && matches!(&**a, Expr::Var(v) if v == "InternetAddress") {
+                return Ok(b.const_str("127.0.0.1"));
+            }
+            // Dart `utf8.decoder` (a StreamTransformer) as a value marker.
+            if em.dart && fname == "decoder" && matches!(&**a, Expr::Var(v) if v == "utf8") {
+                return Ok(b.const_str("utf8.decoder"));
+            }
+            // Dart HTTP fields: `resp.statusCode`, `resp.headers.contentType`, `resp.headers.value(...)`.
+            if em.dart {
+                if let Some(cls) = recv_cls_of(em, a) {
+                    if cls == "HttpClientResponse" && fname == "statusCode" {
+                        let rv = emit_expr(em, b, a)?;
+                        return Ok(b.obj_get(rv, "__status"));
+                    }
+                    if cls == "HttpClientResponse" && fname == "headers" {
+                        let rv = emit_expr(em, b, a)?;
+                        return Ok(b.obj_get(rv, "__headers"));
+                    }
+                    if cls == "HttpClientRequest" && fname == "headers" {
+                        let rv = emit_expr(em, b, a)?;
+                        return Ok(b.obj_get(rv, "__headers"));
+                    }
+                    if cls == "HttpServer" && fname == "port" {
+                        let rv = emit_expr(em, b, a)?;
+                        return Ok(b.obj_get(rv, "port"));
                     }
                 }
             }

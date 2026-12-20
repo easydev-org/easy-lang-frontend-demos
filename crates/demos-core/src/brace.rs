@@ -3524,11 +3524,20 @@ impl P {
                 let body = self.parse_lambda_body()?;
                 return Ok(Some(Expr::Lambda(params, body)));
             }
-            // Dart block lambda `(x) { ... }` / `() { ... }` as an argument expression.
-            if self.syn.dart && all_ids && depth == 0 && matches!(self.t.get(j), Some(Tk::Op(o)) if *o == "{") {
-                self.i = j;
-                let body = self.parse_lambda_body()?;
-                return Ok(Some(Expr::Lambda(params, body)));
+            // Dart `async` lambda `(x) async { ... }` / `(x) async => expr`: body executes
+            // synchronously in the host-callback model (`await` is identity inside).
+            if self.syn.dart && all_ids && depth == 0 && matches!(self.t.get(j), Some(Tk::Id(w)) if w == "async") {
+                let j2 = j + 1;
+                if matches!(self.t.get(j2), Some(Tk::Op(o)) if *o == "{") {
+                    self.i = j2;
+                    let body = self.parse_lambda_body()?;
+                    return Ok(Some(Expr::Lambda(params, body)));
+                }
+                if matches!(self.t.get(j2), Some(Tk::Op(o)) if *o == "=>") {
+                    self.i = j2 + 1;
+                    let body = self.parse_lambda_body()?;
+                    return Ok(Some(Expr::Lambda(params, body)));
+                }
             }
         }
         self.i = save;
@@ -3933,7 +3942,7 @@ impl P {
                         let lam = self.primary()?;
                         args.push(lam);
                     }
-                    let is_lib = (self.syn.dart && (matches!(recv_path.as_str(), "DateTime" | "Uri" | "RegExp" | "List" | "Directory" | "Platform" | "File" | "FileMode" | "Process" | "Socket" | "HttpClient" | "InternetAddress" | "Isolate" | "RawReceivePort")
+                    let is_lib = (self.syn.dart && (matches!(recv_path.as_str(), "DateTime" | "Uri" | "RegExp" | "List" | "Directory" | "Platform" | "File" | "FileMode" | "Process" | "Socket" | "HttpClient" | "HttpServer" | "InternetAddress" | "Isolate" | "RawReceivePort")
                             || recv_path.starts_with("Directory.") || recv_path.starts_with("Platform.") || recv_path.starts_with("File.")
                             || recv_path.starts_with("Process.") || recv_path.starts_with("Isolate."))) || matches!(recv_path.as_str(), "Math" | "System.Math" | "Integer" | "Long" | "Int32" | "Console" | "String"
                         | "Arrays" | "Collections" | "Objects" | "Character" | "Boolean" | "Double" | "Float" | "Short" | "Byte" | "System"
