@@ -5,6 +5,9 @@
 //! `getAnnotation`, `isAnnotationPresent`, `getAnnotations`, `getDeclaredMethod`/`getDeclaredField`,
 //! annotation instance members/`equals`/`toString`/`annotationType`) are resolved from compile-time
 //! metadata, with runtime class-id dispatch for receivers whose static class is unknown.
+//! Standard library: hosted JDK calls for `List`/`Map`/`StringBuilder`/`String.format`/`Arrays`,
+//! plus `HashSet`/`ArrayDeque`/`Optional`/`Objects`/`Character`/`Integer`/`Long`/`Math`/`String.join`
+//! on the JVM target, mirrored in the reference interpreter.
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
 use alloc::vec::Vec;

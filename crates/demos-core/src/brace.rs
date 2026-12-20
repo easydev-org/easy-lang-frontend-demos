@@ -3885,6 +3885,7 @@ impl P {
                     }
                     let is_lib = (self.syn.dart && matches!(recv_path.as_str(), "DateTime" | "Uri" | "RegExp" | "List")) || matches!(recv_path.as_str(), "Math" | "System.Math" | "Integer" | "Long" | "Int32" | "Console" | "String"
                         | "Arrays" | "Collections" | "Objects" | "Character" | "Boolean" | "Double" | "Float" | "Short" | "Byte" | "System"
+                        | "Optional" | "HashSet" | "LinkedHashSet" | "TreeSet" | "ArrayDeque" | "Deque" | "BigInteger"
                         | "int" | "long" | "double" | "float" | "bool" | "string" | "char" | "decimal"
                         | "JSON" | "Object" | "Array" | "Number" | "Date" | "RegExp" | "Promise" | "Task" | "Thread");
                     e = if is_lib {
