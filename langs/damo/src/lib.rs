@@ -14,8 +14,8 @@
 //! read/write/append/copy/delete/list via real host filesystem intrinsics, `Platform`), and the
 //! advanced `dart:convert` codecs (`base64Url`, `ascii`, `LineSplitter`, `JsonEncoder.withIndent`,
 //! JSON `null`) plus a backtracking `RegExp` engine (capture/named groups, lookaround,
-//! backreferences, word boundaries, flags, replace/split), and `dart:io` process/environment
-//! support (`Process.runSync`, `Platform.environment`).
+//! backreferences, word boundaries, flags, replace/split, `unicode: true` `\p{...}` property
+//! escapes), and `dart:io` process/environment support (`Process.runSync`, `Platform.environment`).
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
 use alloc::vec::Vec;

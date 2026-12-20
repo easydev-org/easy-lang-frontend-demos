@@ -9182,6 +9182,7 @@ fn emit_dart_call(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Expr]) ->
         let mut cs = Some(b.const_i64(1));
         let mut ml = Some(b.const_i64(0));
         let mut da = Some(b.const_i64(0));
+        let mut un = Some(b.const_i64(0));
         for a in args.iter().skip(1) {
             if let Expr::Call(n2, a2) = a {
                 if n2 == "__named" && a2.len() == 2 {
@@ -9191,13 +9192,14 @@ fn emit_dart_call(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Expr]) ->
                             "caseSensitive" => cs = Some(v),
                             "multiLine" => ml = Some(v),
                             "dotAll" => da = Some(v),
+                            "unicode" => un = Some(v),
                             _ => {}
                         }
                     }
                 }
             }
         }
-        return Ok(Some(b.coll_op(CollOp::NewList, &[p, cs.unwrap(), ml.unwrap(), da.unwrap()])));
+        return Ok(Some(b.coll_op(CollOp::NewList, &[p, cs.unwrap(), ml.unwrap(), da.unwrap(), un.unwrap()])));
     }
     if name == "LineSplitter" || name.starts_with("__new_LineSplitter") {
         return Ok(Some(b.const_str("LineSplitter")));
