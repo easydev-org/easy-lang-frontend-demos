@@ -10,8 +10,11 @@
 //! seeded `Random` matching the Dart VM PRNG), `dart:convert` (`jsonEncode`/`jsonDecode`,
 //! `utf8.encode`/`decode`, `base64.encode`/`decode`), `dart:collection` (`Queue`, `HashSet`,
 //! `List.unmodifiable`), `Duration`, `DateTime.utc`, `StringBuffer`, `Uri.parse`, `RegExp`, and
-//! `dart:async` (`Timer`, `StreamController`, `Completer`), and `dart:io` (`File`/`Directory`
-//! read/write/append/copy/delete/list via real host filesystem intrinsics, `Platform`).
+//! `dart:async` (`Timer`, `StreamController`, `Completer`), `dart:io` (`File`/`Directory`
+//! read/write/append/copy/delete/list via real host filesystem intrinsics, `Platform`), and the
+//! advanced `dart:convert` codecs (`base64Url`, `ascii`, `LineSplitter`, `JsonEncoder.withIndent`,
+//! JSON `null`) plus a backtracking `RegExp` engine (capture/named groups, lookaround,
+//! backreferences, word boundaries, flags, replace/split).
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
 use alloc::vec::Vec;
@@ -20,7 +23,7 @@ use demos_core::brace::Syntax;
 use easy_lang_sdk::{easy_lang_plugin, Plugin};
 
 const SYN: Syntax = Syntax {
-    decl_keywords: &["var", "int", "double", "bool", "final", "String"],
+    decl_keywords: &["var", "int", "double", "bool", "final", "String", "const"],
     func_keyword: "void",
     class_keyword: "class",
     semicolon_optional: true,

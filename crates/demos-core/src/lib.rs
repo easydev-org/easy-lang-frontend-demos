@@ -2951,8 +2951,14 @@ fn record_dart_type(em: &Emitter, var: &str, rhs: &Expr) {
             "Directory" | "__new_Directory" => Some("Directory"),
             "Directory.systemTemp" | "Directory.systemTemp.createTempSync" | "Directory.systemTemp.createTemp" => Some("Directory"),
             "Stopwatch" => Some("Stopwatch"),
+            "LineSplitter" => Some("LineSplitter"),
+            "JsonEncoder" => Some("JsonEncoder"),
+            "JsonDecoder" | "jsonDecode" if false => None,
+            "JsonDecoder" => Some("JsonDecoder"),
             _ => None,
         },
+        Expr::Method(r, m, _) if m == "withIndent" && matches!(&**r, Expr::Var(v) if v == "JsonEncoder") => Some("JsonEncoder"),
+        Expr::Method(_, m, _) if matches!(m.as_str(), "firstMatch" | "matchAsPrefix") => Some("RegExpMatch"),
         Expr::List(_) => None,
         _ => None,
     };
@@ -2980,8 +2986,12 @@ fn dart_obj_vars_cls_of(em: &Emitter, e: &Expr) -> Option<&'static str> {
         Expr::Call(n, _) => match n.as_str() {
             "File" => Some("File"), "Directory" => Some("Directory"),
             "Directory.systemTemp" | "Directory.systemTemp.createTempSync" | "Directory.systemTemp.createTemp" => Some("Directory"),
+            "LineSplitter" => Some("LineSplitter"),
+            "JsonEncoder" => Some("JsonEncoder"),
+            "JsonDecoder" => Some("JsonDecoder"),
             _ => None,
         },
+        Expr::Method(r, m, _) if matches!(m.as_str(), "firstMatch" | "matchAsPrefix") => { let _ = r; Some("RegExpMatch") }
         Expr::Method(r, _, _) => dart_obj_vars_cls_of(em, r),
         _ => None,
     }
@@ -5962,6 +5972,11 @@ fn is_std_class(name: &str) -> bool {
 }
 
 fn emit_foreach(em: &Emitter, b: &mut FnBuilder, var: &str, coll: &Expr, body: &[Stmt]) -> Result<(), String> {
+    if em.dart {
+        if matches!(coll, Expr::Method(_, m, _) if m == "allMatches" || m == "firstMatch") {
+            em.dart_obj_vars.borrow_mut().insert(var.to_string(), String::from("RegExpMatch"));
+        }
+    }
     let mut list = emit_expr(em, b, coll)?;
     if matches!(recv_kind_of(em, coll), RecvKind::Dict) {
         // Iterate a dict as a list of [key, value] pair lists. Use the dict's Keys/Values
@@ -8254,10 +8269,44 @@ fn emit_dart_call(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Expr]) ->
         let v = emit_expr(em, b, &args[0])?;
         return Ok(Some(b.builtin(B::UriParse, &[v], Ty::Unit)));
     }
-    if (name == "RegExp" || name.starts_with("__new_RegExp")) && args.len() == 1 {
-        // RegExp(pattern) -> list [pattern] (matched by the RegExp.* helpers).
+    if (name == "RegExp" || name.starts_with("__new_RegExp")) && !args.is_empty() {
+        // RegExp(pattern [, caseSensitive, multiLine, dotAll]) -> [pattern, cs, ml, da].
         let p = emit_expr(em, b, &args[0])?;
-        return Ok(Some(b.coll_op(CollOp::NewList, &[p])));
+        let mut cs = Some(b.const_i64(1));
+        let mut ml = Some(b.const_i64(0));
+        let mut da = Some(b.const_i64(0));
+        for a in args.iter().skip(1) {
+            if let Expr::Call(n2, a2) = a {
+                if n2 == "__named" && a2.len() == 2 {
+                    if let Expr::Str(k) = &a2[0] {
+                        let v = emit_expr(em, b, &a2[1])?;
+                        match k.as_str() {
+                            "caseSensitive" => cs = Some(v),
+                            "multiLine" => ml = Some(v),
+                            "dotAll" => da = Some(v),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(Some(b.coll_op(CollOp::NewList, &[p, cs.unwrap(), ml.unwrap(), da.unwrap()])));
+    }
+    if name == "LineSplitter" || name.starts_with("__new_LineSplitter") {
+        return Ok(Some(b.const_str("LineSplitter")));
+    }
+    if name == "JsonEncoder" || name.starts_with("__new_JsonEncoder") {
+        let tag = b.const_str("JsonEncoder");
+        let empty = b.const_str("");
+        return Ok(Some(b.coll_op(CollOp::NewList, &[tag, empty])));
+    }
+    if name == "JsonEncoder.withIndent" && args.len() == 1 {
+        let tag = b.const_str("JsonEncoder");
+        let ind = emit_expr(em, b, &args[0])?;
+        return Ok(Some(b.coll_op(CollOp::NewList, &[tag, ind])));
+    }
+    if name == "JsonDecoder" || name.starts_with("__new_JsonDecoder") {
+        return Ok(Some(b.const_str("JsonDecoder")));
     }
     if name == "StringBuffer" || name.starts_with("__new_StringBuffer") {
         return Ok(Some(b.const_str("")));
@@ -8412,6 +8461,101 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
                 _ => return Ok(None),
             }));
         }
+        if v == "base64Url" && margs.len() == 1 {
+            let a = emit_expr(em, b, &margs[0])?;
+            return Ok(Some(match mname {
+                "encode" => b.builtin(B::Base64UrlEncode, &[a], Ty::Str),
+                "decode" => b.builtin(B::Base64UrlDecode, &[a], Ty::Unit),
+                _ => return Ok(None),
+            }));
+        }
+        if v == "ascii" && margs.len() == 1 {
+            let a = emit_expr(em, b, &margs[0])?;
+            return Ok(Some(match mname {
+                "encode" => b.builtin(B::AsciiEncode, &[a], Ty::Unit),
+                "decode" => b.builtin(B::AsciiDecode, &[a], Ty::Str),
+                _ => return Ok(None),
+            }));
+        }
+        if v == "JsonEncoder" && mname == "withIndent" && margs.len() == 1 {
+            let tag = b.const_str("JsonEncoder");
+            let ind = emit_expr(em, b, &margs[0])?;
+            return Ok(Some(b.coll_op(CollOp::NewList, &[tag, ind])));
+        }
+        if v == "json" && margs.len() == 1 {
+            let a = emit_expr(em, b, &margs[0])?;
+            return Ok(Some(match mname {
+                "encode" => b.builtin(B::JsonEncode, &[a], Ty::Str),
+                "decode" => b.builtin(B::JsonDecode, &[a], Ty::Unit),
+                _ => return Ok(None),
+            }));
+        }
+    }
+    // Dart regex overloads on String receivers: split / replaceAll / replaceFirst /
+    // replaceAllMapped with a RegExp argument.
+    if matches!(margs.first(), Some(Expr::Call(n, _)) if n == "RegExp" || n.starts_with("__new_RegExp")) {
+        let is_regex_ctor = matches!(recv, Expr::Call(n, _) if n == "RegExp" || n.starts_with("__new_RegExp"));
+        if !is_regex_ctor {
+            let re = emit_expr(em, b, &margs[0])?;
+            match mname {
+                "split" => {
+                    let rv = emit_expr(em, b, recv)?;
+                    return Ok(Some(b.builtin(B::RegexSplit, &[re, rv], Ty::Unit)));
+                }
+                "replaceAll" | "replaceFirst" if margs.len() == 2 => {
+                    let rv = emit_expr(em, b, recv)?;
+                    let repl = emit_expr(em, b, &margs[1])?;
+                    let all = if mname == "replaceAll" { b.const_i64(1) } else { b.const_i64(0) };
+                    return Ok(Some(b.builtin(B::RegexReplace, &[re, rv, repl, all], Ty::Str)));
+                }
+                "replaceAllMapped" if margs.len() == 2 => {
+                    let rv = emit_expr(em, b, recv)?;
+                    let f = emit_expr(em, b, &margs[1])?;
+                    let ms = b.builtin(B::RegexAllMatches, &[rv, re], Ty::Unit);
+                    let n = b.coll_op(CollOp::Len, &[ms]);
+                    let out = b.const_str("");
+                    let src = alloc::format!("__ram_src_{}", b.block_count());
+                    let msn = alloc::format!("__ram_ms_{}", b.block_count());
+                    let fs = alloc::format!("__ram_f_{}", b.block_count());
+                    let bi = alloc::format!("__ram_i_{}", b.block_count());
+                    let bo = alloc::format!("__ram_o_{}", b.block_count());
+                    let bl = alloc::format!("__ram_last_{}", b.block_count());
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    b.define(&src, rv); b.define(&msn, ms); b.define(&fs, f); b.define(&bi, zero); b.define(&bo, out); b.define(&bl, zero);
+                    b.while_loop(
+                        |bb| { let i = bb.load(&bi).map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load(&bi).map_err(|e| alloc::format!("{}", e))?;
+                            let m = bb.coll_op(CollOp::ListGet, &[bb.load(&msn)?, i]);
+                            let z0 = bb.const_i64(0); let o0 = bb.const_i64(1);
+                            let st = bb.builtin(B::RegexMatchField, &[m, z0], Ty::I64);
+                            let en = bb.builtin(B::RegexMatchField, &[m, o0], Ty::I64);
+                            let s1 = bb.load(&src).map_err(|e| alloc::format!("{}", e))?;
+                            let last = bb.load(&bl).map_err(|e| alloc::format!("{}", e))?;
+                            let pre = bb.coll_op(CollOp::Slice, &[s1, last, st]);
+                            let cur = bb.load(&bo).map_err(|e| alloc::format!("{}", e))?;
+                            let cur2 = bb.bin(BO::Add, cur, pre);
+                            let repl = bb.call_ind(bb.load(&fs).map_err(|e| alloc::format!("{}", e))?, m);
+                            let repl_s = bb.builtin(B::Str, &[repl], Ty::Str);
+                            let cur3 = bb.bin(BO::Add, cur2, repl_s);
+                            bb.define(&bo, cur3);
+                            bb.define(&bl, en);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define(&bi, i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let s1 = b.load(&src).map_err(|e| alloc::format!("{}", e))?;
+                    let sn = b.coll_op(CollOp::Len, &[s1]);
+                    let last = b.load(&bl).map_err(|e| alloc::format!("{}", e))?;
+                    let tail = b.coll_op(CollOp::Slice, &[s1, last, sn]);
+                    let cur = b.load(&bo).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.bin(BO::Add, cur, tail)));
+                }
+                _ => {}
+            }
+        }
     }
     // HashSet (list-backed, unique elements): add dedups; length/contains work via List.
     if let Expr::Var(v) = recv {
@@ -8435,11 +8579,12 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
     let recv_cls: Option<String> = match recv {
         Expr::Var(v) => em.dart_obj_vars.borrow().get(v).cloned(),
         Expr::Call(n, _) if n.starts_with("__new_") => Some(n["__new_".len()..].split('<').next().unwrap_or("").to_string()),
-        Expr::Call(n, _) if n == "Completer" || n == "StreamController" || n == "Random" || n == "StringBuffer" || n == "RegExp" || n == "Uri.parse" || n == "DateTime.utc" || n == "Duration" || n == "File" || n == "Directory" || n == "Directory.systemTemp" || n == "Directory.systemTemp.createTempSync" || n == "Directory.systemTemp.createTemp" => {
+        Expr::Call(n, _) if n == "Completer" || n == "StreamController" || n == "Random" || n == "StringBuffer" || n == "RegExp" || n == "Uri.parse" || n == "DateTime.utc" || n == "Duration" || n == "File" || n == "Directory" || n == "Directory.systemTemp" || n == "Directory.systemTemp.createTempSync" || n == "Directory.systemTemp.createTemp" || n == "LineSplitter" || n == "JsonEncoder" || n == "JsonDecoder" => {
             Some(match n.as_str() {
                 "Completer" => "Completer", "StreamController" => "StreamController", "Random" => "Random",
                 "StringBuffer" => "StringBuffer", "RegExp" => "RegExp", "Uri.parse" => "Uri",
                 "DateTime.utc" => "DateTime", "File" => "File", "Directory" | "Directory.systemTemp" | "Directory.systemTemp.createTempSync" | "Directory.systemTemp.createTemp" => "Directory",
+                "LineSplitter" => "LineSplitter", "JsonEncoder" => "JsonEncoder", "JsonDecoder" => "JsonDecoder",
                 _ => "Duration",
             }.to_string())
         }
@@ -8450,6 +8595,7 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
         Expr::Method(r, m, _) if m == "stream" => {
             if matches!(recv_cls_kind(em, r).as_deref(), Some("StreamController")) { Some(String::from("Stream")) } else { None }
         }
+        Expr::Method(r, m, _) if m == "withIndent" && matches!(&**r, Expr::Var(v) if v == "JsonEncoder") => Some(String::from("JsonEncoder")),
         _ => None,
     };
     let cls = match recv_cls.as_deref() {
@@ -8502,26 +8648,88 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
             return Ok(None);
         }
         "RegExp" => {
-            // RegExp value is `[pattern]`.
-            if margs.len() == 1 && matches!(mname, "hasMatch" | "firstMatch" | "allMatches") {
+            // RegExp value is `[pattern, caseSensitive, multiLine, dotAll]`.
+            if margs.len() == 1 && matches!(mname, "hasMatch" | "firstMatch" | "allMatches" | "stringMatch") {
                 let rv = emit_expr(em, b, recv)?;
-                let z = b.const_i64(0);
-                let pat = b.coll_op(CollOp::ListGet, &[rv, z]);
                 let text = emit_expr(em, b, &margs[0])?;
                 return Ok(Some(match mname {
-                    "hasMatch" => b.builtin(B::RegexHasMatch, &[text, pat], Ty::Bool),
-                    "firstMatch" => {
-                        let m = b.builtin(B::RegexFirstMatch, &[text, pat], Ty::Unit);
-                        // A match object is a list `[group0]` (group(0) returns element 0).
-                        m
-                    }
-                    _ => b.builtin(B::RegexAllMatches, &[text, pat], Ty::Unit),
+                    "hasMatch" => b.builtin(B::RegexHasMatch, &[text, rv], Ty::Bool),
+                    "firstMatch" => b.builtin(B::RegexFirstMatch, &[text, rv], Ty::Unit),
+                    "stringMatch" => b.builtin(B::RegexStringMatch, &[text, rv], Ty::Str),
+                    _ => b.builtin(B::RegexAllMatches, &[text, rv], Ty::Unit),
                 }));
+            }
+            if margs.len() == 1 && mname == "matchAsPrefix" {
+                let rv = emit_expr(em, b, recv)?;
+                let text = emit_expr(em, b, &margs[0])?;
+                let z = b.const_i64(0);
+                return Ok(Some(b.builtin(B::RegexMatchPrefix, &[rv, text, z], Ty::Unit)));
+            }
+            if margs.len() == 2 && mname == "matchAsPrefix" {
+                let rv = emit_expr(em, b, recv)?;
+                let text = emit_expr(em, b, &margs[0])?;
+                let st = emit_expr(em, b, &margs[1])?;
+                return Ok(Some(b.builtin(B::RegexMatchPrefix, &[rv, text, st], Ty::Unit)));
             }
             if margs.len() == 1 && mname == "group" {
                 let rv = emit_expr(em, b, recv)?;
+                let k = emit_expr(em, b, &margs[0])?;
+                return Ok(Some(b.builtin(B::RegexMatchGroup, &[rv, k], Ty::Unit)));
+            }
+            if margs.len() == 1 && mname == "namedGroup" {
+                let rv = emit_expr(em, b, recv)?;
+                let nm = emit_expr(em, b, &margs[0])?;
+                return Ok(Some(b.builtin(B::RegexNamedGroup, &[rv, nm], Ty::Unit)));
+            }
+            return Ok(None);
+        }
+        "RegExpMatch" => {
+            let rv = emit_expr(em, b, recv)?;
+            match mname {
+                "group" if margs.len() == 1 => {
+                    let k = emit_expr(em, b, &margs[0])?;
+                    return Ok(Some(b.builtin(B::RegexMatchGroup, &[rv, k], Ty::Unit)));
+                }
+                "namedGroup" if margs.len() == 1 => {
+                    let nm = emit_expr(em, b, &margs[0])?;
+                    return Ok(Some(b.builtin(B::RegexNamedGroup, &[rv, nm], Ty::Unit)));
+                }
+                "start" | "end" | "groupCount" if margs.is_empty() => {
+                    let code = match mname { "start" => 0i64, "end" => 1, _ => 2 };
+                    let c = b.const_i64(code);
+                    return Ok(Some(b.builtin(B::RegexMatchField, &[rv, c], Ty::I64)));
+                }
+                _ => {}
+            }
+            return Ok(None);
+        }
+        "LineSplitter" => {
+            if mname == "convert" && margs.len() == 1 {
+                let a = emit_expr(em, b, &margs[0])?;
+                return Ok(Some(b.builtin(B::LineSplit, &[a], Ty::Unit)));
+            }
+            return Ok(None);
+        }
+        "JsonEncoder" => {
+            if mname == "convert" && margs.len() == 1 {
+                let rv = emit_expr(em, b, recv)?;
+                let v = emit_expr(em, b, &margs[0])?;
+                let one = b.const_i64(1);
+                let ind = b.coll_op(CollOp::ListGet, &[rv, one]);
+                let ln = b.coll_op(CollOp::Len, &[ind]);
                 let z = b.const_i64(0);
-                return Ok(Some(b.coll_op(CollOp::ListGet, &[rv, z])));
+                let has_ind = b.bin(BO::Gt, ln, z);
+                let pretty = b.builtin(B::JsonEncodeIndent, &[v, ind], Ty::Str);
+                let compact = b.builtin(B::JsonEncode, &[v], Ty::Str);
+                let r = b.if_else_value(has_ind, |_| Ok(pretty), |_| Ok(compact)).map_err(|e| alloc::format!("{}", e))?;
+                return Ok(Some(r));
+            }
+            return Ok(None);
+        }
+        "JsonDecoder" => {
+            if mname == "convert" && margs.len() == 1 {
+                let v = emit_expr(em, b, &margs[0])?;
+                return Ok(Some(b.builtin(B::JsonDecode, &[v], Ty::Unit)));
             }
             return Ok(None);
         }
@@ -11473,6 +11681,17 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                             }
                         }
                     }
+                    if em.dart {
+                        if let Some(arg_e2) = args.get(k) {
+                            let nullable = match arg_e2 {
+                                Expr::Method(_, m, _) if matches!(m.as_str(), "group" | "namedGroup" | "firstMatch" | "matchAsPrefix" | "stringMatch") => true,
+                                Expr::Call(n, _) if matches!(n.as_str(), "matchAsPrefix" | "firstMatch" | "jsonDecode") => true,
+                                Expr::Index(_, _) => true,
+                                _ => false,
+                            };
+                            if nullable { v = b.builtin(easy_lang_ir::B::DartNullStr, &[v], Ty::Str); }
+                        }
+                    }
                     b.print(v);
                 }
                 b.const_i64(0)
@@ -12239,9 +12458,11 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         return Ok(b.builtin(easy_lang_ir::B::ToDouble, &[rv], Ty::F64));
                     }
                     "group" if margs.len() == 1 => {
-                        // Dart match object is `[group0]`.
+                        let is_match = matches!(&**recv, Expr::Method(_, m, _) if matches!(m.as_str(), "firstMatch" | "matchAsPrefix" | "allMatches"))
+                            || matches!(&**recv, Expr::Var(v) if em.dart_obj_vars.borrow().get(v).map(|c| c == "RegExpMatch").unwrap_or(false));
                         let rv = emit_expr(em, b, recv)?;
                         let k = emit_expr(em, b, &margs[0])?;
+                        if is_match { return Ok(b.builtin(easy_lang_ir::B::RegexMatchGroup, &[rv, k], Ty::Unit)); }
                         return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, k]));
                     }
                     _ => {}
@@ -12449,6 +12670,18 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // Dart `Platform.operatingSystem` / `Platform.isLinux` etc. and `Directory.systemTemp`
             // (property-style dart:io access without parentheses).
             if em.dart {
+                // Dart RegExp match fields: `m.start`, `m.end`, `m.groupCount`.
+                if matches!(fname.as_str(), "start" | "end" | "groupCount") {
+                    let is_match_expr = matches!(&**a, Expr::Method(_, m, _) if matches!(m.as_str(), "firstMatch" | "matchAsPrefix"))
+                        || matches!(&**a, Expr::Call(n, _) if matches!(n.as_str(), "firstMatch" | "matchAsPrefix"))
+                        || matches!(&**a, Expr::Var(v) if em.dart_obj_vars.borrow().get(v).map(|c| c == "RegExpMatch").unwrap_or(false));
+                    if is_match_expr {
+                        let rv = emit_expr(em, b, a)?;
+                        let code = match fname.as_str() { "start" => 0i64, "end" => 1, _ => 2 };
+                        let c = b.const_i64(code);
+                        return Ok(b.builtin(easy_lang_ir::B::RegexMatchField, &[rv, c], Ty::I64));
+                    }
+                }
                 if let Expr::Var(base) = &**a {
                     if base == "Platform" {
                         match fname.as_str() {

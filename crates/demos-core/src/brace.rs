@@ -246,15 +246,23 @@ fn tokenize_with(src: &str, interp: bool) -> Result<Vec<Tk>, String> {
             // Dart also interpolates single-quoted strings.
             if interp {
                 let mut parts: Vec<Tk> = Vec::new();
-                let mut lit = String::new();
+                let mut lit: Vec<u8> = Vec::new();
                 let mut started = false;
                 macro_rules! join { () => { if started { parts.push(Tk::Op("+")); } started = true; } }
-                macro_rules! flush { () => { if !lit.is_empty() { join!(); parts.push(Tk::Str(core::mem::take(&mut lit))); } } }
+                macro_rules! flush { () => { if !lit.is_empty() { join!(); parts.push(Tk::Str(String::from_utf8_lossy(&lit).into_owned())); lit.clear(); } } }
                 let mut templ = false;
                 loop {
                     if i >= b.len() { return Err("demo: unterminated string".to_string()); }
                     if b[i] == quote { i += 1; break; }
-                    if b[i] == b'\\' && i + 1 < b.len() { i += 1; lit.push(match b[i] { b'n' => '\n', b't' => '\t', x => x as char }); i += 1; continue; }
+                    if b[i] == b'\\' && i + 1 < b.len() {
+                        i += 1;
+                        match b[i] {
+                            b'n' => lit.push(b'\n'), b't' => lit.push(b'\t'), b'r' => lit.push(b'\r'),
+                            x => lit.push(x),
+                        }
+                        i += 1;
+                        continue;
+                    }
                     if b[i] == b'$' && i + 1 < b.len() {
                         if b[i + 1] == b'{' {
                             flush!();
@@ -288,21 +296,26 @@ fn tokenize_with(src: &str, interp: bool) -> Result<Vec<Tk>, String> {
                             continue;
                         }
                     }
-                    lit.push(b[i] as char);
+                    lit.push(b[i]);
                     i += 1;
                 }
                 if !lit.is_empty() || !templ {
+                    // Empty string literal `''`/`""` still needs a (possibly empty) string token.
+                    if !started && lit.is_empty() { parts.push(Tk::Str(String::new())); }
                     flush!();
                 }
                 out.extend(parts);
                 continue;
             }
-            let mut s = String::new();
+            let mut raw: Vec<u8> = Vec::new();
             while i < b.len() && b[i] != quote {
-                if b[i] == b'\\' && i + 1 < b.len() { i += 1; s.push(match b[i] { b'n' => '\n', b't' => '\t', x => x as char }); }
-                else { s.push(b[i] as char); }
+                if b[i] == b'\\' && i + 1 < b.len() {
+                    i += 1;
+                    match b[i] { b'n' => raw.push(b'\n'), b't' => raw.push(b'\t'), b'r' => raw.push(b'\r'), x => raw.push(x) }
+                } else { raw.push(b[i]); }
                 i += 1;
             }
+            let s = String::from_utf8_lossy(&raw).into_owned();
             i += 1;
             if quote == b'\'' {
                 // Single-quoted literal: char code point in static languages, plain string in
@@ -3719,7 +3732,7 @@ impl P {
                     self.i += 1;
                     let mut args = Vec::new();
                     args = self.parse_call_args()?;
-                    let call = Expr::Call(f, alloc::vec![e.clone()].into_iter().chain(args).collect());
+                    let call = Expr::Method(Box::new(Expr::Var(String::from("__v"))), f, args);
                     let body = Expr::Lambda(alloc::vec![String::from("__v")], alloc::vec![Stmt::Return(call)]);
                     e = Expr::Call(alloc::string::String::from("__safe"), alloc::vec![e, body]);
                 } else {
