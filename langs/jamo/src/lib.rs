@@ -13,7 +13,8 @@
 //! `java.util.concurrent` (atomics, `CountDownLatch`, `ConcurrentHashMap`, copy-on-write and
 //! concurrent collections, `ReentrantLock`, `Semaphore`, `TimeUnit`, `ThreadLocal`), and
 //! `java.net`/`java.sql` (`URLEncoder`/`URLDecoder`, `URI`, `URL`, `java.sql.Date`/`Time`/
-//! `Timestamp`) on the JVM target, mirrored in the reference interpreter.
+//! `Timestamp`), and live `Socket`/`ServerSocket`/`java.io` stream I/O on the JVM target,
+//! mirrored in the reference interpreter.
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
 use alloc::vec::Vec;
@@ -22,7 +23,7 @@ use demos_core::brace::Syntax;
 use easy_lang_sdk::{easy_lang_plugin, Plugin};
 
 const SYN: Syntax = Syntax {
-    decl_keywords: &["int", "long", "double", "float", "boolean", "String", "var", "final"],
+    decl_keywords: &["int", "long", "short", "byte", "char", "double", "float", "boolean", "String", "var", "final"],
     func_keyword: "",
     class_keyword: "class",
     semicolon_optional: true,

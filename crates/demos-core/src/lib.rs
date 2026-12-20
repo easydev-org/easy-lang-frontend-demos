@@ -238,6 +238,7 @@ fn is_lib_class(n: &str) -> bool {
         || matches!(n, "Math" | "String" | "Arrays" | "Collections" | "Objects" | "Character" | "Boolean"
         | "Optional" | "HashSet" | "LinkedHashSet" | "TreeSet" | "ArrayDeque" | "Deque" | "BigInteger"
         | "TimeUnit" | "ThreadLocal" | "URI" | "URL" | "URLEncoder" | "URLDecoder" | "Timestamp"
+        | "ServerSocket" | "Socket" | "InetSocketAddress" | "OutputStream" | "InputStream" | "HttpURLConnection"
         | "Integer" | "Long" | "Int32" | "Console" | "Double" | "Float" | "Short" | "Byte" | "System"
         | "int" | "long" | "double" | "float" | "bool" | "string" | "char" | "decimal"
         | "JSON" | "Object" | "Array" | "Number" | "Date" | "RegExp" | "Promise" | "Task" | "Thread")
@@ -3430,10 +3431,28 @@ fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
         }
     }
     if em.host_jvm {
+        if let Expr::Method(r, m, _) = rhs {
+            if m == "accept" && jamo_net_class_of(em, r) == Some("ServerSocket") {
+                em.var_types.borrow_mut().insert(var.to_string(), String::from("java/net/Socket"));
+                return;
+            }
+            if m == "getOutputStream" && jamo_net_class_of(em, r) == Some("Socket") {
+                em.var_types.borrow_mut().insert(var.to_string(), String::from("java/io/OutputStream"));
+                return;
+            }
+            if m == "getInputStream" && jamo_net_class_of(em, r) == Some("Socket") {
+                em.var_types.borrow_mut().insert(var.to_string(), String::from("java/io/InputStream"));
+                return;
+            }
+        }
         if let Some(cls) = jamo_net_class_of(em, rhs) {
             em.var_types.borrow_mut().insert(var.to_string(), String::from(match cls {
                 "SqlDate" => "java/sql/Date", "SqlTime" => "java/sql/Time", "SqlTimestamp" => "java/sql/Timestamp",
-                "URI" => "java/net/URI", "URL" => "java/net/URL", other => other,
+                "URI" => "java/net/URI", "URL" => "java/net/URL",
+                "ServerSocket" => "java/net/ServerSocket", "Socket" => "java/net/Socket",
+                "OutputStream" => "java/io/OutputStream", "InputStream" => "java/io/InputStream",
+                "JString" => "java/lang/String", "InetSocketAddress" => "java/net/InetSocketAddress",
+                "HttpURLConnection" => "java/net/HttpURLConnection", other => other,
             }));
             return;
         }
@@ -4740,6 +4759,10 @@ fn jamo_net_class_of(em: &Emitter, e: &Expr) -> Option<&'static str> {
             match last.as_str() {
                 "URI" => String::from("URI"), "URL" => String::from("URL"),
                 "Date" => String::from("SqlDate"), "Time" => String::from("SqlTime"), "Timestamp" => String::from("SqlTimestamp"),
+                "ServerSocket" => String::from("ServerSocket"), "Socket" => String::from("Socket"),
+                "OutputStream" => String::from("OutputStream"), "InputStream" => String::from("InputStream"),
+                "String" => String::from("JString"), "InetSocketAddress" => String::from("InetSocketAddress"),
+                "HttpURLConnection" => String::from("HttpURLConnection"),
                 _ => return None,
             }
         }
@@ -4750,6 +4773,7 @@ fn jamo_net_class_of(em: &Emitter, e: &Expr) -> Option<&'static str> {
                 "java.sql.Date.valueOf" | "Date.valueOf" => String::from("SqlDate"),
                 "java.sql.Time.valueOf" | "Time.valueOf" => String::from("SqlTime"),
                 "java.sql.Timestamp.valueOf" | "Timestamp.valueOf" => String::from("SqlTimestamp"),
+                "String" | "__new_String" => String::from("JString"),
                 _ => raw.rsplit('.').next().unwrap_or(raw).trim_end_matches("<>").to_string(),
             }
         }
@@ -4760,13 +4784,17 @@ fn jamo_net_class_of(em: &Emitter, e: &Expr) -> Option<&'static str> {
         "Date" | "java.sql.Date" | "SqlDate" => "SqlDate",
         "Time" | "java.sql.Time" | "SqlTime" => "SqlTime",
         "Timestamp" | "java.sql.Timestamp" | "SqlTimestamp" => "SqlTimestamp",
+        "ServerSocket" => "ServerSocket", "Socket" => "Socket",
+        "OutputStream" => "OutputStream", "InputStream" => "InputStream",
+        "JString" => "JString", "InetSocketAddress" => "InetSocketAddress",
+        "HttpURLConnection" => "HttpURLConnection",
         _ => return None,
     })
 }
 
 /// Is `e` a `java.net` URI/URL or `java.sql` date/time expression (printed via Object.toString)?
 fn jamo_net_expr(em: &Emitter, e: &Expr) -> bool {
-    jamo_net_class_of(em, e).is_some()
+    matches!(jamo_net_class_of(em, e), Some(c) if c != "JString")
 }
 
 fn jamo_net_method(
@@ -4830,6 +4858,85 @@ fn jamo_net_method(
         "SqlTime" => match name {
             "getTime" if av.is_empty() => return Ok(Some(obj(b, "java/sql/Time", "getTime", "()J", &[recv], Ty::I64))),
             "toString" if av.is_empty() => return Ok(Some(obj(b, "java/sql/Time", "toString", "()Ljava/lang/String;", &[recv], Ty::Str))),
+            _ => {}
+        },
+        "ServerSocket" => match name {
+            "getLocalPort" if av.is_empty() => return Ok(Some(obj(b, "java/net/ServerSocket", "getLocalPort", "()I", &[recv], Ty::I64))),
+            "accept" if av.is_empty() => return Ok(Some(obj(b, "java/net/ServerSocket", "accept", "()Ljava/net/Socket;", &[recv], Ty::I64))),
+            "close" if av.is_empty() => { obj(b, "java/net/ServerSocket", "close", "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            "isClosed" if av.is_empty() => return Ok(Some(obj(b, "java/net/ServerSocket", "isClosed", "()Z", &[recv], Ty::Bool))),
+            "getInetAddress" if av.is_empty() => return Ok(Some(obj(b, "java/net/ServerSocket", "getInetAddress", "()Ljava/net/InetAddress;", &[recv], Ty::I64))),
+            "setSoTimeout" if av.len() == 1 => { obj(b, "java/net/ServerSocket", "setSoTimeout", "(I)V", &[recv, av[0]], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            "setReuseAddress" if av.len() == 1 => { obj(b, "java/net/ServerSocket", "setReuseAddress", "(Z)V", &[recv, av[0]], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            _ => {}
+        },
+        "Socket" => match name {
+            "getOutputStream" if av.is_empty() => return Ok(Some(obj(b, "java/net/Socket", "getOutputStream", "()Ljava/io/OutputStream;", &[recv], Ty::I64))),
+            "getInputStream" if av.is_empty() => return Ok(Some(obj(b, "java/net/Socket", "getInputStream", "()Ljava/io/InputStream;", &[recv], Ty::I64))),
+            "isConnected" if av.is_empty() => return Ok(Some(obj(b, "java/net/Socket", "isConnected", "()Z", &[recv], Ty::Bool))),
+            "isClosed" if av.is_empty() => return Ok(Some(obj(b, "java/net/Socket", "isClosed", "()Z", &[recv], Ty::Bool))),
+            "close" if av.is_empty() => { obj(b, "java/net/Socket", "close", "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            "setSoTimeout" if av.len() == 1 => { obj(b, "java/net/Socket", "setSoTimeout", "(I)V", &[recv, av[0]], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            "setTcpNoDelay" if av.len() == 1 => { obj(b, "java/net/Socket", "setTcpNoDelay", "(Z)V", &[recv, av[0]], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            "shutdownOutput" if av.is_empty() => { obj(b, "java/net/Socket", "shutdownOutput", "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            "getPort" if av.is_empty() => return Ok(Some(obj(b, "java/net/Socket", "getPort", "()I", &[recv], Ty::I64))),
+            _ => {}
+        },
+        "OutputStream" => match name {
+            "write" if av.len() == 1 => {
+                let a = av[0];
+                obj(b, "java/io/OutputStream", "write", "([B)V", &[recv, a], Ty::Unit);
+                return Ok(Some(b.const_i64(0)));
+            }
+            "flush" if av.is_empty() => { obj(b, "java/io/OutputStream", "flush", "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            "close" if av.is_empty() => { obj(b, "java/io/OutputStream", "close", "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            _ => {}
+        },
+        "InputStream" => match name {
+            "read" if av.len() == 1 => {
+                let a = av[0];
+                return Ok(Some(obj(b, "java/io/InputStream", "read", "([B)I", &[recv, a], Ty::I64)));
+            }
+            "read" if av.len() == 3 => {
+                let a = av[0]; let off = av[1]; let len = av[2];
+                return Ok(Some(obj(b, "java/io/InputStream", "read", "([BII)I", &[recv, a, off, len], Ty::I64)));
+            }
+            "close" if av.is_empty() => { obj(b, "java/io/InputStream", "close", "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            "available" if av.is_empty() => return Ok(Some(obj(b, "java/io/InputStream", "available", "()I", &[recv], Ty::I64))),
+            _ => {}
+        },
+        "JString" => match name {
+            "getBytes" if av.is_empty() => return Ok(Some(b.call_extern("ext/jvm/str-bytes(J)J", &[recv], Ty::I64))),
+            "getBytes" if av.len() == 1 => return Ok(Some(b.call_extern("ext/jvm/str-bytes(J)J", &[recv], Ty::I64))),
+            "length" if av.is_empty() => return Ok(Some(obj(b, "java/lang/String", "length", "()I", &[recv], Ty::I64))),
+            "toString" if av.is_empty() => return Ok(Some(recv)),
+            "equals" if av.len() == 1 => {
+                let s = b.call_extern("ext/jvm/box-str(J)J", &[av[0]], Ty::I64);
+                return Ok(Some(obj(b, "java/lang/String", "equals", "(Ljava/lang/Object;)Z", &[recv, s], Ty::Bool)));
+            }
+            "isEmpty" if av.is_empty() => return Ok(Some(obj(b, "java/lang/String", "isEmpty", "()Z", &[recv], Ty::Bool))),
+            "trim" if av.is_empty() => return Ok(Some(obj(b, "java/lang/String", "trim", "()Ljava/lang/String;", &[recv], Ty::Str))),
+            "toUpperCase" if av.is_empty() => return Ok(Some(obj(b, "java/lang/String", "toUpperCase", "()Ljava/lang/String;", &[recv], Ty::Str))),
+            "toLowerCase" if av.is_empty() => return Ok(Some(obj(b, "java/lang/String", "toLowerCase", "()Ljava/lang/String;", &[recv], Ty::Str))),
+            "startsWith" if av.len() == 1 => {
+                let s = b.call_extern("ext/jvm/box-str(J)J", &[av[0]], Ty::I64);
+                return Ok(Some(obj(b, "java/lang/String", "startsWith", "(Ljava/lang/String;)Z", &[recv, s], Ty::Bool)));
+            }
+            "contains" if av.len() == 1 => {
+                let s = b.call_extern("ext/jvm/box-str(J)J", &[av[0]], Ty::I64);
+                return Ok(Some(obj(b, "java/lang/String", "contains", "(Ljava/lang/CharSequence;)Z", &[recv, s], Ty::Bool)));
+            }
+            "substring" if av.len() == 1 => return Ok(Some(obj(b, "java/lang/String", "substring", "(I)Ljava/lang/String;", &[recv, av[0]], Ty::Str))),
+            "substring" if av.len() == 2 => return Ok(Some(obj(b, "java/lang/String", "substring", "(II)Ljava/lang/String;", &[recv, av[0], av[1]], Ty::Str))),
+            "indexOf" if av.len() == 1 => {
+                let s = b.call_extern("ext/jvm/box-str(J)J", &[av[0]], Ty::I64);
+                return Ok(Some(obj(b, "java/lang/String", "indexOf", "(Ljava/lang/String;)I", &[recv, s], Ty::I64)));
+            }
+            _ => {}
+        },
+        "InetSocketAddress" => match name {
+            "getPort" if av.is_empty() => return Ok(Some(obj(b, "java/net/InetSocketAddress", "getPort", "()I", &[recv], Ty::I64))),
+            "getHostString" if av.is_empty() => return Ok(Some(obj(b, "java/net/InetSocketAddress", "getHostString", "()Ljava/lang/String;", &[recv], Ty::Str))),
             _ => {}
         },
         "SqlTimestamp" => match name {
@@ -5398,6 +5505,9 @@ fn emit_builtin_method(
                 "toInt" | "toIntOrNull" | "toLong" | "toDouble" | "parseInt" => return Ok(Some(b.builtin(B::StrToInt, &[recv], Ty::I64))),
                 "trim" | "Trim" | "strip" => return Ok(Some(b.builtin(B::Strip, &[recv], Ty::Str))),
                 "length" | "Length" | "len" | "size" | "Size" => return Ok(Some(b.coll_op(CollOp::Len, &[recv]))),
+                "getBytes" if em.host_jvm && margs.is_empty() => {
+                    return Ok(Some(b.call_extern("ext/jvm/str-bytes(J)J", &[recv], Ty::I64)));
+                }
                 "substring" | "Substring" | "slice" | "substr" => {
                     if av.len() == 1 {
                         // substring(start) / Substring(start): to end of string.
@@ -6728,6 +6838,12 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
                     }
                 }
             }
+            // Hosted `byte[]` variables (`new byte[n]`): track for length/read/write dispatch.
+            if let Expr::Call(fname, _) = e {
+                if fname == "__newbytes" {
+                    em.var_types.borrow_mut().insert(n.clone(), String::from("byte[]"));
+                }
+            }
             // Track the element type of a list-valued variable so `arr[i]` is typed correctly.
             if let Expr::List(xs) = e {
                 let et = match xs.first() {
@@ -6823,6 +6939,14 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
                     b.arr_set_bounded(arr, i1, l1, val);
                     b.define(vn, arr);
                     return Ok(());
+                }
+            }
+            if em.host_jvm {
+                if let Expr::Var(vn) = a {
+                    if em.var_types.borrow().get(vn).map(|c| c == "byte[]").unwrap_or(false) {
+                        b.call_extern("ext/jvm/byte-set(JJJ)J", &[arr, idx, val], Ty::Unit);
+                        return Ok(());
+                    }
                 }
             }
             let updated = b.coll_op(easy_lang_ir::CollOp::ListSet, &[arr, idx, val]);
@@ -11413,6 +11537,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let val = emit_expr(em, b, &args[1])?;
                 return Ok(b.builtin(easy_lang_ir::B::Append, &[lst, val], Ty::Unit));
             }
+            if name == "__newbytes" && args.len() == 1 {
+                let n = emit_expr(em, b, &args[0])?;
+                return Ok(b.call_extern("ext/jvm/new-bytes(J)J", &[n], Ty::I64));
+            }
             if name == "__list_pop" && args.len() == 1 {
                 let lst = emit_expr(em, b, &args[0])?;
                 return Ok(b.builtin(easy_lang_ir::B::Pop, &[lst], Ty::I64));
@@ -12387,6 +12515,14 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                             Some(("java/net/URI", String::from(desc)))
                         }
                         "URL" => Some(("java/net/URL", String::from(if args.len() == 1 { "(Ljava/lang/String;)V" } else { "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V" }))),
+                        "ServerSocket" => Some(("java/net/ServerSocket", String::from(if args.is_empty() { "()V" } else { "(I)V" }))),
+                        "Socket" => Some(("java/net/Socket", String::from(if args.len() == 2 { "(Ljava/lang/String;I)V" } else { "(Ljava/net/SocketAddress;)V" }))),
+                        "InetSocketAddress" => Some(("java/net/InetSocketAddress", String::from(if args.len() == 2 { "(Ljava/lang/String;I)V" } else { "(I)V" }))),
+                        "String" if args.len() == 3 => {
+                            let mut cav = Vec::new();
+                            for a in args { cav.push(emit_expr(em, b, a)?); }
+                            return Ok(b.call_extern("ext/jvm/str-from-bytes(JJJ)J", &cav, Ty::Str));
+                        }
                         "Date" if matches!(args.first(), Some(Expr::Int(_))) => Some(("java/sql/Date", String::from("(J)V"))),
                         "Time" if matches!(args.first(), Some(Expr::Int(_))) => Some(("java/sql/Time", String::from("(J)V"))),
                         "Timestamp" if matches!(args.first(), Some(Expr::Int(_))) => Some(("java/sql/Timestamp", String::from("(J)V"))),
@@ -13252,6 +13388,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     else { "(I)Ljava/lang/String;" };
                 let sym = alloc::format!("ext/jvm/type-method/java/lang/String/valueOf{}", desc);
                 return Ok(b.call_extern(&sym, &av, Ty::Str));
+            }
+            if em.host_jvm && target == "String" && args.len() == 3 {
+                // `new String(bytes, off, len)` -> hosted String built from a byte array handle.
+                return Ok(b.call_extern("ext/jvm/str-from-bytes(JJJ)J", &[av[0], av[1], av[2]], Ty::Str));
             }
             if target == "String.valueOf" && av.len() == 1 {
                 return Ok(b.builtin(easy_lang_ir::B::Str, &[av[0]], Ty::Str));
@@ -14687,6 +14827,14 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 }
             }
             let av = emit_expr(em, b, a)?; let iv = emit_expr(em, b, i)?;
+            // Hosted `byte[]` indexing: real byte[] load/store through ext/jvm helpers.
+            if em.host_jvm {
+                if let Expr::Var(v) = &**a {
+                    if em.var_types.borrow().get(v).map(|c| c == "byte[]").unwrap_or(false) {
+                        return Ok(b.call_extern("ext/jvm/byte-get(JJ)J", &[av, iv], Ty::I64));
+                    }
+                }
+            }
             // Fixed array from `new T[n]`: O(1) bounds-checked read. ArrOp is 1-based, so the
             // 0-based user index i becomes i+1, and the length guard is n+1 (capacity).
             if let Expr::Var(vn) = &**a {
@@ -15200,6 +15348,15 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let z = b.const_i64(0);
                 let is_even = b.bin(BinOp::Eq, r, z);
                 return Ok(if fname == "isEven" { is_even } else { b.not(is_even) });
+            }
+            // Hosted `byte[]` length property.
+            if em.host_jvm && fname == "length" {
+                if let Expr::Var(v) = &**a {
+                    if em.var_types.borrow().get(v).map(|c| c == "byte[]").unwrap_or(false) {
+                        let base = emit_expr(em, b, a)?;
+                        return Ok(b.call_extern("ext/jvm/bytes-len(J)J", &[base], Ty::I64));
+                    }
+                }
             }
             // Collection length as a property: `xs.Count` / `xs.Length` / `xs.size` -> Len.
             if matches!(fname.as_str(), "Count" | "count" | "Length" | "length" | "size") {

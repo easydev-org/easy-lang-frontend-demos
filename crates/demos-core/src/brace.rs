@@ -4392,6 +4392,10 @@ impl P {
                     if dims.len() > 1 {
                         return Ok(Expr::Call(String::from("__mdzeros"), dims));
                     }
+                    // `new byte[n]` (hosted JVM byte array) keeps its element type.
+                    if tyn == "byte" && self.syn.host_jvm {
+                        return Ok(Expr::Call(String::from("__newbytes"), alloc::vec![dims.remove(0)]));
+                    }
                     return Ok(Expr::Call(String::from("__zeros"), alloc::vec![dims.remove(0)]));
                 }
                 // Common generic collections start empty (a list cell) so `.add/.get/.size` work;
