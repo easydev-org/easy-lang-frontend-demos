@@ -237,6 +237,7 @@ fn is_lib_class(n: &str) -> bool {
         | "DateTimeFormatter" | "DayOfWeek" | "Month" | "ZoneId" | "ZoneOffset" | "Paths" | "Path" | "Files" | "Collectors" | "Stream" | "IntStream")
         || matches!(n, "Math" | "String" | "Arrays" | "Collections" | "Objects" | "Character" | "Boolean"
         | "Optional" | "HashSet" | "LinkedHashSet" | "TreeSet" | "ArrayDeque" | "Deque" | "BigInteger"
+        | "TimeUnit" | "ThreadLocal"
         | "Integer" | "Long" | "Int32" | "Console" | "Double" | "Float" | "Short" | "Byte" | "System"
         | "int" | "long" | "double" | "float" | "bool" | "string" | "char" | "decimal"
         | "JSON" | "Object" | "Array" | "Number" | "Date" | "RegExp" | "Promise" | "Task" | "Thread")
@@ -3162,6 +3163,12 @@ fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
             }
         }
     }
+    if em.host_jvm {
+        if let Some(cls) = jamo_conc_class_of(em, rhs) {
+            em.var_types.borrow_mut().insert(var.to_string(), String::from(cls));
+            return;
+        }
+    }
     // java.util.stream pipelines: track Stream / IntStream / Optional results for chained dispatch.
     if let Some(cls) = jamo_stream_class_of(em, rhs) {
         em.var_types.borrow_mut().insert(var.to_string(), String::from(cls));
@@ -3373,6 +3380,8 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
                     "StringBuilder" | "StringBuffer" => return RecvKind::StrBuilder,
                     "HashMap" | "TreeMap" | "LinkedHashMap" | "Map" | "Dict" | "Dictionary" => return RecvKind::Dict,
                     "ArrayList" | "LinkedList" | "List" | "Vector" | "Queue" | "HashSet" | "Set" | "LinkedHashSet" | "TreeSet" | "ArrayDeque" | "Deque" => return RecvKind::List,
+                    "ConcurrentHashMap" => return RecvKind::Dict,
+                    "CopyOnWriteArrayList" | "CopyOnWriteArraySet" | "ConcurrentLinkedQueue" | "LinkedBlockingQueue" | "ArrayBlockingQueue" | "ConcurrentLinkedDeque" => return RecvKind::List,
                     _ => {}
                 }
             }
@@ -3396,7 +3405,8 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             match ty {
                 "StringBuilder" | "StringBuffer" => RecvKind::StrBuilder,
                 "ArrayList" | "LinkedList" | "List" | "Vector" | "Array" | "Queue" | "HashSet" | "Set" | "LinkedHashSet" | "TreeSet" | "ArrayDeque" | "Deque" => RecvKind::List,
-                "HashMap" | "TreeMap" | "LinkedHashMap" | "Map" | "Dict" | "Dictionary" => RecvKind::Dict,
+                "HashMap" | "TreeMap" | "LinkedHashMap" | "Map" | "Dict" | "Dictionary" | "ConcurrentHashMap" => RecvKind::Dict,
+                "CopyOnWriteArrayList" | "CopyOnWriteArraySet" | "ConcurrentLinkedQueue" | "LinkedBlockingQueue" | "ArrayBlockingQueue" | "ConcurrentLinkedDeque" => RecvKind::List,
                 "emptyFlow" => RecvKind::List,
                 _ => RecvKind::Unknown,
             }
@@ -4152,6 +4162,300 @@ fn emit_host_jvm_stream_method(
     Ok(None)
 }
 
+/// Simple class name of a `java.util.concurrent` / atomic / lock receiver, when statically known.
+fn jamo_conc_class_of(em: &Emitter, e: &Expr) -> Option<&'static str> {
+    let simple = match e {
+        Expr::Var(v) => {
+            let c = em.var_types.borrow().get(v).cloned()?;
+            c.rsplit('.').next().unwrap_or(&c).trim_end_matches("<>").to_string()
+        }
+        Expr::Call(n, _) => {
+            let raw = n.strip_prefix("__new_").unwrap_or(n);
+            raw.rsplit('.').next().unwrap_or(raw).trim_end_matches("<>").to_string()
+        }
+        Expr::Method(r, m, _) if m == "withInitial" => {
+            if matches!(&**r, Expr::Var(v) if v == "ThreadLocal") { String::from("ThreadLocal") } else { return None; }
+        }
+        _ => return None,
+    };
+    Some(match simple.as_str() {
+        "AtomicInteger" => "AtomicInteger", "AtomicLong" => "AtomicLong",
+        "AtomicBoolean" => "AtomicBoolean", "AtomicReference" => "AtomicReference",
+        "CountDownLatch" => "CountDownLatch", "ConcurrentHashMap" => "ConcurrentHashMap",
+        "CopyOnWriteArrayList" => "CopyOnWriteArrayList", "CopyOnWriteArraySet" => "CopyOnWriteArraySet",
+        "ConcurrentLinkedQueue" => "ConcurrentLinkedQueue", "LinkedBlockingQueue" => "LinkedBlockingQueue",
+        "ArrayBlockingQueue" => "ArrayBlockingQueue", "ConcurrentLinkedDeque" => "ConcurrentLinkedDeque",
+        "ReentrantLock" => "ReentrantLock", "Semaphore" => "Semaphore",
+        "ThreadLocal" => "ThreadLocal", "TimeUnit" => "TimeUnit",
+        _ => return None,
+    })
+}
+
+/// Is `e` a `java.util.concurrent` map/list/atomic/lock/thread-local expression (printed via
+/// Object.toString on the JVM rather than list-to-str)?
+fn jamo_conc_expr(em: &Emitter, e: &Expr) -> bool {
+    jamo_conc_class_of(em, e).is_some()
+}
+
+/// A method call on a `java.util.concurrent` receiver (its result is a scalar/list/handle, not
+/// an internal list to be rendered by list-to-str).
+fn jamo_conc_call(em: &Emitter, e: &Expr) -> bool {
+    if let Expr::Method(r, _, _) = e { jamo_conc_expr(em, r) } else { false }
+}
+
+fn jamo_conc_method(
+    em: &Emitter, b: &mut FnBuilder, cls: &str, name: &str,
+    recv: u32, av: &[u32], margs: &[Expr],
+) -> Result<Option<u32>, String> {
+    use easy_lang_ir::Ty;
+    let obj = |b: &mut FnBuilder, owner: &str, m: &str, desc: &str, vals: &[u32], ty: Ty| -> u32 {
+        b.call_extern(&jvm_sym_obj(owner, m, desc), vals, ty)
+    };
+    let boxed = |b: &mut FnBuilder, e: &Expr, v: u32| -> u32 { jvm_box_arg(em, b, e, v) };
+    let static_t = |b: &mut FnBuilder, owner: &str, m: &str, desc: &str, vals: &[u32], ty: Ty| -> u32 {
+        b.call_extern(&jvm_sym_type(owner, m, desc), vals, ty)
+    };
+    match cls {
+        "AtomicInteger" | "AtomicLong" => {
+            let owner = if cls == "AtomicInteger" { "java/util/concurrent/atomic/AtomicInteger" } else { "java/util/concurrent/atomic/AtomicLong" };
+            let d1 = if cls == "AtomicInteger" { "(I)I" } else { "(J)J" };
+            let dget = if cls == "AtomicInteger" { "()I" } else { "()J" };
+            match name {
+                "get" if av.is_empty() => return Ok(Some(obj(b, owner, "get", dget, &[recv], Ty::I64))),
+                "set" if av.len() == 1 => { obj(b, owner, "set", if cls == "AtomicInteger" { "(I)V" } else { "(J)V" }, &[recv, av[0]], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+                "getAndSet" if av.len() == 1 => return Ok(Some(obj(b, owner, "getAndSet", d1, &[recv, av[0]], Ty::I64))),
+                "incrementAndGet" | "getAndIncrement" | "decrementAndGet" | "getAndDecrement" if av.is_empty() => {
+                    return Ok(Some(obj(b, owner, name, dget, &[recv], Ty::I64)));
+                }
+                "addAndGet" | "getAndAdd" if av.len() == 1 => {
+                    return Ok(Some(obj(b, owner, name, d1, &[recv, av[0]], Ty::I64)));
+                }
+                "compareAndSet" | "weakCompareAndSet" if av.len() == 2 => {
+                    let v0 = if cls == "AtomicInteger" { av[0] } else { av[0] };
+                    return Ok(Some(obj(b, owner, name, if cls == "AtomicInteger" { "(II)Z" } else { "(JJ)Z" }, &[recv, v0, av[1]], Ty::Bool)));
+                }
+                "getAndUpdate" | "updateAndGet" if av.len() == 1 => {
+                    // () -> apply function handle: not a JDK-typed lambda here; use JDK update via IntUnaryOperator
+                    let a = b.call_extern("ext/jvm/stream-adapter(J)J", &[av[0]], Ty::I64);
+                    return Ok(Some(obj(b, owner, name, if cls == "AtomicInteger" { "(Ljava/util/function/IntUnaryOperator;)I" } else { "(Ljava/util/function/LongUnaryOperator;)J" }, &[recv, a], Ty::I64)));
+                }
+                _ => {}
+            }
+        }
+        "AtomicBoolean" => {
+            let owner = "java/util/concurrent/atomic/AtomicBoolean";
+            match name {
+                "get" if av.is_empty() => return Ok(Some(obj(b, owner, "get", "()Z", &[recv], Ty::Bool))),
+                "set" if av.len() == 1 => { obj(b, owner, "set", "(Z)V", &[recv, av[0]], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+                "getAndSet" if av.len() == 1 => return Ok(Some(obj(b, owner, "getAndSet", "(Z)Z", &[recv, av[0]], Ty::Bool))),
+                "compareAndSet" | "weakCompareAndSet" if av.len() == 2 => return Ok(Some(obj(b, owner, name, "(ZZ)Z", &[recv, av[0], av[1]], Ty::Bool))),
+                _ => {}
+            }
+        }
+        "AtomicReference" => {
+            let owner = "java/util/concurrent/atomic/AtomicReference";
+            match name {
+                "get" if av.is_empty() => { let raw = obj(b, owner, "get", "()Ljava/lang/Object;", &[recv], Ty::I64); return Ok(Some(b.call_extern("ext/jvm/unbox(J)J", &[raw], Ty::I64))); }
+                "set" if av.len() == 1 => { let v = boxed(b, &margs[0], av[0]); obj(b, owner, "set", "(Ljava/lang/Object;)V", &[recv, v], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+                "getAndSet" if av.len() == 1 => {
+                    let v = boxed(b, &margs[0], av[0]);
+                    let raw = obj(b, owner, "getAndSet", "(Ljava/lang/Object;)Ljava/lang/Object;", &[recv, v], Ty::I64);
+                    return Ok(Some(b.call_extern("ext/jvm/unbox(J)J", &[raw], Ty::I64)));
+                }
+                "compareAndSet" | "weakCompareAndSet" if av.len() == 2 => {
+                    let a = boxed(b, &margs[0], av[0]); let c = boxed(b, &margs[1], av[1]);
+                    return Ok(Some(obj(b, owner, name, "(Ljava/lang/Object;Ljava/lang/Object;)Z", &[recv, a, c], Ty::Bool)));
+                }
+                _ => {}
+            }
+        }
+        "CountDownLatch" => {
+            let owner = "java/util/concurrent/CountDownLatch";
+            match name {
+                "countDown" if av.is_empty() => { obj(b, owner, "countDown", "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+                "getCount" if av.is_empty() => return Ok(Some(obj(b, owner, "getCount", "()J", &[recv], Ty::I64))),
+                "await" if av.is_empty() => { obj(b, owner, "await", "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+                "await" if av.len() == 2 => return Ok(Some(obj(b, owner, "await", "(JLjava/util/concurrent/TimeUnit;)Z", &[recv, av[0], av[1]], Ty::Bool))),
+                _ => {}
+            }
+        }
+        "ConcurrentHashMap" => {
+            let owner = "java/util/concurrent/ConcurrentHashMap";
+            match name {
+                "put" if av.len() == 2 => {
+                    let k = boxed(b, &margs[0], av[0]); let v = boxed(b, &margs[1], av[1]);
+                    let raw = b.call_extern("ext/jvm/map-put(JJJ)J", &[recv, k, v], Ty::I64);
+                    return Ok(Some(b.call_extern("ext/jvm/unbox(J)J", &[raw], Ty::I64)));
+                }
+                "get" if av.len() == 1 => {
+                    let k = boxed(b, &margs[0], av[0]);
+                    let raw = obj(b, owner, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", &[recv, k], Ty::I64);
+                    return Ok(Some(b.call_extern("ext/jvm/unbox(J)J", &[raw], Ty::I64)));
+                }
+                "getOrDefault" if av.len() == 2 => {
+                    let k = boxed(b, &margs[0], av[0]); let d = boxed(b, &margs[1], av[1]);
+                    let raw = obj(b, owner, "getOrDefault", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", &[recv, k, d], Ty::I64);
+                    return Ok(Some(b.call_extern("ext/jvm/unbox(J)J", &[raw], Ty::I64)));
+                }
+                "putIfAbsent" if av.len() == 2 => {
+                    let k = boxed(b, &margs[0], av[0]); let v = boxed(b, &margs[1], av[1]);
+                    let raw = obj(b, owner, "putIfAbsent", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", &[recv, k, v], Ty::I64);
+                    return Ok(Some(b.call_extern("ext/jvm/unbox(J)J", &[raw], Ty::I64)));
+                }
+                "computeIfAbsent" if av.len() == 2 => {
+                    let k = boxed(b, &margs[0], av[0]);
+                    // pass the raw closure handle; the backend wraps it into a Function adapter
+                    let raw = b.call_extern("ext/jvm/map-compute(JJJ)J", &[recv, k, av[1]], Ty::I64);
+                    return Ok(Some(raw));
+                }
+                "containsKey" if av.len() == 1 => {
+                    let k = boxed(b, &margs[0], av[0]);
+                    return Ok(Some(obj(b, owner, "containsKey", "(Ljava/lang/Object;)Z", &[recv, k], Ty::Bool)));
+                }
+                "containsValue" if av.len() == 1 => {
+                    let v = boxed(b, &margs[0], av[0]);
+                    return Ok(Some(obj(b, owner, "containsValue", "(Ljava/lang/Object;)Z", &[recv, v], Ty::Bool)));
+                }
+                "remove" if av.len() == 1 => {
+                    let k = boxed(b, &margs[0], av[0]);
+                    let raw = obj(b, owner, "remove", "(Ljava/lang/Object;)Ljava/lang/Object;", &[recv, k], Ty::I64);
+                    return Ok(Some(b.call_extern("ext/jvm/unbox(J)J", &[raw], Ty::I64)));
+                }
+                "size" if av.is_empty() => return Ok(Some(obj(b, owner, "size", "()I", &[recv], Ty::I64))),
+                "isEmpty" if av.is_empty() => return Ok(Some(obj(b, owner, "isEmpty", "()Z", &[recv], Ty::Bool))),
+                "clear" if av.is_empty() => { obj(b, owner, "clear", "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+                "keySet" if av.is_empty() => {
+                    let raw = obj(b, owner, "keySet", "()Ljava/util/Set;", &[recv], Ty::Unit);
+                    return Ok(Some(b.call_extern("ext/jvm/list-from-obj(J)J", &[raw], Ty::Unit)));
+                }
+                "values" if av.is_empty() => {
+                    let raw = obj(b, owner, "values", "()Ljava/util/Collection;", &[recv], Ty::Unit);
+                    return Ok(Some(b.call_extern("ext/jvm/list-from-obj(J)J", &[raw], Ty::Unit)));
+                }
+                "toString" if av.is_empty() => return Ok(Some(obj(b, "java/lang/Object", "toString", "()Ljava/lang/String;", &[recv], Ty::Str))),
+                _ => {}
+            }
+        }
+        "CopyOnWriteArrayList" | "CopyOnWriteArraySet" | "ConcurrentLinkedQueue" | "LinkedBlockingQueue" | "ArrayBlockingQueue" | "ConcurrentLinkedDeque" => {
+            let owner = match cls {
+                "CopyOnWriteArrayList" => "java/util/concurrent/CopyOnWriteArrayList",
+                "CopyOnWriteArraySet" => "java/util/concurrent/CopyOnWriteArraySet",
+                "ConcurrentLinkedQueue" => "java/util/concurrent/ConcurrentLinkedQueue",
+                "LinkedBlockingQueue" => "java/util/concurrent/LinkedBlockingQueue",
+                "ArrayBlockingQueue" => "java/util/concurrent/ArrayBlockingQueue",
+                _ => "java/util/concurrent/ConcurrentLinkedDeque",
+            };
+            let is_q = matches!(cls, "ConcurrentLinkedQueue" | "LinkedBlockingQueue" | "ArrayBlockingQueue" | "ConcurrentLinkedDeque");
+            match name {
+                "add" | "offer" if av.len() == 1 => {
+                    let v = boxed(b, &margs[0], av[0]);
+                    let d = if is_q && cls != "ArrayBlockingQueue" { "(Ljava/lang/Object;)Z" } else { "(Ljava/lang/Object;)Z" };
+                    let r = obj(b, owner, if is_q { "offer" } else { "add" }, d, &[recv, v], Ty::Bool);
+                    return Ok(Some(if is_q { r } else { b.const_i64(0) }));
+                }
+                "put" if av.len() == 1 => {
+                    let v = boxed(b, &margs[0], av[0]);
+                    obj(b, owner, "put", "(Ljava/lang/Object;)V", &[recv, v], Ty::Unit);
+                    return Ok(Some(b.const_i64(0)));
+                }
+                "get" if av.len() == 1 => {
+                    let raw = b.call_extern("ext/jvm/list-get(JJ)J", &[recv, av[0]], Ty::I64);
+                    return Ok(Some(raw));
+                }
+                "set" if av.len() == 2 => {
+                    let raw = b.call_extern("ext/jvm/list-set(JJJ)J", &[recv, av[0], av[1]], Ty::I64);
+                    return Ok(Some(raw));
+                }
+                "add" if av.len() == 2 && cls == "CopyOnWriteArrayList" => {
+                    b.call_extern("ext/jvm/list-add-idx(JJJ)J", &[recv, av[0], av[1]], Ty::Unit);
+                    return Ok(Some(b.const_i64(0)));
+                }
+                "remove" if av.len() == 1 => {
+                    // Java overload: remove(int index) vs remove(Object) — choose by arg shape.
+                    let is_idx = matches!(margs.first(), Some(Expr::Int(_))) || matches!(margs.first(), Some(Expr::Var(v)) if em.int_vars.borrow().contains(v));
+                    if is_idx {
+                        let raw = b.call_extern("ext/jvm/list-remove-idx(JJ)J", &[recv, av[0]], Ty::I64);
+                        return Ok(Some(raw));
+                    }
+                    let v = boxed(b, &margs[0], av[0]);
+                    return Ok(Some(b.call_extern("ext/jvm/list-remove-obj(JJ)J", &[recv, v], Ty::Bool)));
+                }
+                "size" if av.is_empty() => return Ok(Some(obj(b, owner, "size", "()I", &[recv], Ty::I64))),
+                "isEmpty" if av.is_empty() => return Ok(Some(obj(b, owner, "isEmpty", "()Z", &[recv], Ty::Bool))),
+                "contains" if av.len() == 1 => {
+                    let v = boxed(b, &margs[0], av[0]);
+                    return Ok(Some(obj(b, owner, "contains", "(Ljava/lang/Object;)Z", &[recv, v], Ty::Bool)));
+                }
+                "clear" if av.is_empty() => { obj(b, owner, "clear", "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+                "peek" if av.is_empty() && is_q => {
+                    let raw = obj(b, owner, "peek", "()Ljava/lang/Object;", &[recv], Ty::I64);
+                    return Ok(Some(b.call_extern("ext/jvm/unbox(J)J", &[raw], Ty::I64)));
+                }
+                "poll" if av.is_empty() && is_q => {
+                    let raw = obj(b, owner, "poll", "()Ljava/lang/Object;", &[recv], Ty::I64);
+                    return Ok(Some(b.call_extern("ext/jvm/unbox(J)J", &[raw], Ty::I64)));
+                }
+                "take" if av.is_empty() && is_q => {
+                    let raw = obj(b, owner, "take", "()Ljava/lang/Object;", &[recv], Ty::I64);
+                    return Ok(Some(b.call_extern("ext/jvm/unbox(J)J", &[raw], Ty::I64)));
+                }
+                "toString" if av.is_empty() => return Ok(Some(obj(b, "java/lang/Object", "toString", "()Ljava/lang/String;", &[recv], Ty::Str))),
+                _ => {}
+            }
+        }
+        "ReentrantLock" => {
+            let owner = "java/util/concurrent/locks/ReentrantLock";
+            match name {
+                "lock" | "lockInterruptibly" if av.is_empty() => { obj(b, owner, "lock", "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+                "unlock" if av.is_empty() => { obj(b, owner, "unlock", "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+                "tryLock" if av.is_empty() => return Ok(Some(obj(b, owner, "tryLock", "()Z", &[recv], Ty::Bool))),
+                "isLocked" if av.is_empty() => return Ok(Some(obj(b, owner, "isLocked", "()Z", &[recv], Ty::Bool))),
+                "isHeldByCurrentThread" if av.is_empty() => return Ok(Some(obj(b, owner, "isHeldByCurrentThread", "()Z", &[recv], Ty::Bool))),
+                "getHoldCount" if av.is_empty() => return Ok(Some(obj(b, owner, "getHoldCount", "()I", &[recv], Ty::I64))),
+                _ => {}
+            }
+        }
+        "Semaphore" => {
+            let owner = "java/util/concurrent/Semaphore";
+            match name {
+                "acquire" if av.len() <= 1 => {
+                    if av.len() == 1 { obj(b, owner, "acquire", "(I)V", &[recv, av[0]], Ty::Unit); }
+                    else { obj(b, owner, "acquire", "()V", &[recv], Ty::Unit); }
+                    return Ok(Some(b.const_i64(0)));
+                }
+                "release" if av.len() <= 1 => {
+                    if av.len() == 1 { obj(b, owner, "release", "(I)V", &[recv, av[0]], Ty::Unit); }
+                    else { obj(b, owner, "release", "()V", &[recv], Ty::Unit); }
+                    return Ok(Some(b.const_i64(0)));
+                }
+                "tryAcquire" if av.is_empty() => return Ok(Some(obj(b, owner, "tryAcquire", "()Z", &[recv], Ty::Bool))),
+                "tryAcquire" if av.len() == 1 => return Ok(Some(obj(b, owner, "tryAcquire", "(I)Z", &[recv, av[0]], Ty::Bool))),
+                "availablePermits" if av.is_empty() => return Ok(Some(obj(b, owner, "availablePermits", "()I", &[recv], Ty::I64))),
+                _ => {}
+            }
+        }
+        "ThreadLocal" => {
+            let owner = "java/lang/ThreadLocal";
+            match name {
+                "get" if av.is_empty() => {
+                    let raw = obj(b, owner, "get", "()Ljava/lang/Object;", &[recv], Ty::I64);
+                    return Ok(Some(b.call_extern("ext/jvm/unbox(J)J", &[raw], Ty::I64)));
+                }
+                "set" if av.len() == 1 => {
+                    let v = boxed(b, &margs[0], av[0]);
+                    obj(b, owner, "set", "(Ljava/lang/Object;)V", &[recv, v], Ty::Unit);
+                    return Ok(Some(b.const_i64(0)));
+                }
+                "remove" if av.is_empty() => { obj(b, owner, "remove", "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    let _ = static_t;
+    Ok(None)
+}
+
 fn emit_host_jvm_static(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Expr]) -> Result<Option<u32>, String> {
     use easy_lang_ir::Ty;
     let q = name.rsplit('.').next().unwrap_or(name);
@@ -4214,6 +4518,11 @@ fn emit_host_jvm_static(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Exp
         }
         ("Comparator", "reverseOrder") if args.is_empty() => {
             return Ok(Some(b.call_extern(&jvm_sym_type("java/util/Collections", "reverseOrder", "()Ljava/util/Comparator;"), &[], Ty::I64)));
+        }
+        ("ThreadLocal", "withInitial") if args.len() == 1 => {
+            let lam = emit_expr(em, b, &args[0])?;
+            let a = b.call_extern("ext/jvm/stream-adapter(J)J", &[lam], Ty::I64);
+            return Ok(Some(b.call_extern(&jvm_sym_type("java/lang/ThreadLocal", "withInitial", "(Ljava/util/function/Supplier;)Ljava/lang/ThreadLocal;"), &[a], Ty::I64)));
         }
         ("Comparator", "naturalOrder") if args.is_empty() => {
             return Ok(None);
@@ -4432,6 +4741,10 @@ fn emit_host_jvm_method(
         }
         _ => None,
     };
+    // java.util.concurrent / atomic / lock / thread-local classes.
+    if let Some(ccls) = jamo_conc_class_of(em, recv_expr) {
+        if let Some(v) = jamo_conc_method(em, b, ccls, name, recv, av, margs)? { return Ok(Some(v)); }
+    }
     // java.util.stream Stream/IntStream pipelines (checked before collection methods).
     if let Some(scls) = jamo_stream_class_of(em, recv_expr) {
         if let Some(v) = emit_host_jvm_stream_method(em, b, scls, name, recv, av, margs)? { return Ok(Some(v)); }
@@ -11216,6 +11529,47 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 if matches!(tyname, "ArrayList" | "LinkedList") {
                     return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[]));
                 }
+                // java.util.concurrent / atomic / lock / thread-local constructors -> real JDK objects.
+                if em.host_jvm {
+                    let conc_owner: Option<&str> = match tyname {
+                        "AtomicInteger" => Some("java/util/concurrent/atomic/AtomicInteger"),
+                        "AtomicLong" => Some("java/util/concurrent/atomic/AtomicLong"),
+                        "AtomicBoolean" => Some("java/util/concurrent/atomic/AtomicBoolean"),
+                        "AtomicReference" => Some("java/util/concurrent/atomic/AtomicReference"),
+                        "CountDownLatch" => Some("java/util/concurrent/CountDownLatch"),
+                        "ConcurrentHashMap" => Some("java/util/concurrent/ConcurrentHashMap"),
+                        "CopyOnWriteArrayList" => Some("java/util/concurrent/CopyOnWriteArrayList"),
+                        "CopyOnWriteArraySet" => Some("java/util/concurrent/CopyOnWriteArraySet"),
+                        "ConcurrentLinkedQueue" => Some("java/util/concurrent/ConcurrentLinkedQueue"),
+                        "LinkedBlockingQueue" => Some("java/util/concurrent/LinkedBlockingQueue"),
+                        "ArrayBlockingQueue" => Some("java/util/concurrent/ArrayBlockingQueue"),
+                        "ConcurrentLinkedDeque" => Some("java/util/concurrent/ConcurrentLinkedDeque"),
+                        "ReentrantLock" => Some("java/util/concurrent/locks/ReentrantLock"),
+                        "Semaphore" => Some("java/util/concurrent/Semaphore"),
+                        "ThreadLocal" => Some("java/lang/ThreadLocal"),
+                        _ => None,
+                    };
+                    if let Some(owner) = conc_owner {
+                        let mut cargs = Vec::new();
+                        for a in args { cargs.push(emit_expr(em, b, a)?); }
+                        let desc = match (tyname, args.len()) {
+                            ("AtomicInteger", 1) => "(I)V",
+                            ("AtomicLong", 1) => "(J)V",
+                            ("AtomicBoolean", 1) => "(Z)V",
+                            ("AtomicReference", 1) => "(Ljava/lang/Object;)V",
+                            ("CountDownLatch", 1) => "(I)V",
+                            ("LinkedBlockingQueue", 1) | ("ArrayBlockingQueue", 1) => "(I)V",
+                            ("Semaphore", 1) => "(I)V",
+                            (_, 0) => "()V",
+                            _ => "()V",
+                        };
+                        let vals: Vec<u32> = if matches!(desc, "(Ljava/lang/Object;)V") {
+                            cargs.iter().enumerate().map(|(k, &v)| jvm_box_arg(em, b, &args[k], v)).collect()
+                        } else { cargs };
+                        let sym = jvm_sym_new(owner, desc);
+                        return Ok(b.call_extern(&sym, &vals, Ty::Unit));
+                    }
+                }
                 if em.host_clr {
                     if matches!(tyname, "StringBuilder" | "StringBuffer") {
                         let sym = clr_sym_new(CLR_SB, "()void");
@@ -12144,10 +12498,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                             // contents (`[1, 2]` / `{a=1, b=2}`), not an internal handle.
                             let is_jdk_set = matches!(arg_e, Expr::Var(vn) if matches!(em.var_types.borrow().get(vn).map(|c| c.rsplit('/').next().unwrap_or(c).to_string()).as_deref(), Some("HashSet" | "LinkedHashSet" | "TreeSet" | "Set")))
                                 || matches!(arg_e, Expr::Call(n, _) if matches!(n.as_str(), "__new_HashSet" | "__new_LinkedHashSet" | "__new_TreeSet"));
-                            let stream_scalar = jamo_stream_terminal_scalar(em, arg_e);
+                            let stream_scalar = jamo_stream_terminal_scalar(em, arg_e) || jamo_conc_call(em, arg_e);
                             if !stream_scalar {
                                 match recv_kind_of(em, arg_e) {
-                                    RecvKind::List if is_jdk_set => { v = b.call_extern(&jvm_sym_obj("java/lang/Object", "toString", "()Ljava/lang/String;"), &[v], Ty::Str); }
+                                    RecvKind::List if is_jdk_set || jamo_conc_expr(em, arg_e) => { v = b.call_extern(&jvm_sym_obj("java/lang/Object", "toString", "()Ljava/lang/String;"), &[v], Ty::Str); }
                                     RecvKind::List => { v = b.call_extern("ext/jvm/list-to-str(J)J", &[v], Ty::Str); }
                                     RecvKind::Dict => { v = b.call_extern(&jvm_sym_obj("java/lang/Object", "toString", "()Ljava/lang/String;"), &[v], Ty::Str); }
                                     _ => {}
@@ -13563,6 +13917,15 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         if matches!(&**a, Expr::Call(n, _) if n == "File" || n == "Directory" || n == "Directory.systemTemp.createTempSync" || n == "Directory.systemTemp.createTemp") {
                             return Ok(emit_expr(em, b, a)?);
                         }
+                    }
+                }
+            }
+            // Java `TimeUnit.MILLISECONDS` / `ThreadLocal` etc. static-field reads.
+            if em.host_jvm {
+                if let Expr::Var(base) = &**a {
+                    if base == "TimeUnit" {
+                        let sym = alloc::format!("ext/jvm/static-field/java/util/concurrent/TimeUnit/{}|Ljava/util/concurrent/TimeUnit;", fname);
+                        return Ok(b.call_extern(&sym, &[], Ty::I64));
                     }
                 }
             }
