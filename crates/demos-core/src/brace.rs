@@ -180,6 +180,19 @@ fn tokenize_with(src: &str, interp: bool) -> Result<Vec<Tk>, String> {
             let mut real = false;
             if i < b.len() && b[i] == b'.' && i + 1 < b.len() && b[i + 1].is_ascii_digit() { real = true; i += 1; while i < b.len() && b[i].is_ascii_digit() { i += 1; } }
             let txt = core::str::from_utf8(&b[s..i]).map_err(|_| "utf8")?;
+            // Java/C# numeric suffixes: long `L`/`l`, float `f`/`F`, double `d`/`D`.
+            if i < b.len() && matches!(b[i], b'L' | b'l' | b'f' | b'F' | b'd' | b'D') && !real {
+                if matches!(b[i], b'f' | b'F' | b'd' | b'D') {
+                    let txt2 = alloc::format!("{}.0", txt);
+                    i += 1;
+                    out.push(Tk::Str(alloc::format!("#f{}", txt2)));
+                    continue;
+                }
+                let t = alloc::format!("{}", txt.parse::<i64>().map_err(|_| "int")?);
+                i += 1;
+                out.push(Tk::Num(t.parse::<i64>().map_err(|_| "int")?));
+                continue;
+            }
             if real { out.push(Tk::Str(alloc::format!("#f{}", txt))); } else { out.push(Tk::Num(txt.parse::<i64>().map_err(|_| "int")?)); }
             continue;
         }
@@ -2426,13 +2439,16 @@ impl P {
                     }
                     let full_ty = if self.syn.dart { Some(alloc::format!("{}<{}>", base_ty, inner)) } else { None };
                     self.i = k + 2;
-                    let init = if self.at_op("=") { self.i += 1; self.expr()? } else {
+                    let mut init = if self.at_op("=") { self.i += 1; self.expr()? } else {
                         if matches!(base_ty.as_str(), "List" | "Set" | "Iterable") {
                             Expr::Call(String::from("__typed_list"), alloc::vec![Expr::Str(inner.clone()), Expr::List(Vec::new())])
                         } else if base_ty == "Map" {
                             Expr::Call(String::from("__typed_map"), alloc::vec![Expr::Str(inner.clone()), Expr::List(Vec::new())])
                         } else { Expr::List(Vec::new()) }
                     };
+                    if self.syn.host_jvm && matches!(base_ty.as_str(), "List" | "Set" | "Map" | "Collection" | "ArrayList" | "HashSet" | "HashMap" | "LinkedList") {
+                        init = Expr::Call(String::from("__jvm_typed"), alloc::vec![Expr::Str(alloc::format!("{}<{}>", base_ty, inner)), init]);
+                    }
                     self.end_stmt()?;
                     let e = match full_ty { Some(ty) => Expr::Call(String::from("__as_type"), alloc::vec![Expr::Str(ty), init]), None => init };
                     return Ok(Stmt::Let(varname, None, e));
@@ -2467,7 +2483,7 @@ impl P {
                 }
                 let full_ty = if self.syn.dart { Some(alloc::format!("{}<{}>", base_ty, inner)) } else { None };
                 self.i = j + 2; // past '>' and name
-                let init = if self.at_op("=") {
+                let mut init = if self.at_op("=") {
                     self.i += 1;
                     self.expr()?
                 } else if matches!(base_ty.as_str(), "List" | "Set" | "Iterable") {
@@ -2477,6 +2493,12 @@ impl P {
                 } else {
                     Expr::Call(alloc::format!("__new_{}<{}>", base_ty, inner), Vec::new())
                 };
+                // Java/JVM-hosted languages: remember the declared `List<String>`/`Map<K,V>` type
+                // so method dispatch on the Java library object picks the JDK owner (a JDK-returned
+                // `java.util.List` from `Files.readAllLines` is a host object, not an internal list).
+                if self.syn.host_jvm && matches!(base_ty.as_str(), "List" | "Set" | "Map" | "Collection" | "ArrayList" | "HashSet" | "HashMap") {
+                    init = Expr::Call(String::from("__jvm_typed"), alloc::vec![Expr::Str(alloc::format!("{}<{}>", base_ty, inner)), init]);
+                }
                 self.end_stmt()?;
                 let e = match full_ty { Some(ty) => Expr::Call(String::from("__as_type"), alloc::vec![Expr::Str(ty), init]), None => init };
                 return Ok(Stmt::Let(varname, None, e));
@@ -3889,6 +3911,7 @@ impl P {
                             || recv_path.starts_with("Process.") || recv_path.starts_with("Isolate."))) || matches!(recv_path.as_str(), "Math" | "System.Math" | "Integer" | "Long" | "Int32" | "Console" | "String"
                         | "Arrays" | "Collections" | "Objects" | "Character" | "Boolean" | "Double" | "Float" | "Short" | "Byte" | "System"
                         | "Optional" | "HashSet" | "LinkedHashSet" | "TreeSet" | "ArrayDeque" | "Deque" | "BigInteger"
+                        | "LocalDate" | "LocalTime" | "LocalDateTime" | "Instant" | "Duration" | "Period" | "DateTimeFormatter" | "DayOfWeek" | "Month" | "Paths" | "Path" | "Files"
                         | "int" | "long" | "double" | "float" | "bool" | "string" | "char" | "decimal"
                         | "JSON" | "Object" | "Array" | "Number" | "Date" | "RegExp" | "Promise" | "Task" | "Thread");
                     e = if is_lib {

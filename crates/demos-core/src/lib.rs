@@ -233,7 +233,9 @@ pub enum RecvKind { Str, List, Dict, StrBuilder, Unknown }
 /// Classic library class names whose static calls (`Math.max`, `String.format`, `Arrays.sort`,
 /// `Integer.parseInt`, ...) are dispatched by class path rather than by receiver value.
 fn is_lib_class(n: &str) -> bool {
-    matches!(n, "Math" | "String" | "Arrays" | "Collections" | "Objects" | "Character" | "Boolean"
+    matches!(n, "LocalDate" | "LocalTime" | "LocalDateTime" | "Instant" | "Duration" | "Period"
+        | "DateTimeFormatter" | "DayOfWeek" | "Month" | "ZoneId" | "ZoneOffset" | "Paths" | "Path" | "Files" | "Collectors" | "Stream" | "IntStream")
+        || matches!(n, "Math" | "String" | "Arrays" | "Collections" | "Objects" | "Character" | "Boolean"
         | "Optional" | "HashSet" | "LinkedHashSet" | "TreeSet" | "ArrayDeque" | "Deque" | "BigInteger"
         | "Integer" | "Long" | "Int32" | "Console" | "Double" | "Float" | "Short" | "Byte" | "System"
         | "int" | "long" | "double" | "float" | "bool" | "string" | "char" | "decimal"
@@ -3089,6 +3091,27 @@ fn dart_builtin_ctor(n: &str) -> Option<&'static str> {
 }
 
 fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
+    if let Expr::Call(n, a) = rhs {
+        if n == "__jvm_typed" && a.len() == 2 {
+            // JDK-returned collections (e.g. `Files.readAllLines`) are host objects of their own
+            // kind; everything else keeps its declared Java type.
+            if let Expr::Call(inner, _) = &a[1] {
+                if let Some(c) = jamo_time_factory_class(inner) { em.var_types.borrow_mut().insert(var.to_string(), String::from(c)); return; }
+            }
+            if let Expr::Str(t) = &a[0] {
+                let base = t.split('<').next().unwrap_or(t).to_string();
+                // `List`/`Set`/`Map` declarations keep the interface name so container method
+                // dispatch selects the builtin/List kind; JDK-returned hosts keep their own class.
+                let simple = match base.as_str() {
+                    "List" | "ArrayList" | "LinkedList" | "Set" | "HashSet" | "Map" | "HashMap" | "Collection" => base.clone(),
+                    other => alloc::format!("java/util/{}", other),
+                };
+                em.var_types.borrow_mut().insert(var.to_string(), simple);
+            }
+            record_var_class(em, var, &a[1]);
+            return;
+        }
+    }
     if em.dart {
         if let Expr::Method(_, m, _) = rhs {
             if m == "copySync" || m == "copy" || m == "createSync" || m == "create" {
@@ -3110,6 +3133,32 @@ fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
         }
         // Java static factories whose result has a known JDK class (`Optional.of(...)`,
         // `Collections.emptyList()`, `Arrays.asList(...)`).
+        // java.time / java.nio.file instance-method results (`d.plusDays(1)` still a LocalDate).
+        if !em.var_types.borrow().contains_key(var) {
+            if let Expr::Method(r, m, _) = rhs {
+                if let Some(rc) = jamo_time_class_of(em, r) {
+                    if let Some(res) = jamo_time_method_result(&rc, m) {
+                        em.var_types.borrow_mut().insert(var.to_string(), String::from(res));
+                        return;
+                    }
+                }
+            }
+        }
+        // java.time / java.nio.file static factories have a known result class.
+        let time_cls: Option<&str> = match name.as_str() {
+            "LocalDate.of" | "LocalDate.parse" | "LocalDate.ofEpochDay" => Some("LocalDate"),
+            "LocalTime.of" | "LocalTime.parse" => Some("LocalTime"),
+            "LocalDateTime.of" | "LocalDateTime.parse" => Some("LocalDateTime"),
+            "Instant.ofEpochSecond" | "Instant.ofEpochMilli" | "Instant.parse" | "Instant.now" => Some("Instant"),
+            "Duration.ofSeconds" | "Duration.ofMillis" | "Duration.ofNanos" | "Duration.ofMinutes" | "Duration.ofHours" | "Duration.ofDays" | "Duration.parse" | "Duration.between" => Some("Duration"),
+            "Period.of" | "Period.ofDays" | "Period.ofWeeks" | "Period.ofMonths" | "Period.ofYears" | "Period.parse" => Some("Period"),
+            "DateTimeFormatter.ofPattern" => Some("DateTimeFormatter"),
+            "DayOfWeek.of" => Some("DayOfWeek"),
+            "Month.of" => Some("Month"),
+            "Paths.get" | "Path.of" => Some("Path"),
+            _ => None,
+        };
+        if let Some(c) = time_cls { em.var_types.borrow_mut().insert(var.to_string(), String::from(c)); return; }
         match name.as_str() {
             "Optional.of" | "Optional.ofNullable" | "Optional.empty" => { em.var_types.borrow_mut().insert(var.to_string(), String::from("Optional")); return; }
             "Arrays.asList" | "List.of" | "Collections.emptyList" | "Collections.singletonList" => { em.var_types.borrow_mut().insert(var.to_string(), String::from("java/util/ArrayList")); return; }
@@ -3454,6 +3503,368 @@ fn emit_host_clr_method(
 /// Hosted-JVM static JDK calls (`Class.method(args)`) for jamo. Emits real `ext/jvm/...`
 /// `type-method` calls (Objects/Character/Integer/Long/Math/String/Optional) so the JVM
 /// backend links against the actual JDK; the interpreter models the same calls.
+/// `java.time` / `java.nio.file` helper: simple JDK class name from a tracked type name.
+fn jamo_time_simple(c: &str) -> Option<&'static str> {
+    Some(match c.trim_end_matches("<>") {
+        "LocalDate" => "LocalDate", "LocalTime" => "LocalTime", "LocalDateTime" => "LocalDateTime",
+        "Instant" => "Instant", "Duration" => "Duration", "Period" => "Period",
+        "DateTimeFormatter" => "DateTimeFormatter", "DayOfWeek" => "DayOfWeek", "Month" => "Month",
+        "Path" => "Path", "ZoneId" | "ZoneOffset" => "ZoneId", "LocalDate>" => "LocalDate",
+        _ => return None,
+    })
+}
+
+/// Static factory -> result class for `java.time` / `java.nio.file` calls.
+fn jamo_time_factory_class(n: &str) -> Option<&'static str> {
+    Some(match n {
+        "LocalDate.of" | "LocalDate.parse" | "LocalDate.ofEpochDay" | "LocalDate.now" => "LocalDate",
+        "LocalTime.of" | "LocalTime.parse" | "LocalTime.now" => "LocalTime",
+        "LocalDateTime.of" | "LocalDateTime.parse" | "LocalDateTime.now" => "LocalDateTime",
+        "Instant.ofEpochSecond" | "Instant.ofEpochMilli" | "Instant.parse" | "Instant.now" => "Instant",
+        "Duration.ofSeconds" | "Duration.ofMillis" | "Duration.ofNanos" | "Duration.ofMinutes" | "Duration.ofHours" | "Duration.ofDays" | "Duration.parse" | "Duration.between" | "Duration.ZERO" => "Duration",
+        "Period.of" | "Period.ofDays" | "Period.ofWeeks" | "Period.ofMonths" | "Period.ofYears" | "Period.parse" | "Period.ZERO" => "Period",
+        "DateTimeFormatter.ofPattern" => "DateTimeFormatter",
+        "DayOfWeek.of" => "DayOfWeek", "Month.of" => "Month",
+        "Paths.get" | "Path.of" | "Files.writeString" | "Files.createDirectories" | "Files.createDirectory" | "Files.createFile" | "Files.createTempFile" | "Files.createTempDirectory" => "Path",
+        "Files.readAllLines" => "__JavaList",
+        _ => return None,
+    })
+}
+
+/// Result class of an instance method on a `java.time` value (for chained dispatch).
+fn jamo_time_method_result(cls: &str, m: &str) -> Option<&'static str> {
+    Some(match cls {
+        "LocalDate" => match m {
+            "plusDays" | "minusDays" | "plusWeeks" | "minusWeeks" | "plusMonths" | "minusMonths" | "plusYears" | "minusYears" | "plus" | "minus" | "withDayOfMonth" | "withYear" | "withMonth" | "with" => "LocalDate",
+            "getDayOfWeek" => "DayOfWeek", "getMonth" => "Month",
+            "atStartOfDay" | "atTime" => "LocalDateTime",
+            _ => return None,
+        },
+        "LocalDateTime" => match m {
+            "plusDays" | "minusDays" | "plusWeeks" | "minusWeeks" | "plusMonths" | "minusMonths" | "plusYears" | "minusYears" | "plusHours" | "minusHours" | "plusMinutes" | "minusMinutes" | "plusSeconds" | "minusSeconds" | "plusNanos" | "minusNanos" | "plus" | "minus" | "with*" => "LocalDateTime",
+            "toLocalDate" => "LocalDate", "toLocalTime" => "LocalTime",
+            _ => return None,
+        },
+        "LocalTime" => match m {
+            "plusHours" | "minusHours" | "plusMinutes" | "minusMinutes" | "plusSeconds" | "minusSeconds" | "plusNanos" | "minusNanos" | "plus" | "minus" => "LocalTime",
+            _ => return None,
+        },
+        "Instant" => match m {
+            "plusSeconds" | "minusSeconds" | "plusMillis" | "minusMillis" | "plusNanos" | "minusNanos" | "plus" | "minus" => "Instant",
+            _ => return None,
+        },
+        "Duration" => match m {
+            "plus" | "minus" | "plusSeconds" | "plusMillis" | "plusNanos" | "plusMinutes" | "plusHours" | "plusDays" | "minusSeconds" | "multipliedBy" | "dividedBy" | "negated" | "abs" | "withSeconds" | "withNanos" => "Duration",
+            _ => return None,
+        },
+        "Period" => match m {
+            "plus" | "minus" | "negated" | "multipliedBy" | "withYears" | "withMonths" | "withDays" | "normalized" => "Period",
+            _ => return None,
+        },
+        "DayOfWeek" | "Month" => match m { "plus" | "minus" => if cls == "DayOfWeek" { "DayOfWeek" } else { "Month" }, _ => return None },
+        "Path" => match m { "resolve" | "getParent" | "getFileName" | "normalize" | "toAbsolutePath" | "toRealPath" => "Path", _ => return None },
+        _ => return None,
+    })
+}
+
+/// Static `java.time` / `java.nio.file` class of a receiver expression.
+fn jamo_time_class_of(em: &Emitter, e: &Expr) -> Option<String> {
+    match e {
+        Expr::Var(v) => {
+            let c = em.var_types.borrow().get(v).cloned()?;
+            let simple = c.rsplit('.').next().unwrap_or(&c).trim_end_matches("<>").to_string();
+            jamo_time_simple(&simple).map(|x| String::from(x))
+        }
+        Expr::Call(n, _) => jamo_time_factory_class(n).map(String::from),
+        Expr::Method(r, m, _) if m == "getDayOfWeek" || m == "getMonth" || m == "toLocalDate" || m == "toLocalTime" || m == "atStartOfDay" || m == "atTime" || m == "resolve" || m == "getParent" || m == "getFileName" || m == "plus" || m == "minus" || m == "negated" || m == "abs" || m == "multipliedBy" || m == "dividedBy" || m == "plusDays" || m == "minusDays" || m == "plusHours" || m == "minusHours" || m == "plusMinutes" || m == "minusMinutes" || m == "plusSeconds" || m == "minusSeconds" => {
+            let rc = jamo_time_class_of(em, r)?;
+            jamo_time_method_result(&rc, m).map(String::from)
+        }
+        _ => None,
+    }
+}
+
+/// Emit a real `ext/jvm` call for `java.time` static factories (`LocalDate.of`, `Duration.parse`,
+/// `Instant.ofEpochSecond`, `Paths.get`, `Files.readString`, ...).
+fn jamo_time_static(em: &Emitter, b: &mut FnBuilder, cls: &str, q: &str, args: &[Expr]) -> Result<Option<u32>, String> {
+    use easy_lang_ir::Ty;
+    let _ = em;
+    let arg = |b: &mut FnBuilder, a: &Expr| -> Result<u32, String> { emit_expr(em, b, a) };
+    let call_static = |b: &mut FnBuilder, owner: &str, m: &str, desc: &str, vals: &[u32], ty: Ty| -> u32 {
+        b.call_extern(&jvm_sym_type(owner, m, desc), vals, ty)
+    };
+    let args_all = |b: &mut FnBuilder| -> Result<Vec<u32>, String> {
+        let mut v = Vec::new();
+        for a in args { v.push(emit_expr(em, b, a)?); }
+        Ok(v)
+    };
+    match (cls, q) {
+        ("LocalDate", "of") if args.len() == 3 => {
+            let v = args_all(b)?;
+            return Ok(Some(call_static(b, "java/time/LocalDate", "of", "(III)Ljava/time/LocalDate;", &v, Ty::I64)));
+        }
+        ("LocalDate", "parse") if args.len() == 1 => {
+            let v = args_all(b)?;
+            return Ok(Some(call_static(b, "java/time/LocalDate", "parse", "(Ljava/lang/CharSequence;)Ljava/time/LocalDate;", &v, Ty::I64)));
+        }
+        ("LocalDate", "ofEpochDay") if args.len() == 1 => {
+            let v = args_all(b)?;
+            return Ok(Some(call_static(b, "java/time/LocalDate", "ofEpochDay", "(J)Ljava/time/LocalDate;", &v, Ty::I64)));
+        }
+        ("LocalTime", "of") if args.len() == 2 || args.len() == 3 || args.len() == 4 => {
+            let v = args_all(b)?;
+            let desc = match args.len() { 2 => "(II)Ljava/time/LocalTime;", 3 => "(III)Ljava/time/LocalTime;", _ => "(IIII)Ljava/time/LocalTime;" };
+            return Ok(Some(call_static(b, "java/time/LocalTime", "of", desc, &v, Ty::I64)));
+        }
+        ("LocalTime", "parse") if args.len() == 1 => {
+            let v = args_all(b)?;
+            return Ok(Some(call_static(b, "java/time/LocalTime", "parse", "(Ljava/lang/CharSequence;)Ljava/time/LocalTime;", &v, Ty::I64)));
+        }
+        ("LocalDateTime", "of") if args.len() >= 5 && args.len() <= 7 => {
+            let v = args_all(b)?;
+            let desc = match args.len() { 5 => "(IIIII)Ljava/time/LocalDateTime;", 6 => "(IIIIII)Ljava/time/LocalDateTime;", _ => "(IIIIIII)Ljava/time/LocalDateTime;" };
+            return Ok(Some(call_static(b, "java/time/LocalDateTime", "of", desc, &v, Ty::I64)));
+        }
+        ("LocalDateTime", "parse") if args.len() == 1 => {
+            let v = args_all(b)?;
+            return Ok(Some(call_static(b, "java/time/LocalDateTime", "parse", "(Ljava/lang/CharSequence;)Ljava/time/LocalDateTime;", &v, Ty::I64)));
+        }
+        ("Instant", "ofEpochSecond") if args.len() == 1 || args.len() == 2 => {
+            let v = args_all(b)?;
+            let desc = if args.len() == 1 { "(J)Ljava/time/Instant;" } else { "(JJ)Ljava/time/Instant;" };
+            return Ok(Some(call_static(b, "java/time/Instant", "ofEpochSecond", desc, &v, Ty::I64)));
+        }
+        ("Instant", "ofEpochMilli") if args.len() == 1 => {
+            let v = args_all(b)?;
+            return Ok(Some(call_static(b, "java/time/Instant", "ofEpochMilli", "(J)Ljava/time/Instant;", &v, Ty::I64)));
+        }
+        ("Instant", "parse") if args.len() == 1 => {
+            let v = args_all(b)?;
+            return Ok(Some(call_static(b, "java/time/Instant", "parse", "(Ljava/lang/CharSequence;)Ljava/time/Instant;", &v, Ty::I64)));
+        }
+        ("Duration", m) if matches!(m, "ofSeconds" | "ofMillis" | "ofNanos" | "ofMinutes" | "ofHours" | "ofDays") => {
+            let v = args_all(b)?;
+            let desc = if m == "ofSeconds" && args.len() == 2 { "(JJ)Ljava/time/Duration;" } else { "(J)Ljava/time/Duration;" };
+            return Ok(Some(call_static(b, "java/time/Duration", m, desc, &v, Ty::I64)));
+        }
+        ("Duration", "parse") if args.len() == 1 => {
+            let v = args_all(b)?;
+            return Ok(Some(call_static(b, "java/time/Duration", "parse", "(Ljava/lang/CharSequence;)Ljava/time/Duration;", &v, Ty::I64)));
+        }
+        ("Duration", "between") if args.len() == 2 => {
+            let v = args_all(b)?;
+            return Ok(Some(call_static(b, "java/time/Duration", "between", "(Ljava/time/temporal/Temporal;Ljava/time/temporal/Temporal;)Ljava/time/Duration;", &v, Ty::I64)));
+        }
+        ("Period", "of") if args.len() == 3 => {
+            let v = args_all(b)?;
+            return Ok(Some(call_static(b, "java/time/Period", "of", "(III)Ljava/time/Period;", &v, Ty::I64)));
+        }
+        ("Period", m) if matches!(m, "ofDays" | "ofWeeks" | "ofMonths" | "ofYears") && args.len() == 1 => {
+            let v = args_all(b)?;
+            return Ok(Some(call_static(b, "java/time/Period", m, "(I)Ljava/time/Period;", &v, Ty::I64)));
+        }
+        ("Period", "parse") if args.len() == 1 => {
+            let v = args_all(b)?;
+            return Ok(Some(call_static(b, "java/time/Period", "parse", "(Ljava/lang/CharSequence;)Ljava/time/Period;", &v, Ty::I64)));
+        }
+        ("DayOfWeek", "of") if args.len() == 1 => {
+            let v = args_all(b)?;
+            return Ok(Some(call_static(b, "java/time/DayOfWeek", "of", "(I)Ljava/time/DayOfWeek;", &v, Ty::I64)));
+        }
+        ("Month", "of") if args.len() == 1 => {
+            let v = args_all(b)?;
+            return Ok(Some(call_static(b, "java/time/Month", "of", "(I)Ljava/time/Month;", &v, Ty::I64)));
+        }
+        ("DateTimeFormatter", "ofPattern") if args.len() == 1 => {
+            let v = args_all(b)?;
+            return Ok(Some(call_static(b, "java/time/format/DateTimeFormatter", "ofPattern", "(Ljava/lang/String;)Ljava/time/format/DateTimeFormatter;", &v, Ty::I64)));
+        }
+        ("Paths", "get") if !args.is_empty() => {
+            let v = args_all(b)?;
+            return Ok(Some(call_static(b, "java/nio/file/Paths", "get", "(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;", &v, Ty::I64)));
+        }
+        ("Path", "of") if !args.is_empty() => {
+            let v = args_all(b)?;
+            return Ok(Some(call_static(b, "java/nio/file/Path", "of", "(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;", &v, Ty::I64)));
+        }
+        ("Files", "exists") if args.len() == 1 => {
+            let v = args_all(b)?;
+            return Ok(Some(call_static(b, "java/nio/file/Files", "exists", "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z", &v, Ty::Bool)));
+        }
+        ("Files", "readString") if args.len() == 1 => {
+            let v = args_all(b)?;
+            return Ok(Some(call_static(b, "java/nio/file/Files", "readString", "(Ljava/nio/file/Path;)Ljava/lang/String;", &v, Ty::Str)));
+        }
+        ("Files", "writeString") if args.len() >= 2 => {
+            let v = args_all(b)?;
+            // Second argument is CharSequence: box as string.
+            let mut vals = alloc::vec![v[0]];
+            vals.push(b.call_extern("ext/jvm/box-str(J)J", &[v[1]], Ty::I64));
+            return Ok(Some(call_static(b, "java/nio/file/Files", "writeString", "(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;", &vals, Ty::I64)));
+        }
+        ("Files", "readAllLines") if args.len() == 1 => {
+            let v = args_all(b)?;
+            return Ok(Some(call_static(b, "java/nio/file/Files", "readAllLines", "(Ljava/nio/file/Path;)Ljava/util/List;", &v, Ty::I64)));
+        }
+        ("Files", "createDirectories") | ("Files", "createDirectory") | ("Files", "createFile") if args.len() == 1 => {
+            let v = args_all(b)?;
+            return Ok(Some(call_static(b, "java/nio/file/Files", q, "(Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;", &v, Ty::I64)));
+        }
+        ("Files", "delete") if args.len() == 1 => {
+            let v = args_all(b)?;
+            return Ok(Some(call_static(b, "java/nio/file/Files", "delete", "(Ljava/nio/file/Path;)V", &v, Ty::Unit)));
+        }
+        ("Files", "deleteIfExists") if args.len() == 1 => {
+            let v = args_all(b)?;
+            return Ok(Some(call_static(b, "java/nio/file/Files", "deleteIfExists", "(Ljava/nio/file/Path;)Z", &v, Ty::Bool)));
+        }
+        _ => {}
+    }
+    Ok(None)
+}
+
+/// Emit a real `ext/jvm` call for an instance method on a `java.time` / `java.nio.file` value.
+fn jamo_time_method(em: &Emitter, b: &mut FnBuilder, cls: &str, mname: &str, recv: u32, av: &[u32], margs: &[Expr]) -> Result<Option<u32>, String> {
+    use easy_lang_ir::Ty;
+    let obj_call = |b: &mut FnBuilder, owner: &str, m: &str, desc: &str, rest: &[u32], ty: Ty| -> u32 {
+        let mut vals = alloc::vec![recv];
+        vals.extend_from_slice(rest);
+        b.call_extern(&jvm_sym_obj(owner, m, desc), &vals, ty)
+    };
+    let iface_call = |b: &mut FnBuilder, owner: &str, m: &str, desc: &str, rest: &[u32], ty: Ty| -> u32 {
+        let mut vals = alloc::vec![recv];
+        vals.extend_from_slice(rest);
+        b.call_extern(&jvm_sym_iface(owner, m, desc), &vals, ty)
+    };
+    // Wrap extra args that are JDK objects (Period/Duration/Instant/Temporal) as object handles.
+    let boxed_args = |_b: &mut FnBuilder| -> Vec<u32> { av.to_vec() };
+    match cls {
+        "LocalDate" => match mname {
+            "plusDays" | "minusDays" | "plusWeeks" | "minusWeeks" | "plusMonths" | "minusMonths" | "plusYears" | "minusYears" if av.len() == 1 =>
+                return Ok(Some(obj_call(b, "java/time/LocalDate", mname, "(J)Ljava/time/LocalDate;", &av[..1], Ty::I64))),
+            "plus" | "minus" if av.len() == 1 =>
+                return Ok(Some({ let _ba = boxed_args(b); obj_call(b, "java/time/LocalDate", mname, "(Ljava/time/temporal/TemporalAmount;)Ljava/time/LocalDate;", &_ba, Ty::I64) })),
+            "isBefore" | "isAfter" | "isEqual" | "compareTo" if av.len() == 1 =>
+                return Ok(Some({ let _ba = boxed_args(b); obj_call(b, "java/time/LocalDate", mname, "(Ljava/time/chrono/ChronoLocalDate;)Z", &_ba, Ty::Bool) })),
+            "getYear" | "getMonthValue" | "getDayOfMonth" | "getDayOfYear" if av.is_empty() => {
+                let m = if mname == "getYear" { "getYear" } else if mname == "getMonthValue" { "getMonthValue" } else if mname == "getDayOfMonth" { "getDayOfMonth" } else { "getDayOfYear" };
+                return Ok(Some(obj_call(b, "java/time/LocalDate", m, "()I", &[], Ty::I64)));
+            }
+            "getDayOfWeek" if av.is_empty() => return Ok(Some(obj_call(b, "java/time/LocalDate", "getDayOfWeek", "()Ljava/time/DayOfWeek;", &[], Ty::I64))),
+            "getMonth" if av.is_empty() => return Ok(Some(obj_call(b, "java/time/LocalDate", "getMonth", "()Ljava/time/Month;", &[], Ty::I64))),
+            "isLeapYear" if av.is_empty() => return Ok(Some(obj_call(b, "java/time/LocalDate", "isLeapYear", "()Z", &[], Ty::Bool))),
+            "lengthOfMonth" if av.is_empty() => return Ok(Some(obj_call(b, "java/time/LocalDate", "lengthOfMonth", "()I", &[], Ty::I64))),
+            "lengthOfYear" if av.is_empty() => return Ok(Some(obj_call(b, "java/time/LocalDate", "lengthOfYear", "()I", &[], Ty::I64))),
+            "atStartOfDay" if av.is_empty() => return Ok(Some(obj_call(b, "java/time/LocalDate", "atStartOfDay", "()Ljava/time/LocalDateTime;", &[], Ty::I64))),
+            "atTime" if av.len() == 2 => return Ok(Some(obj_call(b, "java/time/LocalDate", "atTime", "(II)Ljava/time/LocalDateTime;", &av[..2], Ty::I64))),
+            "format" if av.len() == 1 => return Ok(Some({ let _ba = boxed_args(b); obj_call(b, "java/time/LocalDate", "format", "(Ljava/time/format/DateTimeFormatter;)Ljava/lang/String;", &_ba, Ty::Str) })),
+            "toString" if av.is_empty() => return Ok(Some(obj_call(b, "java/time/LocalDate", "toString", "()Ljava/lang/String;", &[], Ty::Str))),
+            _ => {}
+        },
+        "LocalTime" => match mname {
+            "plusHours" | "minusHours" | "plusMinutes" | "minusMinutes" | "plusSeconds" | "minusSeconds" | "plusNanos" | "minusNanos" if av.len() == 1 =>
+                return Ok(Some(obj_call(b, "java/time/LocalTime", mname, "(J)Ljava/time/LocalTime;", &av[..1], Ty::I64))),
+            "getHour" | "getMinute" | "getSecond" | "getNano" if av.is_empty() =>
+                return Ok(Some(obj_call(b, "java/time/LocalTime", mname, "()I", &[], Ty::I64))),
+            "isBefore" | "isAfter" | "compareTo" if av.len() == 1 =>
+                return Ok(Some({ let _ba = boxed_args(b); obj_call(b, "java/time/LocalTime", mname, "(Ljava/time/LocalTime;)Z", &_ba, Ty::Bool) })),
+            "toString" if av.is_empty() => return Ok(Some(obj_call(b, "java/time/LocalTime", "toString", "()Ljava/lang/String;", &[], Ty::Str))),
+            _ => {}
+        },
+        "LocalDateTime" => match mname {
+            "plusHours" | "minusHours" | "plusMinutes" | "minusMinutes" | "plusSeconds" | "minusSeconds" | "plusNanos" | "minusNanos" | "plusDays" | "minusDays" | "plusWeeks" | "minusWeeks" | "plusMonths" | "minusMonths" | "plusYears" | "minusYears" if av.len() == 1 =>
+                return Ok(Some(obj_call(b, "java/time/LocalDateTime", mname, "(J)Ljava/time/LocalDateTime;", &av[..1], Ty::I64))),
+            "plus" | "minus" if av.len() == 1 =>
+                return Ok(Some({ let _ba = boxed_args(b); obj_call(b, "java/time/LocalDateTime", mname, "(Ljava/time/temporal/TemporalAmount;)Ljava/time/LocalDateTime;", &_ba, Ty::I64) })),
+            "toLocalDate" if av.is_empty() => return Ok(Some(obj_call(b, "java/time/LocalDateTime", "toLocalDate", "()Ljava/time/LocalDate;", &[], Ty::I64))),
+            "toLocalTime" if av.is_empty() => return Ok(Some(obj_call(b, "java/time/LocalDateTime", "toLocalTime", "()Ljava/time/LocalTime;", &[], Ty::I64))),
+            "getYear" | "getMonthValue" | "getDayOfMonth" | "getHour" | "getMinute" | "getSecond" | "getNano" if av.is_empty() =>
+                return Ok(Some(obj_call(b, "java/time/LocalDateTime", mname, "()I", &[], Ty::I64))),
+            "isBefore" | "isAfter" | "isEqual" | "compareTo" if av.len() == 1 =>
+                return Ok(Some({ let _ba = boxed_args(b); obj_call(b, "java/time/LocalDateTime", mname, "(Ljava/time/chrono/ChronoLocalDateTime;)Z", &_ba, Ty::Bool) })),
+            "format" if av.len() == 1 => return Ok(Some({ let _ba = boxed_args(b); obj_call(b, "java/time/LocalDateTime", "format", "(Ljava/time/format/DateTimeFormatter;)Ljava/lang/String;", &_ba, Ty::Str) })),
+            "toString" if av.is_empty() => return Ok(Some(obj_call(b, "java/time/LocalDateTime", "toString", "()Ljava/lang/String;", &[], Ty::Str))),
+            _ => {}
+        },
+        "Instant" => match mname {
+            "getEpochSecond" if av.is_empty() => return Ok(Some(obj_call(b, "java/time/Instant", "getEpochSecond", "()J", &[], Ty::I64))),
+            "getNano" if av.is_empty() => return Ok(Some(obj_call(b, "java/time/Instant", "getNano", "()I", &[], Ty::I64))),
+            "toEpochMilli" if av.is_empty() => return Ok(Some(obj_call(b, "java/time/Instant", "toEpochMilli", "()J", &[], Ty::I64))),
+            "plusSeconds" | "minusSeconds" | "plusMillis" | "minusMillis" | "plusNanos" | "minusNanos" if av.len() == 1 =>
+                return Ok(Some(obj_call(b, "java/time/Instant", mname, "(J)Ljava/time/Instant;", &av[..1], Ty::I64))),
+            "plus" | "minus" if av.len() == 1 =>
+                return Ok(Some({ let _ba = boxed_args(b); obj_call(b, "java/time/Instant", mname, "(Ljava/time/temporal/TemporalAmount;)Ljava/time/Instant;", &_ba, Ty::I64) })),
+            "isBefore" | "isAfter" | "compareTo" if av.len() == 1 =>
+                return Ok(Some({ let _ba = boxed_args(b); obj_call(b, "java/time/Instant", mname, "(Ljava/time/Instant;)Z", &_ba, Ty::Bool) })),
+            "toString" if av.is_empty() => return Ok(Some(obj_call(b, "java/time/Instant", "toString", "()Ljava/lang/String;", &[], Ty::Str))),
+            _ => {}
+        },
+        "Duration" => match mname {
+            "getSeconds" if av.is_empty() => return Ok(Some(obj_call(b, "java/time/Duration", "getSeconds", "()J", &[], Ty::I64))),
+            "getNano" if av.is_empty() => return Ok(Some(obj_call(b, "java/time/Duration", "getNano", "()I", &[], Ty::I64))),
+            "toMillis" | "toNanos" | "toSeconds" | "toMinutes" | "toHours" | "toDays" if av.is_empty() =>
+                return Ok(Some(obj_call(b, "java/time/Duration", mname, "()J", &[], Ty::I64))),
+            "plus" | "minus" if av.len() == 1 =>
+                return Ok(Some({ let _ba = boxed_args(b); obj_call(b, "java/time/Duration", mname, "(Ljava/time/Duration;)Ljava/time/Duration;", &_ba, Ty::I64) })),
+            "plusSeconds" | "plusMillis" | "plusNanos" | "plusMinutes" | "plusHours" | "plusDays" | "minusSeconds" | "multipliedBy" | "dividedBy" if av.len() == 1 =>
+                return Ok(Some(obj_call(b, "java/time/Duration", mname, "(J)Ljava/time/Duration;", &av[..1], Ty::I64))),
+            "negated" | "abs" if av.is_empty() => return Ok(Some(obj_call(b, "java/time/Duration", mname, "()Ljava/time/Duration;", &[], Ty::I64))),
+            "isNegative" | "isZero" if av.is_empty() => return Ok(Some(obj_call(b, "java/time/Duration", mname, "()Z", &[], Ty::Bool))),
+            "toString" if av.is_empty() => return Ok(Some(obj_call(b, "java/time/Duration", "toString", "()Ljava/lang/String;", &[], Ty::Str))),
+            _ => {}
+        },
+        "Period" => match mname {
+            "getYears" | "getMonths" | "getDays" if av.is_empty() => return Ok(Some(obj_call(b, "java/time/Period", mname, "()I", &[], Ty::I64))),
+            "plus" | "minus" if av.len() == 1 =>
+                return Ok(Some({ let _ba = boxed_args(b); obj_call(b, "java/time/Period", mname, "(Ljava/time/temporal/TemporalAmount;)Ljava/time/Period;", &_ba, Ty::I64) })),
+            "negated" | "normalized" if av.is_empty() => return Ok(Some(obj_call(b, "java/time/Period", mname, "()Ljava/time/Period;", &[], Ty::I64))),
+            "multipliedBy" if av.len() == 1 => return Ok(Some(obj_call(b, "java/time/Period", "multipliedBy", "(I)Ljava/time/Period;", &av[..1], Ty::I64))),
+            "isNegative" | "isZero" if av.is_empty() => return Ok(Some(obj_call(b, "java/time/Period", mname, "()Z", &[], Ty::Bool))),
+            "toString" if av.is_empty() => return Ok(Some(obj_call(b, "java/time/Period", "toString", "()Ljava/lang/String;", &[], Ty::Str))),
+            _ => {}
+        },
+        "DayOfWeek" => match mname {
+            "getValue" if av.is_empty() => return Ok(Some(obj_call(b, "java/time/DayOfWeek", "getValue", "()I", &[], Ty::I64))),
+            "plus" | "minus" if av.len() == 1 => return Ok(Some(obj_call(b, "java/time/DayOfWeek", mname, "(J)Ljava/time/DayOfWeek;", &av[..1], Ty::I64))),
+            "name" | "toString" if av.is_empty() => return Ok(Some(obj_call(b, "java/time/DayOfWeek", "name", "()Ljava/lang/String;", &[], Ty::Str))),
+            _ => {}
+        },
+        "Month" => match mname {
+            "getValue" if av.is_empty() => return Ok(Some(obj_call(b, "java/time/Month", "getValue", "()I", &[], Ty::I64))),
+            "name" | "toString" if av.is_empty() => return Ok(Some(obj_call(b, "java/time/Month", "name", "()Ljava/lang/String;", &[], Ty::Str))),
+            _ => {}
+        },
+        "Path" => match mname {
+            "toString" if av.is_empty() => return Ok(Some(obj_call(b, "java/lang/Object", "toString", "()Ljava/lang/String;", &[], Ty::Str))),
+            "resolve" if av.len() == 1 => {
+                let s = b.call_extern("ext/jvm/box-str(J)J", &[av[0]], Ty::I64);
+                return Ok(Some(iface_call(b, "java/nio/file/Path", "resolve", "(Ljava/lang/String;)Ljava/nio/file/Path;", &[s], Ty::I64)));
+            }
+            "getFileName" if av.is_empty() => return Ok(Some(iface_call(b, "java/nio/file/Path", "getFileName", "()Ljava/nio/file/Path;", &[], Ty::I64))),
+            "getParent" if av.is_empty() => return Ok(Some(iface_call(b, "java/nio/file/Path", "getParent", "()Ljava/nio/file/Path;", &[], Ty::I64))),
+            "toAbsolutePath" if av.is_empty() => return Ok(Some(iface_call(b, "java/nio/file/Path", "toAbsolutePath", "()Ljava/nio/file/Path;", &[], Ty::I64))),
+            _ => {}
+        },
+        "__JavaList" => match mname {
+            "size" if av.is_empty() => return Ok(Some(iface_call(b, "java/util/List", "size", "()I", &[], Ty::I64))),
+            "isEmpty" if av.is_empty() => return Ok(Some(iface_call(b, "java/util/List", "isEmpty", "()Z", &[], Ty::Bool))),
+            "get" if av.len() == 1 => {
+                let raw = iface_call(b, "java/util/List", "get", "(I)Ljava/lang/Object;", &av[..1], Ty::I64);
+                return Ok(Some(b.call_extern("ext/jvm/unbox-str(J)J", &[raw], Ty::Str)));
+            }
+            "contains" if av.len() == 1 => {
+                let s = b.call_extern("ext/jvm/box-str(J)J", &[av[0]], Ty::I64);
+                return Ok(Some(iface_call(b, "java/util/List", "contains", "(Ljava/lang/Object;)Z", &[s], Ty::Bool)));
+            }
+            "toString" if av.is_empty() => return Ok(Some(obj_call(b, "java/lang/Object", "toString", "()Ljava/lang/String;", &[], Ty::Str))),
+            _ => {}
+        },
+        _ => {}
+    }
+    let _ = margs;
+    Ok(None)
+}
+
 fn emit_host_jvm_static(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Expr]) -> Result<Option<u32>, String> {
     use easy_lang_ir::Ty;
     let q = name.rsplit('.').next().unwrap_or(name);
@@ -3471,6 +3882,9 @@ fn emit_host_jvm_static(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Exp
             b.call_extern("ext/jvm/null-obj(J)J", &[v], Ty::I64)
         } else { boxed(b, e, v) }
     };
+    if matches!(cls, "LocalDate" | "LocalTime" | "LocalDateTime" | "Instant" | "Duration" | "Period" | "DateTimeFormatter" | "DayOfWeek" | "Month" | "Paths" | "Path" | "Files") {
+        if let Some(v) = jamo_time_static(em, b, cls, q, args)? { return Ok(Some(v)); }
+    }
     match (cls, q) {
         ("Objects", "equals") if args.len() == 2 => {
             let a = emit_expr(em, b, &args[0])?; let av = obj_arg(b, &args[0], a);
@@ -3665,6 +4079,7 @@ fn emit_host_jvm_method(
         Expr::Var(v) => em.var_types.borrow().get(v).cloned(),
         Expr::Call(n, _) => {
             if let Some(cls) = n.strip_prefix("__new_") { Some(cls.to_string()) }
+            else if let Some(c) = jamo_time_factory_class(n) { Some(String::from(c)) }
             else if matches!(n.as_str(), "Optional.of" | "Optional.ofNullable" | "Optional.empty") { Some(String::from("Optional")) }
             else if matches!(n.as_str(), "Arrays.asList" | "List.of" | "Collections.emptyList" | "Collections.singletonList") { Some(String::from("List")) }
             else if matches!(n.as_str(), "Collections.emptySet" | "Collections.singleton") { Some(String::from("Set")) }
@@ -3682,6 +4097,10 @@ fn emit_host_jvm_method(
         }
         _ => None,
     };
+    let time_cls = if recv_class.is_none() { jamo_time_class_of(em, recv_expr) } else { recv_class.as_deref().and_then(jamo_time_simple).map(String::from).or_else(|| recv_class.as_deref().filter(|c| *c == "__JavaList").map(String::from)) };
+    if let Some(tc) = time_cls.as_deref() {
+        if let Some(v) = jamo_time_method(em, b, tc, name, recv, av, margs)? { return Ok(Some(v)); }
+    }
     let rc = recv_class.as_deref().map(|c| c.rsplit('.').next().unwrap_or(c).trim_end_matches("<>")).unwrap_or("");
     if matches!(rc, "HashSet" | "LinkedHashSet" | "TreeSet") {
         let owner = match rc { "LinkedHashSet" => "java/util/LinkedHashSet", "TreeSet" => "java/util/TreeSet", _ => "java/util/HashSet" };
@@ -9656,6 +10075,21 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         let _ = class_name;
                     }
                 }
+            }
+            // Java typed declaration wrapper: keep the JDK object as-is (its declared type was
+            // recorded on the variable by `record_var_class`).
+            if em.host_jvm && name == "__jvm_typed" && args.len() == 2 {
+                return emit_expr(em, b, &args[1]);
+            }
+            // Java `List<String> lines = Files.readAllLines(f);` — the parser wraps the
+            // initializer in a `__typed_list` box carrying the declared type; in JVM-hosted
+            // languages the JDK object (java.util.List) stays as-is.
+            if em.host_jvm && name == "__typed_list" && args.len() == 2 {
+                let v = emit_expr(em, b, &args[1])?;
+                // A `List<T> x = new ArrayList<>()`-style literal is an internal list; a JDK-returned
+                // java.util.List handle stays a host object.
+                if matches!(&args[1], Expr::List(_)) { return Ok(v); }
+                return Ok(v);
             }
             // Dart reified generic literals / type annotation wrapper. Lists/maps are ordinary
             // containers; their static type is recorded per variable so `is List<int>` and
