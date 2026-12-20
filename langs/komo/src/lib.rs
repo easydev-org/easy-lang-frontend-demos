@@ -13,7 +13,8 @@
 //! `onEach`/`onStart`/`onCompletion`/`distinctUntilChanged`/`takeWhile`/`dropWhile`/`flatMapConcat`/
 //! `zip`/`chunked`/`scan`/`collectIndexed`/`count`), `emptyFlow`, `asFlow`, `MutableStateFlow`
 //! (`value`/`update`), `MutableSharedFlow` (`replay`, `replayCache`), and `select<T> { ... }`
-//! (`Deferred.onAwait`, `Channel.onReceive`, `onTimeout`).
+//! (`Deferred.onAwait`, `Channel.onReceive`, `onTimeout`). Hot flows: `MutableSharedFlow`
+//! broadcast/replay to concurrent collectors and `MutableStateFlow` conflation.
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
 use alloc::vec::Vec;

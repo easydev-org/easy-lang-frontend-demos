@@ -463,6 +463,8 @@ struct Emitter {
     /// (lifted lambdas that capture them see them as plain I64 params, so the per-function
     /// var_types map no longer records the class).
     kotlin_atomic_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
+    kt_state_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
+    kt_shared_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
     kotlin_lazy_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
 }
 
@@ -557,6 +559,8 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         struct_field_classes: ast.struct_field_classes.clone(),
         kotlin_sched_used: core::cell::Cell::new(false),
         kotlin_atomic_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
+        kt_state_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
+        kt_shared_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         kotlin_lazy_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         enums: ast.enums.clone(),
         rec_fields: core::cell::RefCell::new(BTreeMap::new()),
@@ -756,7 +760,11 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 f.params.insert(0, (String::from("__scope"), Ty::I64));
                 f.params.insert(0, (String::from("__sched"), Ty::I64));
             }
-            kotlin_rewrite_coro_stmts(&mut f.body, &suspend_names);
+            // Hot-flow variable classification (StateFlow / SharedFlow) for `collect` rewriting.
+            let mut st_vars: Vec<String> = Vec::new();
+            let mut sh_vars: Vec<String> = Vec::new();
+            collect_kt_flow_vars(&f.body, &mut st_vars, &mut sh_vars);
+            kotlin_rewrite_coro_stmts_flows(&mut f.body, &suspend_names, &st_vars, &sh_vars);
         }
     }
     if ast.dart {
@@ -800,7 +808,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     // Note: the coroutine helpers block below also emits `__cur_thread`/`__cur_ctx_name`/
     // `__kt_lazy_get`/`__kt_sched`; any reference to them (even outside a coroutine builder, e.g.
     // `Thread.currentThread().name` or `lazy { }.value`) must pull in the helper block.
-    if ast.kotlin && ordered.iter().any(|f| ["__coro_driver", "__coro_launch", "__coro_launch_opt", "__coro_start_box", "__coro_with_context", "__coro_scope", "__coro_timeout", "__coro_suspend", "__coro_settle", "__delay", "__await", "__promise_make", "__promise_settle", "__promise_coerce", "__kt_ctx_plus", "__kt_lazy_get", "__cur_thread", "__cur_ctx_name", "__kt_sched", "__kt_await_all_box", "__kt_stateflow_emit", "__kt_sharedflow_emit", "__kt_select", "__kt_chan_take"]
+    if ast.kotlin && ordered.iter().any(|f| ["__coro_driver", "__coro_launch", "__coro_launch_opt", "__coro_start_box", "__coro_with_context", "__coro_scope", "__coro_timeout", "__coro_suspend", "__coro_settle", "__delay", "__await", "__promise_make", "__promise_settle", "__promise_coerce", "__kt_ctx_plus", "__kt_lazy_get", "__cur_thread", "__cur_ctx_name", "__kt_sched", "__kt_await_all_box", "__kt_stateflow_emit", "__kt_sharedflow_emit", "__kt_select", "__kt_chan_take", "__kt_stateflow_collect", "__kt_sharedflow_collect"]
         .iter().any(|n| body_has_call(&f.body, n))) { has_promise_cb = true; }
     // Kotlin helpers also back `lazy { }.value`, `Thread.currentThread().name` and the
     // coroutine-context accessors, which appear in the AST as stdlib calls/fields rather than
@@ -1211,13 +1219,53 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 ]),
                 Stmt::Return(v("__out")),
             ]));
-            // __kt_stateflow_emit(obj, val) -> 0: StateFlow is a cell `[value]`.
-            ordered.push(mkfn("__kt_stateflow_emit", alloc::vec![("o", Ty::I64), ("v", Ty::I64)], alloc::vec![
+            // StateFlow: `[value, version, subscribers]`; subscriber entry = [seen_version, f, queued, cbox].
+            // SharedFlow: `[replay_n, replay_cache, extra, subscribers]`; entry = [queue, f, queued, cbox].
+            // __kt_stateflow_emit(sched, o, v) -> 0: update value/version and wake collectors (conflated:
+            // at most one queued resume per collector; it reads the latest value when resumed).
+            ordered.push(mkfn("__kt_stateflow_emit", alloc::vec![("sched", Ty::I64), ("o", Ty::I64), ("v", Ty::I64)], alloc::vec![
+                // StateFlow conflates equal values: no emission when the value is unchanged.
+                Stmt::If(eq(idx(v("o"), 0), v("v")), alloc::vec![Stmt::Return(iv(0))], alloc::vec![]),
                 set(v("o"), 0, v("v")),
+                set(v("o"), 1, add(idx(v("o"), 1), iv(1))),
+                letset("__subs", idx(v("o"), 2)),
+                letset("__i", iv(0)),
+                Stmt::While(lt(v("__i"), len(v("__subs"))), alloc::vec![
+                    letset("__e", E::Index(Box::new(v("__subs")), Box::new(v("__i")))),
+                    Stmt::If(eq(v("sched"), iv(0)), alloc::vec![
+                        Stmt::ExprStmt(call("__apply", alloc::vec![idx(v("__e"), 1), v("v")])),
+                    ], alloc::vec![
+                        Stmt::If(eq(idx(v("__e"), 2), iv(0)), alloc::vec![
+                            set(v("__e"), 2, iv(1)),
+                            letset("__lam", E::Lambda(alloc::vec![String::from("__x")], alloc::vec![
+                                Stmt::ExprStmt(call("__kt_sf_state_resume", alloc::vec![v("o"), v("__e")])),
+                            ])),
+                            Stmt::ExprStmt(call("__sched_push", alloc::vec![v("sched"), idx(v("sched"), 0), idx(v("__e"), 3), v("__lam"), iv(0), iv(0)])),
+                        ], alloc::vec![]),
+                    ]),
+                    assign("__i", add(v("__i"), iv(1))),
+                ]),
                 Stmt::Return(iv(0)),
             ]));
-            // __kt_sharedflow_emit(obj, val) -> 0: `[replay_n, cache, extra]`, cache grows, keep last replay_n.
-            ordered.push(mkfn("__kt_sharedflow_emit", alloc::vec![("o", Ty::I64), ("v", Ty::I64)], alloc::vec![
+            // __kt_sf_state_resume(o, e) -> 0: deliver the latest StateFlow value to one collector.
+            ordered.push(mkfn("__kt_sf_state_resume", alloc::vec![("o", Ty::I64), ("e", Ty::I64)], alloc::vec![
+                set(v("e"), 2, iv(0)),
+                set(v("e"), 0, idx(v("o"), 1)),
+                Stmt::ExprStmt(call("__apply", alloc::vec![idx(v("e"), 1), idx(v("o"), 0)])),
+                Stmt::Return(iv(0)),
+            ]));
+            // __kt_stateflow_collect(sched, o, f, cbox) -> promise box (never settles): emit the
+            // current value immediately, register the collector, and suspend until cancelled.
+            ordered.push(mkfn("__kt_stateflow_collect", alloc::vec![("sched", Ty::I64), ("o", Ty::I64), ("f", Ty::I64), ("cbox", Ty::I64)], alloc::vec![
+                Stmt::ExprStmt(call("__apply", alloc::vec![v("f"), idx(v("o"), 0)])),
+                letset("__e", E::List(alloc::vec![idx(v("o"), 1), v("f"), iv(0), v("cbox")])),
+                set(v("o"), 2, call("__list_push", alloc::vec![idx(v("o"), 2), v("__e")])),
+                Stmt::Return(call("__promise_make", alloc::vec![iv(2), iv(0)])),
+            ]));
+            // __kt_sharedflow_emit(sched, o, v) -> 0: update the replay cache and deliver v to
+            // subscribers. With no buffer (replay + extra == 0) emit is synchronous (like the
+            // suspending rendezvous); otherwise delivery is scheduled for the next scheduler turn.
+            ordered.push(mkfn("__kt_sharedflow_emit", alloc::vec![("sched", Ty::I64), ("o", Ty::I64), ("v", Ty::I64)], alloc::vec![
                 letset("__n", idx(v("o"), 0)),
                 letset("__c", idx(v("o"), 1)),
                 assign("__c", call("__list_push", alloc::vec![v("__c"), v("v")])),
@@ -1233,7 +1281,53 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                     assign("__c", v("__kept")),
                 ], alloc::vec![]),
                 set(v("o"), 1, v("__c")),
+                letset("__subs", idx(v("o"), 3)),
+                letset("__sync", E::Bin(BinOp::Or,
+                    Box::new(eq(v("sched"), iv(0))),
+                    Box::new(eq(add(idx(v("o"), 0), idx(v("o"), 2)), iv(0))))),
+                letset("__i", iv(0)),
+                Stmt::While(lt(v("__i"), len(v("__subs"))), alloc::vec![
+                    letset("__e", E::Index(Box::new(v("__subs")), Box::new(v("__i")))),
+                    Stmt::If(v("__sync"), alloc::vec![
+                        Stmt::ExprStmt(call("__apply", alloc::vec![idx(v("__e"), 1), v("v")])),
+                    ], alloc::vec![
+                        set(v("__e"), 0, call("__list_push", alloc::vec![idx(v("__e"), 0), v("v")])),
+                        Stmt::If(eq(idx(v("__e"), 2), iv(0)), alloc::vec![
+                            set(v("__e"), 2, iv(1)),
+                            letset("__lam", E::Lambda(alloc::vec![String::from("__x")], alloc::vec![
+                                Stmt::ExprStmt(call("__kt_sf_shared_resume", alloc::vec![v("o"), v("__e")])),
+                            ])),
+                            Stmt::ExprStmt(call("__sched_push", alloc::vec![v("sched"), idx(v("sched"), 0), idx(v("__e"), 3), v("__lam"), iv(0), iv(0)])),
+                        ], alloc::vec![]),
+                    ]),
+                    assign("__i", add(v("__i"), iv(1))),
+                ]),
                 Stmt::Return(iv(0)),
+            ]));
+            // __kt_sf_shared_resume(o, e) -> 0: deliver queued SharedFlow values in order.
+            ordered.push(mkfn("__kt_sf_shared_resume", alloc::vec![("o", Ty::I64), ("e", Ty::I64)], alloc::vec![
+                set(v("e"), 2, iv(0)),
+                letset("__q", idx(v("e"), 0)),
+                set(v("e"), 0, E::List(alloc::vec![])),
+                letset("__j", iv(0)),
+                Stmt::While(lt(v("__j"), len(v("__q"))), alloc::vec![
+                    Stmt::ExprStmt(call("__apply", alloc::vec![idx(v("e"), 1), E::Index(Box::new(v("__q")), Box::new(v("__j")))])),
+                    assign("__j", add(v("__j"), iv(1))),
+                ]),
+                Stmt::Return(iv(0)),
+            ]));
+            // __kt_sharedflow_collect(sched, o, f, cbox) -> promise box: emit replay cache then
+            // register the collector and suspend.
+            ordered.push(mkfn("__kt_sharedflow_collect", alloc::vec![("sched", Ty::I64), ("o", Ty::I64), ("f", Ty::I64), ("cbox", Ty::I64)], alloc::vec![
+                letset("__rc", idx(v("o"), 1)),
+                letset("__i", iv(0)),
+                Stmt::While(lt(v("__i"), len(v("__rc"))), alloc::vec![
+                    Stmt::ExprStmt(call("__apply", alloc::vec![v("f"), E::Index(Box::new(v("__rc")), Box::new(v("__i")))])),
+                    assign("__i", add(v("__i"), iv(1))),
+                ]),
+                letset("__e", E::List(alloc::vec![E::List(alloc::vec![]), v("f"), iv(0), v("cbox")])),
+                set(v("o"), 3, call("__list_push", alloc::vec![idx(v("o"), 3), v("__e")])),
+                Stmt::Return(call("__promise_make", alloc::vec![iv(2), iv(0)])),
             ]));
             // __kt_chan_take(ch) -> first channel element, removed in place (FIFO).
             ordered.push(mkfn("__kt_chan_take", alloc::vec![("ch", Ty::I64)], alloc::vec![
@@ -3309,8 +3403,8 @@ fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
     }
     if let Expr::Call(name, _) = rhs {
         match name.as_str() {
-            "MutableStateFlow" | "__new_MutableStateFlow" | "StateFlow" | "__new_StateFlow" => { em.var_types.borrow_mut().insert(var.to_string(), String::from("KtStateFlow")); return; }
-            "MutableSharedFlow" | "__new_MutableSharedFlow" | "SharedFlow" | "__new_SharedFlow" => { em.var_types.borrow_mut().insert(var.to_string(), String::from("KtSharedFlow")); return; }
+            "MutableStateFlow" | "__new_MutableStateFlow" | "StateFlow" | "__new_StateFlow" => { em.var_types.borrow_mut().insert(var.to_string(), String::from("KtStateFlow")); em.kt_state_vars.borrow_mut().insert(var.to_string()); return; }
+            "MutableSharedFlow" | "__new_MutableSharedFlow" | "SharedFlow" | "__new_SharedFlow" => { em.var_types.borrow_mut().insert(var.to_string(), String::from("KtSharedFlow")); em.kt_shared_vars.borrow_mut().insert(var.to_string()); return; }
             _ => {}
         }
         if let Some(cls) = name.strip_prefix("__new_") {
@@ -6680,11 +6774,12 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
         Stmt::FieldAssign(a, fname, v) => {
             if em.kotlin && fname == "value" {
                 if let Expr::Var(vn) = &*a {
-                    let is_state = { let vt = em.var_types.borrow(); vt.get(vn).map(|c| c == "KtStateFlow").unwrap_or(false) };
+                    let is_state = em.kt_state_vars.borrow().contains(vn) || { let vt = em.var_types.borrow(); vt.get(vn).map(|c| c == "KtStateFlow").unwrap_or(false) };
                     if is_state {
                         let obj = emit_expr(em, b, a)?;
                         let val = emit_expr(em, b, v)?;
-                        let _ = b.call(helper_index(em, "__kt_stateflow_emit"), &[obj, val], Ty::I64);
+                        let sched = b.load("__sched").unwrap_or_else(|_| b.const_i64(0));
+                        let _ = b.call(helper_index(em, "__kt_stateflow_emit"), &[sched, obj, val], Ty::I64);
                         return Ok(());
                     }
                 }
@@ -8328,6 +8423,57 @@ fn promise_helper_funcs() -> Vec<Func> {
 ///   * calls to `suspend fun` names -> `__await(call)` (a suspension point)
 /// Builder/suspend bodies are converted into microtask-continuation chains (settling the
 /// coroutine's promise box on `return`/last expression).
+/// Collect local variable names bound to StateFlow / SharedFlow constructors in a function body
+/// (including nested lambdas), used to rewrite `collect` on hot flows into suspending helpers.
+fn collect_kt_flow_vars(stmts: &[Stmt], st: &mut Vec<String>, sh: &mut Vec<String>) {
+    fn scan_expr(e: &Expr, st: &mut Vec<String>, sh: &mut Vec<String>) {
+        match e {
+            Expr::Call(_, a) => for x in a { scan_expr(x, st, sh); },
+            Expr::Method(r, _, a) => { scan_expr(r, st, sh); for x in a { scan_expr(x, st, sh); } }
+            Expr::Bin(_, a, b) => { scan_expr(a, st, sh); scan_expr(b, st, sh); }
+            Expr::Neg(a) | Expr::Not(a) | Expr::Field(a, _) => scan_expr(a, st, sh),
+            Expr::Index(a, b) => { scan_expr(a, st, sh); scan_expr(b, st, sh); }
+            Expr::List(xs) => for x in xs { scan_expr(x, st, sh); },
+            Expr::Dict(kv) => for (k, v) in kv { scan_expr(k, st, sh); scan_expr(v, st, sh); },
+            Expr::Lambda(_, b) | Expr::NamedLambda(_, _, b) => collect_kt_flow_vars(b, st, sh),
+            _ => {}
+        }
+    }
+    for s in stmts {
+        match s {
+            Stmt::Let(n, _, Expr::Call(c, _)) => {
+                if matches!(c.as_str(), "MutableStateFlow" | "__new_MutableStateFlow" | "StateFlow" | "__new_StateFlow") { if !st.contains(n) { st.push(n.clone()); } }
+                if matches!(c.as_str(), "MutableSharedFlow" | "__new_MutableSharedFlow" | "SharedFlow" | "__new_SharedFlow") { if !sh.contains(n) { sh.push(n.clone()); } }
+                if let Expr::Call(_, a) = match s { Stmt::Let(_, _, e) => e, _ => unreachable!() } { for x in a { scan_expr(x, st, sh); } }
+            }
+            Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => scan_expr(e, st, sh),
+            Stmt::IndexAssign(a, i, v) => { scan_expr(a, st, sh); scan_expr(i, st, sh); scan_expr(v, st, sh); }
+            Stmt::FieldAssign(a, _, v) => { scan_expr(a, st, sh); scan_expr(v, st, sh); }
+            Stmt::If(c, t, e) => { scan_expr(c, st, sh); collect_kt_flow_vars(t, st, sh); collect_kt_flow_vars(e, st, sh); }
+            Stmt::While(c, b) | Stmt::ForEach(_, c, b) => { scan_expr(c, st, sh); collect_kt_flow_vars(b, st, sh); }
+            Stmt::Block(b) => collect_kt_flow_vars(b, st, sh),
+            Stmt::Labeled(_, inner) => collect_kt_flow_vars(core::slice::from_ref(&**inner), st, sh),
+            Stmt::Try(t, _, _, h, fin) => { collect_kt_flow_vars(t, st, sh); collect_kt_flow_vars(h, st, sh); collect_kt_flow_vars(fin, st, sh); }
+            _ => {}
+        }
+    }
+}
+
+static mut KT_STATE_VARS: Vec<String> = Vec::new();
+static mut KT_SHARED_VARS: Vec<String> = Vec::new();
+
+fn kotlin_rewrite_coro_stmts_flows(body: &mut Vec<Stmt>, suspend_names: &[String], st: &[String], sh: &[String]) {
+    unsafe {
+        KT_STATE_VARS = st.to_vec();
+        KT_SHARED_VARS = sh.to_vec();
+    }
+    kotlin_rewrite_coro_stmts(body, suspend_names);
+    unsafe {
+        KT_STATE_VARS.clear();
+        KT_SHARED_VARS.clear();
+    }
+}
+
 fn kotlin_rewrite_coro_stmts(body: &mut Vec<Stmt>, suspend_names: &[String]) {
     let mut ctr = 0usize;
     for st in body.iter_mut() { kotlin_rewrite_coro_stmt(st, suspend_names, &mut ctr); }
@@ -8620,6 +8766,26 @@ fn kotlin_rewrite_coro_expr(e: &mut Expr, suspend_names: &[String], ctr: &mut us
                 let call = Expr::Call(n.clone(), call_args);
                 *e = Expr::Call(String::from("__await"), alloc::vec![call]);
                 return;
+            }
+        }
+        Expr::Method(recv, mname, margs) if mname == "collect" && margs.len() == 1 => {
+            // Hot flows: StateFlow.collect / SharedFlow.collect suspend until cancelled and
+            // receive emitted values via the scheduler (conflated for StateFlow, queued for
+            // SharedFlow with replay).
+            if let Expr::Var(vn) = &**recv {
+                let is_st = unsafe { KT_STATE_VARS.iter().any(|x| x == vn) };
+                let is_sh = unsafe { KT_SHARED_VARS.iter().any(|x| x == vn) };
+                if is_st || is_sh {
+                    let helper = if is_st { "__kt_stateflow_collect" } else { "__kt_sharedflow_collect" };
+                    let call = Expr::Call(String::from(helper), alloc::vec![
+                        Expr::Var(String::from("__sched")),
+                        (**recv).clone(),
+                        margs[0].clone(),
+                        Expr::Var(String::from("__box")),
+                    ]);
+                    *e = Expr::Call(String::from("__await"), alloc::vec![call]);
+                    return;
+                }
             }
         }
         Expr::Method(recv, mname, margs) if margs.is_empty() => {
@@ -11443,7 +11609,9 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
             if em.kotlin && (name == "MutableStateFlow" || name == "__new_MutableStateFlow" || name == "StateFlow" || name == "__new_StateFlow") {
                 let init = args.first().map(|a| emit_expr(em, b, a)).transpose()?.unwrap_or_else(|| b.const_i64(0));
-                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[init]));
+                let zero = b.const_i64(0);
+                let subs = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[init, zero, subs]));
             }
             if em.kotlin && (name == "MutableSharedFlow" || name == "__new_MutableSharedFlow" || name == "SharedFlow" || name == "__new_SharedFlow") {
                 // [replay_n, replay_cache, buffer_capacity]
@@ -11463,7 +11631,8 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     replay = v;
                 }
                 let cache = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
-                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[replay, cache, extra]));
+                let subs = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[replay, cache, extra, subs]));
             }
             if em.kotlin && name == "__flow_build" && args.len() == 1 {
                 // The builder lambda body consists of `emit(v)` calls; collect those values.
@@ -13452,19 +13621,21 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         return Ok(b.const_i64(0));
                     }
                     "update" if margs.len() == 1 => {
-                        // StateFlow.update { f }: list[0] = f(list[0])
+                        // StateFlow.update { f }: value = f(value), then emit (wakes collectors).
                         let rv = emit_expr(em, b, recv)?;
                         let z = b.const_i64(0);
                         let cur = b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, z]);
                         let f = emit_expr(em, b, &margs[0])?;
                         let nv = b.call_ind(f, cur);
-                        let _ = b.coll_op(easy_lang_ir::CollOp::ListSet, &[rv, z, nv]);
+                        let sched = b.load("__sched").unwrap_or_else(|_| b.const_i64(0));
+                        let _ = b.call(helper_index(em, "__kt_stateflow_emit"), &[sched, rv, nv], Ty::I64);
                         return Ok(b.const_i64(0));
                     }
                     "emit" if margs.len() == 1 => {
                         let rv = emit_expr(em, b, recv)?;
                         let v = emit_expr(em, b, &margs[0])?;
-                        return Ok(b.call(helper_index(em, "__kt_sharedflow_emit"), &[rv, v], Ty::I64));
+                        let sched = b.load("__sched").unwrap_or_else(|_| b.const_i64(0));
+                        return Ok(b.call(helper_index(em, "__kt_sharedflow_emit"), &[sched, rv, v], Ty::I64));
                     }
                     "asFlow" if margs.is_empty() => {
                         // List.asFlow(): a cold flow is the list itself.
@@ -14273,12 +14444,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 // StateFlow `.value` / SharedFlow `.replayCache` reads (list-backed).
                 if let Expr::Var(v) = &**a {
                     let cls = { let vt = em.var_types.borrow(); vt.get(v).cloned().unwrap_or_default() };
-                    if cls == "KtStateFlow" && fname == "value" {
+                    if (cls == "KtStateFlow" || em.kt_state_vars.borrow().contains(v)) && fname == "value" {
                         let rv = emit_expr(em, b, a)?;
                         let z = b.const_i64(0);
                         return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, z]));
                     }
-                    if cls == "KtSharedFlow" && fname == "replayCache" {
+                    if (cls == "KtSharedFlow" || em.kt_shared_vars.borrow().contains(v)) && fname == "replayCache" {
                         let rv = emit_expr(em, b, a)?;
                         let one = b.const_i64(1);
                         return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, one]));
