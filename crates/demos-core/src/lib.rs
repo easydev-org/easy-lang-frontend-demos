@@ -3431,7 +3431,29 @@ fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
         }
     }
     if em.host_jvm {
+        if let Expr::Call(cn, ca) = rhs {
+            if cn == "__cast" && ca.len() == 2 {
+                if let Expr::Str(t) = &ca[0] {
+                    if let Some(r) = t.strip_prefix("ref:") {
+                        em.var_types.borrow_mut().insert(var.to_string(), String::from(r));
+                        return;
+                    }
+                }
+            }
+        }
         if let Expr::Method(r, m, _) = rhs {
+            if m == "openConnection" && jamo_net_class_of(em, r) == Some("URL") {
+                em.var_types.borrow_mut().insert(var.to_string(), String::from("java/net/HttpURLConnection"));
+                return;
+            }
+            if m == "getInputStream" && jamo_net_class_of(em, r) == Some("HttpURLConnection") {
+                em.var_types.borrow_mut().insert(var.to_string(), String::from("java/io/InputStream"));
+                return;
+            }
+            if m == "getOutputStream" && jamo_net_class_of(em, r) == Some("HttpURLConnection") {
+                em.var_types.borrow_mut().insert(var.to_string(), String::from("java/io/OutputStream"));
+                return;
+            }
             if m == "accept" && jamo_net_class_of(em, r) == Some("ServerSocket") {
                 em.var_types.borrow_mut().insert(var.to_string(), String::from("java/net/Socket"));
                 return;
@@ -4752,6 +4774,15 @@ fn jamo_conc_method(
 
 /// `java.net` / `java.sql` class of a receiver expression, when statically known.
 fn jamo_net_class_of(em: &Emitter, e: &Expr) -> Option<&'static str> {
+    if let Expr::Call(n, a) = e {
+        if n == "__cast" && a.len() == 2 {
+            if let Expr::Str(t) = &a[0] {
+                if let Some(r) = t.strip_prefix("ref:") {
+                    return jamo_net_class_of_simple(r);
+                }
+            }
+        }
+    }
     let simple = match e {
         Expr::Var(v) => {
             let c = em.var_types.borrow().get(v).cloned()?;
@@ -4780,6 +4811,20 @@ fn jamo_net_class_of(em: &Emitter, e: &Expr) -> Option<&'static str> {
         _ => return None,
     };
     Some(match simple.as_str() {
+        "URI" => "URI", "URL" => "URL",
+        "Date" | "java.sql.Date" | "SqlDate" => "SqlDate",
+        "Time" | "java.sql.Time" | "SqlTime" => "SqlTime",
+        "Timestamp" | "java.sql.Timestamp" | "SqlTimestamp" => "SqlTimestamp",
+        "ServerSocket" => "ServerSocket", "Socket" => "Socket",
+        "OutputStream" => "OutputStream", "InputStream" => "InputStream",
+        "JString" => "JString", "InetSocketAddress" => "InetSocketAddress",
+        "HttpURLConnection" => "HttpURLConnection",
+        _ => return None,
+    })
+}
+
+fn jamo_net_class_of_simple(simple: &str) -> Option<&'static str> {
+    Some(match simple.rsplit('.').next().unwrap_or(simple).trim_end_matches("<>") {
         "URI" => "URI", "URL" => "URL",
         "Date" | "java.sql.Date" | "SqlDate" => "SqlDate",
         "Time" | "java.sql.Time" | "SqlTime" => "SqlTime",
@@ -4848,6 +4893,31 @@ fn jamo_net_method(
                 let s = b.call_extern("ext/jvm/box-str(J)J", &[av[0]], Ty::I64);
                 return Ok(Some(obj(b, "java/net/URL", "equals", "(Ljava/lang/Object;)Z", &[recv, s], Ty::Bool)));
             }
+            "openConnection" if av.is_empty() => return Ok(Some(obj(b, "java/net/URL", "openConnection", "()Ljava/net/URLConnection;", &[recv], Ty::I64))),
+            _ => {}
+        },
+        "HttpURLConnection" => match name {
+            "setRequestMethod" if av.len() == 1 => {
+                let s = b.call_extern("ext/jvm/box-str(J)J", &[av[0]], Ty::I64);
+                obj(b, "java/net/HttpURLConnection", "setRequestMethod", "(Ljava/lang/String;)V", &[recv, s], Ty::Unit);
+                return Ok(Some(b.const_i64(0)));
+            }
+            "setDoOutput" if av.len() == 1 => { obj(b, "java/net/HttpURLConnection", "setDoOutput", "(Z)V", &[recv, av[0]], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            "setRequestProperty" if av.len() == 2 => {
+                let k = b.call_extern("ext/jvm/box-str(J)J", &[av[0]], Ty::I64);
+                let v = b.call_extern("ext/jvm/box-str(J)J", &[av[1]], Ty::I64);
+                obj(b, "java/net/HttpURLConnection", "setRequestProperty", "(Ljava/lang/String;Ljava/lang/String;)V", &[recv, k, v], Ty::Unit);
+                return Ok(Some(b.const_i64(0)));
+            }
+            "getOutputStream" if av.is_empty() => return Ok(Some(obj(b, "java/net/HttpURLConnection", "getOutputStream", "()Ljava/io/OutputStream;", &[recv], Ty::I64))),
+            "getInputStream" if av.is_empty() => return Ok(Some(obj(b, "java/net/HttpURLConnection", "getInputStream", "()Ljava/io/InputStream;", &[recv], Ty::I64))),
+            "getResponseCode" if av.is_empty() => return Ok(Some(obj(b, "java/net/HttpURLConnection", "getResponseCode", "()I", &[recv], Ty::I64))),
+            "getResponseMessage" if av.is_empty() => return Ok(Some(obj(b, "java/net/HttpURLConnection", "getResponseMessage", "()Ljava/lang/String;", &[recv], Ty::Str))),
+            "getHeaderField" if av.len() == 1 => {
+                let k = b.call_extern("ext/jvm/box-str(J)J", &[av[0]], Ty::I64);
+                return Ok(Some(obj(b, "java/net/HttpURLConnection", "getHeaderField", "(Ljava/lang/String;)Ljava/lang/String;", &[recv, k], Ty::Str)));
+            }
+            "disconnect" if av.is_empty() => { obj(b, "java/net/HttpURLConnection", "disconnect", "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
             _ => {}
         },
         "SqlDate" => match name {

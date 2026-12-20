@@ -13,8 +13,8 @@
 //! `java.util.concurrent` (atomics, `CountDownLatch`, `ConcurrentHashMap`, copy-on-write and
 //! concurrent collections, `ReentrantLock`, `Semaphore`, `TimeUnit`, `ThreadLocal`), and
 //! `java.net`/`java.sql` (`URLEncoder`/`URLDecoder`, `URI`, `URL`, `java.sql.Date`/`Time`/
-//! `Timestamp`), and live `Socket`/`ServerSocket`/`java.io` stream I/O on the JVM target,
-//! mirrored in the reference interpreter.
+//! `Timestamp`), live `Socket`/`ServerSocket`/`java.io` stream I/O, and `HttpURLConnection`
+//! HTTP client I/O on the JVM target, mirrored in the reference interpreter.
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
 use alloc::vec::Vec;

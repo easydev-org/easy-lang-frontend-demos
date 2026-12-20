@@ -3654,6 +3654,23 @@ impl P {
                     };
                     return Ok(Expr::Call(alloc::string::String::from("__cast"), alloc::vec![Expr::Str(ty.to_string()), inner]));
                 }
+                // Java reference-type cast `(HttpURLConnection) u.openConnection()`: identity cast.
+                if !is_type_keyword(&w)
+                    && matches!(w.chars().next(), Some(c) if c.is_uppercase())
+                    && matches!(self.peek_n(2), Tk::Op(")"))
+                {
+                    // Only when followed by an operand that begins a primary (not an operator like `+`/`;`).
+                    let nxt = self.t.get(self.i + 3).cloned();
+                    let is_cast_operand = match nxt {
+                        Some(Tk::Id(_)) | Some(Tk::Num(_)) | Some(Tk::Str(_)) | Some(Tk::Op("(")) | Some(Tk::Op("!")) => true,
+                        _ => false,
+                    };
+                    if is_cast_operand {
+                        self.i += 3;
+                        let inner = self.unary()?;
+                        return Ok(Expr::Call(alloc::string::String::from("__cast"), alloc::vec![Expr::Str(alloc::format!("ref:{}", w)), inner]));
+                    }
+                }
             }
         }
         if self.at_kw("try") && (self.syn.kotlin || self.syn.dart) {
