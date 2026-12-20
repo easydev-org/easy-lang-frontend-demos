@@ -17,7 +17,11 @@
 //!     `enable_if<...>::type` return types with trait partial specializations; C++11 variadic
 //!     templates (type/parameter packs, `sizeof...(pack)`, pack expansion in calls/initializers,
 //!     fold expressions `(xs + ...)`) and C++20 concepts (`concept C = expr` / `requires(...)`,
-//!     constrained template parameters `template<C T>` with overload selection).
+//!     constrained template parameters `template<C T>` with overload selection); type-level
+//!     template metaprogramming: boolean/dependent partial specializations (`conditional`,
+//!     `remove_const<const T>`, `is_ptr<T*>`), `integral_constant<T, V>` with `typedef` aliases,
+//!     alias templates (`template<typename T> using Ptr = T*;`), `decltype`, `typename X::type`
+//!     dependent types, and mixed type/value explicit instantiation (`scale<int, 3>`).
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
 
@@ -192,9 +196,45 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
         last_was_meta: false, in_template: false, inst_depth: 0, last_pattern: None, known_templates: Vec::new(), last_func_spec: None,
         generated_consts: alloc::collections::BTreeMap::new(), generated_aliases: alloc::collections::BTreeMap::new(),
         meta_env_cache: alloc::collections::BTreeMap::new(), instantiating: alloc::collections::BTreeSet::new(),
-        const_funcs: alloc::collections::BTreeMap::new(), cur_aliases: Vec::new(), meta_type_args: alloc::collections::BTreeMap::new(), meta_func_headers: alloc::collections::BTreeMap::new(), last_error: None, local_var_types: BTreeMap::new(), concepts: alloc::collections::BTreeMap::new() };
+        const_funcs: alloc::collections::BTreeMap::new(), cur_aliases: Vec::new(), meta_type_args: alloc::collections::BTreeMap::new(), meta_func_headers: alloc::collections::BTreeMap::new(), last_error: None, local_var_types: BTreeMap::new(), concepts: alloc::collections::BTreeMap::new(), global_aliases: alloc::collections::BTreeMap::new(), alias_templates: alloc::collections::BTreeMap::new(), tmpl_arg_paren: false };
     let mut ast = Ast::new().with_memory(MemoryModel::Arc); // C++ objects => ARC
     while !matches!(p.peek(), Tk::Eof) {
+        // File-scope alias `using Ptr = T*;` / `typedef <type> Name;`.
+        if p.at_kw("using") && matches!(p.peek_n(1), Tk::Id(_)) && matches!(p.peek_n(2), Tk::Op("=")) {
+            let aname = if let Tk::Id(a) = p.peek_n(1).clone() { a } else { String::new() };
+            p.i += 3;
+            let start = p.i;
+            let mut depth = 0i32;
+            while !matches!(p.peek(), Tk::Eof) {
+                if p.at_op("(") || p.at_op("{") || p.at_op("[") { depth += 1; }
+                else if p.at_op(")") || p.at_op("}") || p.at_op("]") { depth -= 1; }
+                else if p.at_op(";") && depth == 0 { break; }
+                p.i += 1;
+            }
+            let toks: Vec<Tk> = p.t[start..p.i].to_vec();
+            if p.at_op(";") { p.i += 1; }
+            p.global_aliases.insert(aname, toks);
+            continue;
+        }
+        if p.at_kw("typedef") {
+            p.i += 1;
+            let start = p.i;
+            let mut depth = 0i32;
+            while !matches!(p.peek(), Tk::Eof) {
+                if p.at_op("(") || p.at_op("{") || p.at_op("[") || p.at_op("<") { depth += 1; }
+                else if p.at_op(")") || p.at_op("}") || p.at_op("]") || p.at_op(">") { if depth > 0 { depth -= 1; } }
+                else if p.at_op(";") && depth == 0 { break; }
+                p.i += 1;
+            }
+            let toks: Vec<Tk> = p.t[start..p.i].to_vec();
+            if p.at_op(";") { p.i += 1; }
+            if toks.len() >= 2 {
+                if let Tk::Id(aname) = toks[toks.len() - 1].clone() {
+                    p.global_aliases.insert(aname, toks[..toks.len() - 1].to_vec());
+                }
+            }
+            continue;
+        }
         // `using namespace std;` / `using std::cout;`
         if p.at_kw("using") {
             while !p.at_op(";") && !matches!(p.peek(), Tk::Eof) { p.i += 1; }
@@ -286,7 +326,26 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
                 p.concepts.insert(cname, ConceptDef { params, toks });
                 continue;
             }
-            let is_meta = params.iter().any(|t| t.kind != TPKind::Type || t.pack || t.concept.is_some());
+            // Alias template: `template<typename T> using Ptr = T*;` — record base + type params;
+            // uses `Ptr<int>` are resolved through global_aliases-style lookup in the type resolver.
+            if p.at_kw("using") && matches!(p.peek_n(1), Tk::Id(_)) && matches!(p.peek_n(2), Tk::Op("=")) {
+                let aname = if let Tk::Id(a) = p.peek_n(1).clone() { a } else { String::new() };
+                p.i += 3;
+                let start = p.i;
+                let mut depth = 0i32;
+                while !matches!(p.peek(), Tk::Eof) {
+                    if p.at_op("(") || p.at_op("{") || p.at_op("[") || p.at_op("<") { depth += 1; }
+                    else if p.at_op(")") || p.at_op("}") || p.at_op("]") || p.at_op(">") { if depth > 0 { depth -= 1; } }
+                    else if p.at_op(";") && depth == 0 { break; }
+                    p.i += 1;
+                }
+                let toks: Vec<Tk> = p.t[start..p.i].to_vec();
+                if p.at_op(";") { p.i += 1; }
+                p.alias_templates.insert(aname, (params.iter().map(|t| t.name.clone()).collect(), toks));
+                continue;
+            }
+            let is_meta = params.iter().any(|t| t.kind != TPKind::Type || t.pack || t.concept.is_some()
+                || t.concept.as_deref() == Some("__template_template"));
             // Class template (generic, partial, or explicit specialization) vs function template.
             let j = p.i;
             let is_class = matches!(p.t.get(j), Some(Tk::Id(w)) if w == "class" || w == "struct");
@@ -352,7 +411,7 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
                     // recorded by parse_meta_func_body
                 } else {
                     // Type-only function template: record parameters for the mono pipeline.
-                    p.func_params.insert(f.name.clone(), tps.iter().map(|n| TParam { name: n.clone(), kind: TPKind::Type, pack: false, concept: None }).collect());
+                    p.func_params.insert(f.name.clone(), tps.iter().map(|n| TParam { name: n.clone(), kind: TPKind::Type, pack: false, concept: None, default: None, dtype: None }).collect());
                     ast.funcs.push(f);
                 }
             }
@@ -527,7 +586,7 @@ fn is_c_keyword(w: &str) -> bool {
 enum TPKind { Type, Int, Bool }
 
 #[derive(Clone)]
-struct TParam { name: String, kind: TPKind, pack: bool, concept: Option<String> }
+struct TParam { name: String, kind: TPKind, pack: bool, concept: Option<String>, default: Option<Vec<Tk>>, dtype: Option<String> }
 
 #[derive(Clone)]
 enum ArgVal { Val(i64), Ty(String) }
@@ -609,7 +668,9 @@ fn tokens_text(toks: &[Tk]) -> String {
 }
 
 fn norm_meta_type(t: &str) -> String {
-    let t = t.trim();
+    let mut owned: String = t.trim().split_whitespace().filter(|w| !matches!(*w, "const" | "volatile" | "typename" | "class")).collect::<Vec<_>>().join(" ");
+    if owned.is_empty() { owned = String::from("void"); }
+    let t: &str = owned.as_str();
     if let Some(stem) = t.strip_suffix('*') {
         return alloc::format!("{}*", norm_meta_type(stem));
     }
@@ -1100,7 +1161,7 @@ impl<'a> CE<'a> {
     fn at_kw(&self, s: &str) -> bool { matches!(self.peek(), Tk::Id(w) if w == s) }
     fn eat(&mut self, s: &str) -> Option<()> { if self.at_op(s) { self.i += 1; Some(()) } else { None } }
     fn expr(&mut self, env: &MetaEnv, depth: usize) -> Option<i64> {
-        if depth > 256 { return None; }
+        if depth > 1024 { return None; }
         let c = self.or_expr(env, depth)?;
         if self.at_op("?") {
             self.i += 1;
@@ -1202,7 +1263,7 @@ impl<'a> CE<'a> {
         Some(e)
     }
     fn primary_expr(&mut self, env: &MetaEnv, depth: usize) -> Option<i64> {
-        if depth > 256 { return None; }
+        if depth > 1024 { return None; }
         match self.bump() {
             Tk::Num(n) => Some(n),
             Tk::Id(w) if w == "true" => Some(1),
@@ -1293,6 +1354,11 @@ struct P {
     local_var_types: BTreeMap<String, String>,
     /// C++20 concept definitions: `template<...> concept Name = <expr>;`
     concepts: alloc::collections::BTreeMap<String, ConceptDef>,
+    /// File-scope type aliases (`using Ptr = T*;` / `typedef int myint;`).
+    global_aliases: alloc::collections::BTreeMap<String, Vec<Tk>>,
+    /// Alias templates (`template<typename T> using Ptr = T*;`): name -> (type params, body tokens).
+    alias_templates: alloc::collections::BTreeMap<String, (Vec<String>, Vec<Tk>)>,
+    tmpl_arg_paren: bool,
 }
 
 #[derive(Clone)]
@@ -1358,6 +1424,35 @@ impl P {
         while !self.at_op(">") && !matches!(self.peek(), Tk::Eof) {
             let mut pack = false;
             let mut concept: Option<String> = None;
+            // Template-template parameter: `template<template<typename> class C, ...>`.
+            if self.at_kw("template") {
+                self.i += 1;
+                if self.at_op("<") {
+                    let mut d = 0i32;
+                    while !matches!(self.peek(), Tk::Eof) {
+                        if self.at_op("<") { d += 1; }
+                        else if self.at_op(">") { d -= 1; if d == 0 { self.i += 1; break; } }
+                        self.i += 1;
+                    }
+                }
+                if self.at_kw("class") || self.at_kw("typename") { self.i += 1; }
+                let name = self.ident()?;
+                if self.at_op("=") { self.i += 1; while !self.at_op(",") && !self.at_op(">") && !matches!(self.peek(), Tk::Eof) { self.i += 1; } }
+                out.push(TParam { name, kind: TPKind::Type, pack: false, concept: Some(String::from("__template_template")), default: None, dtype: None });
+                if self.at_op(",") { self.i += 1; } else { break; }
+                continue;
+            }
+            // Dependent value parameter `T V` where `T` is a previously listed type parameter.
+            if let Tk::Id(cn) = self.peek().clone() {
+                if out.iter().any(|tp: &TParam| tp.name == cn && tp.kind == TPKind::Type) && matches!(self.peek_n(1), Tk::Id(_)) && !matches!(self.peek_n(1), Tk::Id(w) if w == "..." || w == "typename" || w == "class") {
+                    self.i += 1;
+                    let name = self.ident()?;
+                    if self.at_op("=") { self.i += 1; while !self.at_op(",") && !self.at_op(">") && !matches!(self.peek(), Tk::Eof) { self.i += 1; } }
+                    out.push(TParam { name, kind: TPKind::Int, pack: false, concept: None, default: None, dtype: None });
+                    if self.at_op(",") { self.i += 1; } else { break; }
+                    continue;
+                }
+            }
             let kind = if self.at_kw("typename") || self.at_kw("class") {
                 self.i += 1; TPKind::Type
             } else if self.at_kw("int") || self.at_kw("size_t") || self.at_kw("long") || self.at_kw("unsigned") {
@@ -1372,8 +1467,10 @@ impl P {
                 if self.at_op("...") { self.i += 1; pack = true; }
                 let name = self.ident()?;
                 if self.at_op("...") { self.i += 1; pack = true; }
+                let mut default = None;
                 if self.at_op("=") {
                     self.i += 1;
+                    let st = self.i;
                     let mut depth = 0i32;
                     while !matches!(self.peek(), Tk::Eof) {
                         if self.at_op("<") { depth += 1; }
@@ -1381,8 +1478,9 @@ impl P {
                         else if self.at_op(",") && depth == 0 { break; }
                         self.i += 1;
                     }
+                    default = Some(self.t[st..self.i].to_vec());
                 }
-                out.push(TParam { name, kind: TPKind::Type, pack, concept });
+                out.push(TParam { name, kind: TPKind::Type, pack, concept, default, dtype: None });
                 if self.at_op(",") { self.i += 1; } else { break; }
                 continue;
             }
@@ -1390,9 +1488,11 @@ impl P {
             if self.at_op("...") { self.i += 1; pack = true; }
             let name = self.ident()?;
             if self.at_op("...") { self.i += 1; pack = true; }
-            // Default argument `= void` / `= 0` — skip to the next separator/`>`.
+            // Default argument `= void` / `= 0` — captured for meta template argument padding.
+            let mut default = None;
             if self.at_op("=") {
                 self.i += 1;
+                let st = self.i;
                 let mut depth = 0i32;
                 while !matches!(self.peek(), Tk::Eof) {
                     if self.at_op("<") { depth += 1; }
@@ -1400,8 +1500,9 @@ impl P {
                     else if self.at_op(",") && depth == 0 { break; }
                     self.i += 1;
                 }
+                default = Some(self.t[st..self.i].to_vec());
             }
-            out.push(TParam { name, kind, pack, concept });
+            out.push(TParam { name, kind, pack, concept, default, dtype: None });
             if self.at_op(",") { self.i += 1; } else { break; }
         }
         self.eat_op(">")?;
@@ -1435,10 +1536,51 @@ impl P {
     fn tmpl_arg_expr(&mut self) -> Result<Expr, String> {
         let mut l = self.tmpl_arg_mul()?;
         loop {
-            let op = if self.at_op("+") { BinOp::Add } else if self.at_op("-") { BinOp::Sub } else { break };
+            let op = if self.at_op("+") { BinOp::Add } else if self.at_op("-") { BinOp::Sub }
+                else if self.at_op("==") { BinOp::Eq } else if self.at_op("!=") { BinOp::Ne }
+                else if self.at_op("<=") { BinOp::Le } else if self.at_op(">=") { BinOp::Ge }
+                else if self.at_op("&&") { BinOp::And } else if self.at_op("||") { BinOp::Or } else { break };
             self.i += 1;
             let r = self.tmpl_arg_mul()?;
             l = Expr::Bin(op, alloc::boxed::Box::new(l), alloc::boxed::Box::new(r));
+        }
+        // Comparisons inside template-argument parentheses (e.g. `conditional<(1 < 2), ...>`).
+        if self.tmpl_arg_paren && (self.at_op("<") || self.at_op(">")) {
+            let is_lt = self.at_op("<");
+            // Only treat as comparison when a `)` closes before `>` would end a template list.
+            let mut j = self.i + 1;
+            let mut depth = 0i32;
+            let mut safe = false;
+            while j < self.t.len() {
+                match &self.t[j] {
+                    Tk::Op("(") | Tk::Op("[") => depth += 1,
+                    Tk::Op(")") | Tk::Op("]") => { if depth == 0 { break; } depth -= 1; }
+                    Tk::Op(">") if depth == 0 => { break; }
+                    Tk::Op(",") | Tk::Op(";") if depth == 0 => { break; }
+                    _ => {}
+                }
+                if depth == 0 && matches!(self.t.get(j), Some(Tk::Op(")"))) { safe = true; }
+                j += 1;
+            }
+            // Scan again simpler: a matching ')' at depth 0 ends the compound expression.
+            let mut d = 0i32;
+            let mut k = self.i + 1;
+            while k < self.t.len() {
+                match &self.t[k] {
+                    Tk::Op("(") | Tk::Op("[") => d += 1,
+                    Tk::Op(")") | Tk::Op("]") => { if d == 0 { safe = true; break; } d -= 1; }
+                    Tk::Op(">") if d == 0 => { break; }
+                    Tk::Op(",") if d == 0 => { break; }
+                    _ => {}
+                }
+                k += 1;
+            }
+            if safe {
+                self.i += 1;
+                let r = self.tmpl_arg_mul()?;
+                let op = if is_lt { BinOp::Lt } else { BinOp::Gt };
+                l = Expr::Bin(op, alloc::boxed::Box::new(l), alloc::boxed::Box::new(r));
+            }
         }
         Ok(l)
     }
@@ -1453,13 +1595,27 @@ impl P {
         Ok(l)
     }
     fn tmpl_arg_unary(&mut self) -> Result<Expr, String> {
+        if self.at_kw("const") || self.at_kw("volatile") { self.i += 1; return self.tmpl_arg_unary(); }
         if self.at_op("-") { self.i += 1; return Ok(Expr::Neg(alloc::boxed::Box::new(self.tmpl_arg_unary()?))); }
         if self.at_op("!") { self.i += 1; return Ok(Expr::Not(alloc::boxed::Box::new(self.tmpl_arg_unary()?))); }
-        if self.at_op("(") { self.i += 1; let e = self.tmpl_arg_expr()?; self.eat_op(")")?; return Ok(e); }
+        if self.at_op("(") { self.i += 1; let prevp = core::mem::replace(&mut self.tmpl_arg_paren, true); let e = self.tmpl_arg_expr(); self.tmpl_arg_paren = prevp; let e = e?; self.eat_op(")")?; return Ok(e); }
         match self.bump() {
             Tk::Num(n) => Ok(Expr::Int(n)),
             Tk::Id(w) if w == "true" => Ok(Expr::Bool(true)),
             Tk::Id(w) if w == "false" => Ok(Expr::Bool(false)),
+            Tk::Id(w) if w == "sizeof" => {
+                self.eat_op("(")?;
+                let start = self.i;
+                let mut d = 0i32;
+                while !matches!(self.peek(), Tk::Eof) {
+                    if self.at_op("(") { d += 1; }
+                    else if self.at_op(")") { if d == 0 { break; } d -= 1; }
+                    self.i += 1;
+                }
+                let txt = tokens_text(&self.t[start..self.i]);
+                self.eat_op(")")?;
+                Ok(Expr::Call(String::from("__sizeof"), alloc::vec![Expr::Str(txt)]))
+            }
             Tk::Id(w) => {
                 // Nested template-id used as a type argument (e.g. `Box<int>`), kept as text.
                 if self.at_op("<") {
@@ -2105,7 +2261,19 @@ impl P {
                 methods.push(Func { name: String::from("__ctor"), tparams: Vec::new(), params, ret: Ty::Unit, body: body2, is_static: false, is_export: false, defaults: Vec::new() });
                 continue;
             }
+            // Dependent/template member type: `T x;`, `C<T> c;`, `typename C<T>::type v;`,
+            // `std::vector<T> xs;`.
+            while self.at_kw("typename") || self.at_kw("const") || self.at_kw("struct") || self.at_kw("class") { self.i += 1; }
             let mt = self.ty()?;
+            if self.at_op("<") {
+                let mut depth = 0i32;
+                while !matches!(self.peek(), Tk::Eof) {
+                    if self.at_op("<") { depth += 1; }
+                    else if self.at_op(">") { depth -= 1; if depth == 0 { self.i += 1; break; } }
+                    self.i += 1;
+                }
+            }
+            while self.at_op("::") && matches!(self.peek_n(1), Tk::Id(_)) { self.i += 2; }
             // Pointer/reference member type suffix (`T* v;` / `T& v;`).
             while self.at_op("*") || self.at_op("&") { self.i += 1; }
             let mname = self.ident()?;
@@ -2185,6 +2353,70 @@ impl P {
 
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
         if self.at_op(";") { self.i += 1; return Ok(Stmt::ExprStmt(Expr::Int(0))); }
+        // `decltype(expr) name = init;` -> resolves to the expression's static type; in the demo
+        // value model this is just a type alias for the value, so parse as an inferred local.
+        if self.at_kw("decltype") && matches!(self.peek_n(1), Tk::Op("(")) {
+            self.i += 2;
+            let _ = self.expr()?;
+            self.eat_op(")")?;
+            let name = self.ident()?;
+            let e = if self.at_op("=") { self.i += 1; let e = self.expr()?; self.eat_op(";")?; e } else { self.eat_op(";")?; Expr::Int(0) };
+            return Ok(Stmt::Let(name, None, e));
+        }
+        // File-scope type alias used as a local declaration head (`Ptr<int> p = ...;`,
+        // `myint x = ...;`, `Conditional<...>::type x = ...;`).
+        if matches!(self.peek(), Tk::Id(w) if !is_c_keyword(w)) {
+            let head_alias = matches!(self.peek(), Tk::Id(w) if self.global_aliases.contains_key(w));
+            let head_alias = head_alias || matches!(self.peek(), Tk::Id(w) if self.alias_templates.contains_key(w));
+            if head_alias {
+                let save_a = self.i;
+                let _base = self.ident()?;
+                if self.at_op("<") { let _ = self.parse_template_args_exprs(); }
+                // skip a `::member` chain
+                while self.at_op("::") && matches!(self.peek_n(1), Tk::Id(_)) { self.i += 2; }
+                while self.at_op("*") || self.at_op("&") { self.i += 1; }
+                if matches!(self.peek(), Tk::Id(_)) {
+                    let name = self.ident()?;
+                    let e = if self.at_op("=") { self.i += 1; let e = self.expr()?; self.eat_op(";")?; e } else { self.eat_op(";")?; Expr::Int(0) };
+                    return Ok(Stmt::Let(name, None, e));
+                }
+                self.i = save_a;
+            }
+        }
+        // `typename T::value_type y = 10;` (dependent member type inside a template body).
+        if self.at_kw("typename") {
+            self.i += 1;
+            let _ = self.ident()?;
+            if self.at_op("<") { let _ = self.parse_template_args_exprs(); }
+            while self.at_op("::") && matches!(self.peek_n(1), Tk::Id(_)) { self.i += 2; }
+            while self.at_op("*") || self.at_op("&") { self.i += 1; }
+            if matches!(self.peek(), Tk::Id(_)) {
+                let name = self.ident()?;
+                let e = if self.at_op("=") { self.i += 1; let e = self.expr()?; self.eat_op(";")?; e } else { self.eat_op(";")?; Expr::Int(0) };
+                return Ok(Stmt::Let(name, None, e));
+            }
+        }
+        // Dependent member type `A::value_type y = 3;` / `A::T y;`.
+        if matches!(self.peek(), Tk::Id(w) if !is_c_keyword(w)) && matches!(self.peek_n(1), Tk::Op("::")) {
+            let save_d = self.i;
+            let _ = self.ident()?;
+            while self.at_op("::") && matches!(self.peek_n(1), Tk::Id(_)) { self.i += 2; }
+            while self.at_op("*") || self.at_op("&") { self.i += 1; }
+            if matches!(self.peek(), Tk::Id(_)) {
+                let name = self.ident()?;
+                if self.at_op("=") {
+                    self.i += 1;
+                    let e = self.expr()?;
+                    self.eat_op(";")?;
+                    return Ok(Stmt::Let(name, None, e));
+                }
+                if self.at_op(";") {
+                    self.i += 1;
+                    return Ok(Stmt::Let(name, None, Expr::Int(0)));
+                }
+            }
+            self.i = save_d;
+        }
         // User-type pointer/reference declaration `A *p = new B();` / `A &r = x;`.
         if matches!(self.peek(), Tk::Id(w) if !is_c_keyword(w)) {
             let after_ptr = matches!(self.peek_n(1), Tk::Op("*") | Tk::Op("&"));
@@ -2255,8 +2487,29 @@ impl P {
         if matches!(self.peek(), Tk::Id(w) if w != "std" && w != "vector") && matches!(self.peek_n(1), Tk::Op("<")) {
             let save0 = self.i;
             let base0 = self.ident()?;
-            let is_meta_decl = self.class_params.get(&base0).map(|ps| ps.iter().any(|t| t.kind != TPKind::Type)).unwrap_or(false)
-                || self.meta_classes.iter().any(|mc| mc.base == base0 && mc.params.iter().any(|t| t.kind != TPKind::Type));
+            let is_meta_decl = self.class_params.get(&base0).map(|ps| ps.iter().any(|t| t.kind != TPKind::Type || t.concept.is_some())).unwrap_or(false)
+                || self.meta_classes.iter().any(|mc| mc.base == base0 && mc.params.iter().any(|t| t.kind != TPKind::Type || t.concept.is_some()));
+            // Dependent type `Trait<...>::type x = init;` (also for type-parameter meta classes such
+            // as `conditional`/`remove_const`/`enable_if`).
+            if self.meta_classes.iter().any(|mc| mc.base == base0) {
+                if let Ok(targs) = self.parse_template_args_exprs() {
+                    if self.at_op("::") && matches!(self.peek_n(1), Tk::Id(_)) {
+                        self.i += 1;
+                        let _member = self.ident()?;
+                        while self.at_op("*") || self.at_op("&") { self.i += 1; }
+                        if matches!(self.peek(), Tk::Id(_)) {
+                            let vname = self.ident()?;
+                            let e = if self.at_op("=") { self.i += 1; let e = self.expr()?; self.eat_op(";")?; e } else { self.eat_op(";")?; Expr::Int(0) };
+                            // In the demo value model all scalars are i64 words, so the resolved type
+                            // alias only matters for its static presence; bind the initializer.
+                            return Ok(Stmt::Let(vname, None, e));
+                        }
+                    }
+                }
+                // Rewind to just after the base name so the meta-declaration branch below can
+                // parse the same template-argument list.
+                self.i = save0 + 1;
+            }
             if is_meta_decl && !self.concrete_funcs.contains(&base0) {
                 // Do not treat `Type<args>(...)` expression statements as declarations.
                 if let Ok(targs) = self.parse_template_args_exprs() {
@@ -2739,6 +2992,25 @@ impl P {
         Ok(l)
     }
     fn unary(&mut self) -> Result<Expr, String> {
+        // C-style cast `(int)x` / `(double)x` / `(long)y`.
+        if self.at_op("(") {
+            if let Tk::Id(w) = self.peek_n(1).clone() {
+                if matches!(w.as_str(), "int" | "long" | "double" | "float" | "bool" | "char") && matches!(self.peek_n(2), Tk::Op(")")) {
+                    let save = self.i;
+                    self.i += 3;
+                    // only a cast when an operand follows directly (not an operator)
+                    if !matches!(self.peek(), Tk::Op(";") | Tk::Op(")") | Tk::Op(",") | Tk::Op("+") | Tk::Op("=")) {
+                        if let Ok(inner) = self.unary() {
+                            if w == "double" || w == "float" {
+                                return Ok(Expr::Call(String::from("__i2f"), alloc::vec![inner]));
+                            }
+                            return Ok(Expr::Call(String::from("__cast_int"), alloc::vec![inner]));
+                        }
+                    }
+                    self.i = save;
+                }
+            }
+        }
         if self.at_op("-") { self.i += 1; return Ok(Expr::Neg(alloc::boxed::Box::new(self.unary()?))); }
         if self.at_op("!") { self.i += 1; return Ok(Expr::Not(alloc::boxed::Box::new(self.unary()?))); }
         if self.at_op("*") { self.i += 1; let inner = self.unary()?; return Ok(Expr::Call(String::from("__deref"), alloc::vec![inner])); }
@@ -2821,7 +3093,7 @@ impl P {
                 meta_env_cache: alloc::collections::BTreeMap::new(), instantiating: alloc::collections::BTreeSet::new(),
                 const_funcs: alloc::collections::BTreeMap::new(), cur_aliases: Vec::new(), meta_type_args: alloc::collections::BTreeMap::new(),
                 meta_func_headers: alloc::collections::BTreeMap::new(), last_error: None, local_var_types: BTreeMap::new(),
-                concepts: alloc::collections::BTreeMap::new() };
+                concepts: alloc::collections::BTreeMap::new(), global_aliases: alloc::collections::BTreeMap::new(), alias_templates: alloc::collections::BTreeMap::new(), tmpl_arg_paren: false };
             sub.expr()
         };
         self.i = close + 1;
@@ -2945,7 +3217,7 @@ impl P {
                 // Value class-template static member `Fact<5>::value` / `Box<7>::size`.
                 if self.at_op("<") {
                     let is_meta_cls = self.class_params.get(&name).map(|ps| ps.iter().any(|t| t.kind != TPKind::Type)).unwrap_or(false)
-                        || self.meta_classes.iter().any(|mc| mc.base == name && mc.params.iter().any(|t| t.kind != TPKind::Type));
+                        || self.meta_classes.iter().any(|mc| mc.base == name);
                     if is_meta_cls {
                         let targs = self.parse_template_args_exprs()?;
                         if self.at_op("::") {
@@ -2968,6 +3240,33 @@ impl P {
                 // `M::value` where M is a compile-time constant holder / meta class template.
                 if self.at_op("::") && matches!(self.peek_n(1), Tk::Id(_)) {
                     let member = if let Tk::Id(m) = self.peek_n(1).clone() { m } else { String::new() };
+                    // Alias of a meta class (`typedef integral_constant<int, 3> three; three::value`).
+                    if let Some(atoks) = self.global_aliases.get(&name).cloned() {
+                        if let Some(lt) = atoks.iter().position(|tk| matches!(tk, Tk::Op("<"))) {
+                            let base = tokens_text(&atoks[..lt]);
+                            let pieces = Self::split_commas(&atoks[lt + 1..atoks.len().saturating_sub(1)]);
+                            self.i += 2;
+                            let mut env0 = MetaEnv::new();
+                            let mut targs = Vec::new();
+                            let mut ok = true;
+                            for p in &pieces {
+                                match self.eval_targ_piece(p, &env0, 0) { Some(v) => targs.push(v), None => { ok = false; break; } }
+                            }
+                            if ok {
+                                if let Some(v) = self.eval_class_const(&base, &targs, &member, 0) {
+                                    return Ok(Expr::Int(v));
+                                }
+                                // Fall back to __tmpl_static for non-const aliases
+                                let mut v = alloc::vec![Expr::Str(base)];
+                                for t in &targs {
+                                    v.push(Expr::Str(t.key()));
+                                }
+                                let cls = Expr::Call(String::from("__tmpl_type"), v);
+                                return Ok(Expr::Call(String::from("__tmpl_static"), alloc::vec![cls, Expr::Str(member)]));
+                            }
+                            self.i -= 2;
+                        }
+                    }
                     let is_meta_holder = self.meta_classes.iter().any(|mc| mc.base == name && !mc.consts.is_empty()) || self.meta_consts.contains_key(&name);
                     if is_meta_holder {
                         self.i += 2;
@@ -3039,7 +3338,12 @@ impl P {
                     let mut args = Vec::new();
                     let mut ok = true;
                     while !self.at_op(">") {
-                        match self.bump() { Tk::Id(t) => { let mut t = t; if self.at_op("*") || self.at_op("&") { self.i += 1; t.push('*'); } args.push(t) }, _ => { ok = false; break; } }
+                        match self.bump() {
+                            Tk::Id(t) => { let mut t = t; if self.at_op("*") || self.at_op("&") { self.i += 1; t.push('*'); } args.push(t) }
+                            Tk::Num(n) => args.push(alloc::format!("{}", n)),
+                            Tk::Op("-") => { if let Tk::Num(n) = self.bump() { args.push(alloc::format!("-{}", n)); } else { ok = false; break; } }
+                            _ => { ok = false; break; }
+                        }
                         if self.at_op(",") { self.i += 1; } else { break; }
                     }
                     if ok && self.at_op(">") {
@@ -3194,9 +3498,33 @@ impl P {
     fn select_meta_class(&self, base: &str, args: &[TArg]) -> Option<(usize, MetaEnv)> {
         let bshort = base.rsplit("::").next().unwrap_or(base);
         let mut best: Option<(usize, usize, MetaEnv)> = None; // (score, idx, env)
-        for (idx, mc) in self.meta_classes.iter().enumerate() {
+        for idx in 0..self.meta_classes.len() {
+            let mc = self.meta_classes[idx].clone();
             if mc.base != base && mc.base != bshort { continue; }
             let has_pack = mc.pattern.iter().any(|p| matches!(p, Pat::PackAny(_)));
+            // Pad missing trailing template arguments from parameter defaults (`typename T = void`).
+            let mut padded: Vec<TArg> = args.to_vec();
+            if !has_pack && mc.pattern.len() > padded.len() {
+                let mut okpad = true;
+                for k in padded.len()..mc.pattern.len() {
+                    let dflt = mc.params.get(k).and_then(|tp| tp.default.clone());
+                    match dflt {
+                        Some(dt) => {
+                            let txt = tokens_text(&dt);
+                            // defaults are simple types (`void`, `int`) or literals (`0`, `false`, `true`)
+                            let n = norm_meta_type(&txt);
+                            let v = match n.as_str() {
+                                "int" | "double" | "string" | "bool" | "void" => TArg::Type(n),
+                                _ => match eval_const_tokens_plain(&dt, &MetaEnv::new()) { Some(v) => TArg::Val(v), None => TArg::Type(n) },
+                            };
+                            padded.push(v);
+                        }
+                        None => { okpad = false; break; }
+                    }
+                }
+                if !okpad { continue; }
+            }
+            let args: &[TArg] = &padded;
             if !has_pack && mc.pattern.len() != args.len() { continue; }
             let mut env = MetaEnv::new();
             let mut ok = true;
@@ -3246,7 +3574,7 @@ impl P {
     /// and instantiating `enable_if<...>::type` / `conditional<...>::type` / trait aliases.
     /// Returns None when a SFINAE condition is false.
     fn resolve_meta_type_tokens(&mut self, toks: &[Tk], env: &MetaEnv, depth: usize) -> Option<String> {
-        if depth > 64 { return None; }
+        if depth > 384 { return None; }
         // strip decoration keywords
         let mut t: Vec<Tk> = toks.iter().cloned().filter(|tk| !matches!(tk, Tk::Id(w) if matches!(w.as_str(), "typename" | "class" | "const" | "struct" | "volatile"))).collect();
         if t.is_empty() { return Some(String::from("void")); }
@@ -3343,6 +3671,17 @@ impl P {
         if let Some(lt) = t.iter().position(|tk| matches!(tk, Tk::Op("<"))) {
             let base = tokens_text(&t[..lt]);
             let bshort = base.rsplit("::").next().unwrap_or(&base);
+            // Alias template `Ptr<int>` / `Ptr<T>`.
+            if let Some((ap, abody)) = self.alias_templates.get(bshort).cloned() {
+                let pieces = Self::split_commas(&t[lt + 1..t.len().saturating_sub(1)]);
+                let mut sub = env.clone();
+                for (k, piece) in pieces.iter().enumerate() {
+                    let tv = self.resolve_meta_type_tokens(piece, env, depth + 1)?;
+                    if let Some(pn) = ap.get(k) { sub.types.insert(pn.clone(), tv); }
+                }
+                let r = self.resolve_meta_type_tokens(&abody, &sub, depth + 1)?;
+                return Some(if is_ptr { alloc::format!("{}*", r) } else { r });
+            }
             // templates we know: meta classes get instantiated to their mangled concrete name
             if self.meta_classes.iter().any(|mc| mc.base == bshort || mc.base == base) {
                 let pieces = Self::split_commas(&t[lt + 1..t.len().saturating_sub(1)]);
@@ -3358,6 +3697,10 @@ impl P {
         // single identifier
         if t.len() == 1 {
             if let Tk::Id(w) = &t[0] {
+                if let Some(atoks) = self.global_aliases.get(w).cloned() {
+                    let r = self.resolve_meta_type_tokens(&atoks, env, depth + 1)?;
+                    return Some(if is_ptr { alloc::format!("{}*", r) } else { r });
+                }
                 if let Some(tv) = env.types.get(w) { return Some(if is_ptr { alloc::format!("{}*", tv) } else { tv.clone() }); }
                 let n = norm_meta_type(w);
                 if matches!(n.as_str(), "int" | "double" | "string" | "bool" | "void") {
@@ -3376,7 +3719,7 @@ impl P {
     /// (handling nested `X<..>::member` static constants and builtins like `sizeof`) and fold
     /// it to a TArg.
     fn eval_targ_piece(&mut self, toks: &[Tk], env: &MetaEnv, depth: usize) -> Option<TArg> {
-        if depth > 128 { return None; }
+        if depth > 768 { return None; }
         // Unwrap a single balanced outer parenthesis `(expr)`.
         let mut t: &[Tk] = toks;
         loop {
@@ -3403,6 +3746,8 @@ impl P {
                     if let Some(v) = self.eval_const_ast(&e, env, depth + 1) { return Some(TArg::Val(v)); }
                 }
             }
+            // Comparisons inside parentheses (`(1 < 2)`) are parsed by CE, not EP.
+            if let Some(v) = self.eval_const_tokens(t, env, depth + 1) { return Some(TArg::Val(v)); }
         }
         self.eval_targ_tokens(t, env, depth + 1)
     }
@@ -3410,7 +3755,7 @@ impl P {
     /// Evaluate a constant-expression token slice that may contain nested template static
     /// constants (`X<..>::value`). Returns None if it is not a constant expression.
     fn eval_const_piece(&mut self, toks: &[Tk], env: &MetaEnv, depth: usize) -> Option<i64> {
-        if depth > 128 { return None; }
+        if depth > 768 { return None; }
         let t: &[Tk] = if toks.len() >= 2 && matches!(toks.first(), Some(Tk::Op("("))) && matches!(toks.last(), Some(Tk::Op(")"))) {
             let mut d = 0i32;
             let mut wraps = true;
@@ -3465,7 +3810,7 @@ impl P {
 
     /// Evaluate a template argument token slice into a TArg (type or integer value).
     fn eval_targ_tokens(&mut self, toks: &[Tk], env: &MetaEnv, depth: usize) -> Option<TArg> {
-        if depth > 64 { return None; }
+        if depth > 384 { return None; }
         let cleaned: Vec<Tk> = toks.iter().cloned().filter(|tk| !matches!(tk, Tk::Id(w) if matches!(w.as_str(), "typename" | "const" | "class"))).collect();
         if cleaned.is_empty() { return None; }
         // Decide type vs value: a token sequence is a TYPE when it ends with `*`, or it is a
@@ -3495,7 +3840,7 @@ impl P {
 
     /// Ensure a meta class instantiation exists in `generated_structs` (for methods/fields).
     fn ensure_meta_class_instantiated(&mut self, base: &str, args: &[TArg], env: &MetaEnv, depth: usize) -> Option<String> {
-        if depth > 64 { return None; }
+        if depth > 384 { return None; }
         let mangled = Self::meta_class_mangle(base, args);
         if self.generated_structs.iter().any(|sd| sd.name == mangled) { return Some(mangled); }
         let key = alloc::format!("{}<{}>", base, args.iter().map(|a| a.key()).collect::<Vec<_>>().join(","));
@@ -3557,7 +3902,7 @@ impl P {
 
     /// Evaluate a static constant member `base<targs>::member` (recursive template values).
     fn eval_class_const(&mut self, base: &str, args: &[TArg], member: &str, depth: usize) -> Option<i64> {
-        if depth > 128 { return None; }
+        if depth > 768 { return None; }
         let mangled = Self::meta_class_mangle(base, args);
         if let Some(cs) = self.generated_consts.get(&mangled) {
             if let Some(v) = cs.get(member) { return Some(*v); }
@@ -3647,7 +3992,7 @@ impl P {
     }
 
     fn eval_targ_expr(&mut self, e: &Expr, env: &MetaEnv, depth: usize) -> Option<TArg> {
-        if depth > 128 { return None; }
+        if depth > 768 { return None; }
         match e {
             Expr::Call(n, a) if n == "__ptr_type" => {
                 let s = if let Some(Expr::Str(t)) = a.first() { t.clone() } else { String::new() };
@@ -3820,14 +4165,14 @@ impl P {
     }
 
     fn eval_global_const(&mut self, name: &str, depth: usize) -> Option<i64> {
-        if depth > 64 { return None; }
+        if depth > 384 { return None; }
         let toks = self.meta_consts.get(name)?.last()?.1.clone();
         self.eval_const_tokens(&toks, &MetaEnv::new(), depth + 1)
     }
 
     /// Token-level constant expression evaluation (compile-time values only).
     fn eval_const_tokens(&mut self, toks: &[Tk], env: &MetaEnv, depth: usize) -> Option<i64> {
-        if depth > 128 { return None; }
+        if depth > 768 { return None; }
         let toks: Vec<Tk> = toks.iter().cloned().filter(|tk| !matches!(tk, Tk::Id(w) if w == "constexpr" || w == "const")).collect();
         // preprocess sizeof(...) into integer literals
         let mut pre: Vec<Tk> = Vec::new();
@@ -3874,7 +4219,7 @@ impl P {
 
     /// AST-level constant evaluation (used inside template bodies and constexpr functions).
     fn eval_const_ast(&mut self, e: &Expr, env: &MetaEnv, depth: usize) -> Option<i64> {
-        if depth > 256 { return None; }
+        if depth > 1024 { return None; }
         let ev = |p: &mut Self, x: &Expr, env: &MetaEnv| p.eval_const_ast(x, env, depth + 1);
         match e {
             Expr::Int(n) => Some(*n),
@@ -4007,7 +4352,7 @@ impl P {
     }
 
     fn eval_named_func_const(&mut self, name: &str, vals: &[i64], depth: usize) -> Option<i64> {
-        if depth > 256 { return None; }
+        if depth > 1024 { return None; }
         // generated meta function or constexpr function or template instance
         let f = self.generated_funcs.iter().find(|f| f.name == name).cloned()
             .or_else(|| self.const_funcs.get(name).cloned());
@@ -4023,7 +4368,7 @@ impl P {
     }
 
     fn eval_stmts_const(&mut self, body: &[Stmt], env: &mut MetaEnv, depth: usize) -> Result<Option<i64>, ()> {
-        if depth > 256 { return Err(()); }
+        if depth > 1024 { return Err(()); }
         for st in body {
             match st {
                 Stmt::Let(n, _, e) => { let v = self.eval_const_ast(e, env, depth + 1).ok_or(())?; env.vals.insert(n.clone(), v); }
@@ -4052,7 +4397,7 @@ impl P {
 
     /// Evaluate a meta function template call in constant context.
     fn eval_meta_call_const(&mut self, base: &str, targs: &[TArg], vals: &[i64], depth: usize) -> Option<i64> {
-        if depth > 256 { return None; }
+        if depth > 1024 { return None; }
         let mangled = Self::meta_mangle(base, targs);
         let (m, env) = self.instantiate_meta_func_by_targs(base, Some(targs), vals.len(), &[], depth + 1)?;
         let _ = (mangled, env);
@@ -4096,7 +4441,7 @@ impl P {
     /// Instantiate a meta function template given explicit template arguments (returns mangled
     /// name on success, None on SFINAE failure). `arg_exprs` may be empty for const contexts.
     fn instantiate_meta_func_by_targs(&mut self, base: &str, targs: Option<&[TArg]>, arity: usize, arg_exprs: &[Expr], depth: usize) -> Option<(String, MetaEnv)> {
-        if depth > 128 { return None; }
+        if depth > 768 { return None; }
         // Build candidate list: (score, is_spec, env, header, body_ast)
         let mut cands: Vec<Cand> = Vec::new();
         // explicit specializations first
@@ -4399,14 +4744,14 @@ impl P {
     // ---- AST rewriting during template instantiation ----
 
     fn rewrite_stmts(&mut self, body: Vec<Stmt>, env: &MetaEnv, depth: usize) -> Option<Vec<Stmt>> {
-        if depth > 64 { return None; }
+        if depth > 384 { return None; }
         let mut out = Vec::new();
         for st in body { out.push(self.rewrite_stmt(st, env, depth)?); }
         Some(out)
     }
 
     fn rewrite_stmt(&mut self, st: Stmt, env: &MetaEnv, depth: usize) -> Option<Stmt> {
-        if depth > 64 { return None; }
+        if depth > 384 { return None; }
         Some(match st {
             Stmt::Let(n, t, e) => {
                 // Track simple local variable types so template deduction can see pointer locals
@@ -4612,7 +4957,7 @@ impl P {
     }
 
     fn rewrite_expr(&mut self, e: Expr, env: &MetaEnv, depth: usize) -> Option<Expr> {
-        if depth > 64 { return None; }
+        if depth > 384 { return None; }
         // `sizeof(...)` is a compile-time constant regardless of template context.
         if let Expr::Call(ref n, ref args) = e {
             if n == "__sizeof" {
@@ -4781,6 +5126,10 @@ impl P {
                             let v = self.eval_const_ast(a, env, depth + 1)?;
                             return Some(Expr::Bool(v != 0));
                         }
+                        return None;
+                    }
+                    "__cast_int" | "__i2f" => {
+                        if let Some(a) = args.first() { return rw(self, a.clone()); }
                         return None;
                     }
                     "__ptr_type" => {
@@ -4973,12 +5322,3 @@ mod tests {
         }
     }
 }
-
-
-
-
-
-
-
-
-
