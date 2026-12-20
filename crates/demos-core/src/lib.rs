@@ -2982,6 +2982,7 @@ fn record_dart_type(em: &Emitter, var: &str, rhs: &Expr) {
             "JsonEncoder" => Some("JsonEncoder"),
             "JsonDecoder" | "jsonDecode" if false => None,
             "JsonDecoder" => Some("JsonDecoder"),
+            "Process.runSync" | "Process.run" => Some("ProcessResult"),
             _ => None,
         },
         Expr::Method(r, m, _) if m == "withIndent" && matches!(&**r, Expr::Var(v) if v == "JsonEncoder") => Some("JsonEncoder"),
@@ -3016,6 +3017,7 @@ fn dart_obj_vars_cls_of(em: &Emitter, e: &Expr) -> Option<&'static str> {
             "LineSplitter" => Some("LineSplitter"),
             "JsonEncoder" => Some("JsonEncoder"),
             "JsonDecoder" => Some("JsonDecoder"),
+            "Process.runSync" => Some("ProcessResult"),
             _ => None,
         },
         Expr::Method(r, m, _) if matches!(m.as_str(), "firstMatch" | "matchAsPrefix") => { let _ = r; Some("RegExpMatch") }
@@ -3422,6 +3424,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
         Expr::Field(_, f) => match f.as_str() {
             "instanceMembers" => RecvKind::Dict,
             "keys" | "values" => RecvKind::List,
+            "stdout" | "stderr" => RecvKind::Str,
             _ => RecvKind::Unknown,
         },
         Expr::Method(r, m, _) if matches!(m.as_str(), "reverse" | "append" | "insert" | "delete" | "setLength") => recv_kind_of(em, r),
@@ -9165,8 +9168,12 @@ fn emit_dart_call(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Expr]) ->
         return Ok(Some(b.bin(BO::Eq, os, w)));
     }
     if name == "Platform.environment" && args.is_empty() {
-        // Platform.environment env map is not materialized as a map here; return empty dict.
-        return Ok(Some(b.coll_op(CollOp::NewDict, &[])));
+        return Ok(Some(b.builtin(B::IoEnvMap, &[], Ty::Unit)));
+    }
+    if name == "Process.runSync" && args.len() == 2 {
+        let exe = emit_expr(em, b, &args[0])?;
+        let argv = emit_expr(em, b, &args[1])?;
+        return Ok(Some(b.builtin(B::IoProcessRunSync, &[exe, argv], Ty::Unit)));
     }
     if name == "Platform.pathSeparator" && args.is_empty() {
         return Ok(Some(b.builtin(B::IoPlatformSep, &[], Ty::Str)));
@@ -9724,8 +9731,8 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
         Expr::Str(s) => b.const_str(s),
         Expr::Var(n) => {
             // Dart `dart:math` constants.
-            if em.dart && n == "pi" { return Ok(b.const_f64(3.141592653589793)); }
-            if em.dart && n == "e" && !em.fns.contains_key("e") { return Ok(b.const_f64(2.718281828459045)); }
+            if em.dart && n == "pi" && b.load("pi").is_err() { return Ok(b.const_f64(3.141592653589793)); }
+            if em.dart && n == "e" && b.load("e").is_err() { return Ok(b.const_f64(2.718281828459045)); }
             // Dart reified generics: inside a method of `class Box<T>` a reference to the class
             // type parameter (`"$T"`) reads the instance's runtime type-argument slot.
             if em.dart {
@@ -13903,7 +13910,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                                 return Ok(b.bin(BinOp::Eq, os, w));
                             }
                             "pathSeparator" => return Ok(b.builtin(easy_lang_ir::B::IoPlatformSep, &[], Ty::Str)),
-                            "environment" => return Ok(b.coll_op(easy_lang_ir::CollOp::NewDict, &[])),
+                            "environment" => return Ok(b.builtin(easy_lang_ir::B::IoEnvMap, &[], Ty::Unit)),
                             _ => {}
                         }
                     }
@@ -14158,6 +14165,13 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let idx = b.const_i64(if matches!(fname.as_str(), "Key" | "key") { 0 } else { 1 });
                 return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[base, idx]));
             }
+            // Dart String property `s.isEmpty` -> Len == 0.
+            if em.dart && fname == "isEmpty" && matches!(recv_kind_of(em, a), RecvKind::Str) {
+                let base = emit_expr(em, b, a)?;
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[base]);
+                let z = b.const_i64(0);
+                return Ok(b.bin(BinOp::Eq, n, z));
+            }
             if matches!(fname.as_str(), "first" | "last" | "isEmpty" | "reversed") && matches!(recv_kind_of(em, a), RecvKind::List) {
                 let base = emit_expr(em, b, a)?;
                 if fname == "reversed" {
@@ -14198,6 +14212,13 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
             // Dart `Duration`/`DateTime`/`Uri`/`Stopwatch` properties on direct constructor calls.
             if em.dart {
+                if matches!(&**a, Expr::Call(n, _) if n == "Process.runSync") {
+                    if let Some(i) = match fname.as_str() { "exitCode" => Some(0i64), "stdout" => Some(1), "stderr" => Some(2), "pid" => Some(3), _ => None } {
+                        let base = emit_expr(em, b, a)?;
+                        let k = b.const_i64(i);
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[base, k]));
+                    }
+                }
                 let direct = match &**a {
                     Expr::Call(n, _) if n == "Duration" || n == "DateTime.utc" || n == "DateTime" || n == "Uri.parse" || n == "Stopwatch" => Some(n.as_str()),
                     _ => None,
@@ -14252,6 +14273,13 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     }
                     if em.dart_obj_vars.borrow().get(v).map(|c| c == "Uri").unwrap_or(false) {
                         if let Some(i) = match fname.as_str() { "scheme" => Some(0i64), "host" => Some(1), "port" => Some(2), "path" => Some(3), "queryParameters" => Some(4), _ => None } {
+                            let base = emit_expr(em, b, a)?;
+                            let k = b.const_i64(i);
+                            return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[base, k]));
+                        }
+                    }
+                    if em.dart_obj_vars.borrow().get(v).map(|c| c == "ProcessResult").unwrap_or(false) {
+                        if let Some(i) = match fname.as_str() { "exitCode" => Some(0i64), "stdout" => Some(1), "stderr" => Some(2), "pid" => Some(3), _ => None } {
                             let base = emit_expr(em, b, a)?;
                             let k = b.const_i64(i);
                             return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[base, k]));
