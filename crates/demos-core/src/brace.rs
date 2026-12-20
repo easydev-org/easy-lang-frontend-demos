@@ -3800,6 +3800,20 @@ impl P {
                     }
                 }
             }
+            // Kotlin `select<T> { branch; ... }`: generic type argument before the brace block.
+            if self.syn.kotlin && self.at_op("<") {
+                if let Expr::Var(nm) = &e {
+                    if nm == "select" {
+                        let save = self.i;
+                        if self.scan_type_args_text().is_some() && self.at_op("{") {
+                            let body = self.parse_block_as_stmts()?;
+                            e = Expr::Call(String::from("select"), alloc::vec![Expr::Lambda(Vec::new(), body)]);
+                            continue;
+                        }
+                        self.i = save;
+                    }
+                }
+            }
             if self.at_op(".") || (self.at_op("->") && !(self.syn.kotlin || self.syn.dart)) || self.at_op("::") {
                 // JS/TS property-style length: `xs.length` / `s.length` -> Len(xs). Must be checked
                 // before the dynamic-language `.` concatenation shortcut below.
@@ -3957,7 +3971,7 @@ impl P {
             } else if self.at_op("[") {
                 self.i += 1; let idx = self.expr()?; self.eat_op("]")?;
                 e = Expr::Index(Box::new(e), Box::new(idx));
-            } else if self.syn.kotlin && self.at_op("{") && matches!(&e, Expr::Var(n) if matches!(n.as_str(), "runBlocking" | "launch" | "async" | "coroutineScope" | "supervisorScope" | "flow" | "lazy" | "thread" | "synchronized")) {
+            } else if self.syn.kotlin && self.at_op("{") && matches!(&e, Expr::Var(n) if matches!(n.as_str(), "runBlocking" | "launch" | "async" | "coroutineScope" | "supervisorScope" | "flow" | "lazy" | "thread" | "synchronized" | "select")) {
                 // Kotlin coroutine builders / stdlib adapters `runBlocking { ... }` / `lazy { ... }`:
                 // block is a zero-arg lambda; a trailing expression is its value.
                 let mut body = self.parse_block_as_stmts()?;

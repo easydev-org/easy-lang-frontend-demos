@@ -800,7 +800,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     // Note: the coroutine helpers block below also emits `__cur_thread`/`__cur_ctx_name`/
     // `__kt_lazy_get`/`__kt_sched`; any reference to them (even outside a coroutine builder, e.g.
     // `Thread.currentThread().name` or `lazy { }.value`) must pull in the helper block.
-    if ast.kotlin && ordered.iter().any(|f| ["__coro_driver", "__coro_launch", "__coro_launch_opt", "__coro_start_box", "__coro_with_context", "__coro_scope", "__coro_timeout", "__coro_suspend", "__coro_settle", "__delay", "__await", "__promise_make", "__promise_settle", "__promise_coerce", "__kt_ctx_plus", "__kt_lazy_get", "__cur_thread", "__cur_ctx_name", "__kt_sched", "__kt_await_all_box", "__kt_stateflow_emit", "__kt_sharedflow_emit"]
+    if ast.kotlin && ordered.iter().any(|f| ["__coro_driver", "__coro_launch", "__coro_launch_opt", "__coro_start_box", "__coro_with_context", "__coro_scope", "__coro_timeout", "__coro_suspend", "__coro_settle", "__delay", "__await", "__promise_make", "__promise_settle", "__promise_coerce", "__kt_ctx_plus", "__kt_lazy_get", "__cur_thread", "__cur_ctx_name", "__kt_sched", "__kt_await_all_box", "__kt_stateflow_emit", "__kt_sharedflow_emit", "__kt_select", "__kt_chan_take"]
         .iter().any(|n| body_has_call(&f.body, n))) { has_promise_cb = true; }
     // Kotlin helpers also back `lazy { }.value`, `Thread.currentThread().name` and the
     // coroutine-context accessors, which appear in the AST as stdlib calls/fields rather than
@@ -1235,6 +1235,119 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 set(v("o"), 1, v("__c")),
                 Stmt::Return(iv(0)),
             ]));
+            // __kt_chan_take(ch) -> first channel element, removed in place (FIFO).
+            ordered.push(mkfn("__kt_chan_take", alloc::vec![("ch", Ty::I64)], alloc::vec![
+                letset("__v", idx(v("ch"), 0)),
+                letset("__n", len(v("ch"))),
+                letset("__i", iv(0)),
+                Stmt::While(lt(v("__i"), sub(v("__n"), iv(1))), alloc::vec![
+                    Stmt::IndexAssign(v("ch"), v("__i"), E::Index(Box::new(v("ch")), Box::new(add(v("__i"), iv(1))))),
+                    assign("__i", add(v("__i"), iv(1))),
+                ]),
+                Stmt::ExprStmt(E::Call(String::from("__list_pop"), alloc::vec![v("ch")])),
+                Stmt::Return(v("__v")),
+            ]));
+            // __kt_select(sched, branches) -> promise box: first branch whose awaitable is ready
+            // (or timeout reached) wins; branch descriptor = [kind, target, transform].
+            //   kind 0: Deferred box (ready when box[0] == 1)
+            //   kind 1: Channel list (ready when non-empty; receives head)
+            //   kind 2: timeout in ms relative to select start (value 0)
+            ordered.push(mkfn("__kt_select", alloc::vec![("sched", Ty::I64), ("branches", Ty::I64)], alloc::vec![
+                letset("__box", call("__promise_make", alloc::vec![iv(2), iv(0)])),
+                Stmt::ExprStmt(call("__kt_select_poll", alloc::vec![v("sched"), v("__box"), v("branches"), idx(v("sched"), 0)])),
+                Stmt::Return(v("__box")),
+            ]));
+            {
+                let b0 = |k: i64, target: &str| -> E {
+                    E::Index(Box::new(v("__b")), Box::new(iv(k)))
+                };
+                let _ = b0;
+                let mut poll_body: Vec<Stmt> = alloc::vec![
+                    Stmt::If(E::Bin(BinOp::Ne, Box::new(idx(v("box"), 0)), Box::new(iv(2))), alloc::vec![Stmt::Return(iv(0))], alloc::vec![]),
+                    letset("__n", len(v("branches"))),
+                    letset("__i", iv(0)),
+                    Stmt::While(lt(v("__i"), v("__n")), alloc::vec![
+                        letset("__b", E::Index(Box::new(v("branches")), Box::new(v("__i")))),
+                        letset("__k", idx(v("__b"), 0)),
+                        // kind 0: deferred box settled
+                        Stmt::If(eq(v("__k"), iv(0)), alloc::vec![
+                            letset("__t", idx(v("__b"), 1)),
+                            Stmt::If(eq(idx(v("__t"), 0), iv(1)), alloc::vec![
+                                letset("__v", call("__apply", alloc::vec![idx(v("__b"), 2), call("__box_value", alloc::vec![v("__t")])])),
+                                Stmt::ExprStmt(call("__coro_settle", alloc::vec![v("sched"), v("box"), v("__v")])),
+                                Stmt::Return(iv(0)),
+                            ], alloc::vec![]),
+                        ], alloc::vec![]),
+                        // kind 1: channel has an item
+                        Stmt::If(eq(v("__k"), iv(1)), alloc::vec![
+                            letset("__t", idx(v("__b"), 1)),
+                            Stmt::If(E::Bin(BinOp::Gt, Box::new(len(v("__t"))), Box::new(iv(0))), alloc::vec![
+                                letset("__v", call("__apply", alloc::vec![idx(v("__b"), 2), call("__kt_chan_take", alloc::vec![v("__t")])])),
+                                Stmt::ExprStmt(call("__coro_settle", alloc::vec![v("sched"), v("box"), v("__v")])),
+                                Stmt::Return(iv(0)),
+                            ], alloc::vec![]),
+                        ], alloc::vec![]),
+                        // kind 2: timeout elapsed
+                        Stmt::If(eq(v("__k"), iv(2)), alloc::vec![
+                            letset("__t", idx(v("__b"), 1)),
+                            Stmt::If(E::Bin(BinOp::Ge, Box::new(idx(v("sched"), 0)), Box::new(add(v("start"), v("__t")))), alloc::vec![
+                                letset("__v", call("__apply", alloc::vec![idx(v("__b"), 2), iv(0)])),
+                                Stmt::ExprStmt(call("__coro_settle", alloc::vec![v("sched"), v("box"), v("__v")])),
+                                Stmt::Return(iv(0)),
+                            ], alloc::vec![]),
+                        ], alloc::vec![]),
+                        assign("__i", add(v("__i"), iv(1))),
+                    ]),
+                    // not ready: compute the next scheduler time at which to re-check
+                    letset("__nd", iv(-1)),
+                    letset("__i", iv(0)),
+                    Stmt::While(lt(v("__i"), v("__n")), alloc::vec![
+                        letset("__b", E::Index(Box::new(v("branches")), Box::new(v("__i")))),
+                        letset("__k", idx(v("__b"), 0)),
+                        Stmt::If(eq(v("__k"), iv(0)), alloc::vec![
+                            letset("__t", idx(v("__b"), 1)),
+                            letset("__m", iv(-1)),
+                            letset("__j", iv(0)),
+                            Stmt::While(lt(v("__j"), len(idx(v("sched"), 1))), alloc::vec![
+                                letset("__p", E::Index(Box::new(idx(v("sched"), 1)), Box::new(v("__j")))),
+                                Stmt::If(eq(idx(v("__p"), 1), v("__t")), alloc::vec![
+                                    Stmt::If(lor(eq(v("__m"), iv(-1)), lt(idx(v("__p"), 0), v("__m"))), alloc::vec![assign("__m", idx(v("__p"), 0))], alloc::vec![]),
+                                ], alloc::vec![]),
+                                assign("__j", add(v("__j"), iv(1))),
+                            ]),
+                            Stmt::If(E::Bin(BinOp::Ne, Box::new(v("__m")), Box::new(iv(-1))), alloc::vec![
+                                Stmt::If(lor(eq(v("__nd"), iv(-1)), lt(v("__m"), v("__nd"))), alloc::vec![assign("__nd", v("__m"))], alloc::vec![]),
+                            ], alloc::vec![]),
+                        ], alloc::vec![]),
+                        Stmt::If(eq(v("__k"), iv(1)), alloc::vec![
+                            letset("__m", iv(-1)),
+                            letset("__j", iv(0)),
+                            Stmt::While(lt(v("__j"), len(idx(v("sched"), 1))), alloc::vec![
+                                letset("__p", E::Index(Box::new(idx(v("sched"), 1)), Box::new(v("__j")))),
+                                Stmt::If(lor(eq(v("__m"), iv(-1)), lt(idx(v("__p"), 0), v("__m"))), alloc::vec![assign("__m", idx(v("__p"), 0))], alloc::vec![]),
+                                assign("__j", add(v("__j"), iv(1))),
+                            ]),
+                            Stmt::If(E::Bin(BinOp::Ne, Box::new(v("__m")), Box::new(iv(-1))), alloc::vec![
+                                Stmt::If(lor(eq(v("__nd"), iv(-1)), lt(v("__m"), v("__nd"))), alloc::vec![assign("__nd", v("__m"))], alloc::vec![]),
+                            ], alloc::vec![]),
+                        ], alloc::vec![]),
+                        Stmt::If(eq(v("__k"), iv(2)), alloc::vec![
+                            letset("__tt", add(v("start"), idx(v("__b"), 1))),
+                            Stmt::If(lor(eq(v("__nd"), iv(-1)), lt(v("__tt"), v("__nd"))), alloc::vec![assign("__nd", v("__tt"))], alloc::vec![]),
+                        ], alloc::vec![]),
+                        assign("__i", add(v("__i"), iv(1))),
+                    ]),
+                    Stmt::If(E::Bin(BinOp::Ne, Box::new(v("__nd")), Box::new(iv(-1))), alloc::vec![
+                        letset("__cont", E::Lambda(alloc::vec![String::from("__v")], alloc::vec![
+                            Stmt::ExprStmt(call("__kt_select_poll", alloc::vec![v("sched"), v("box"), v("branches"), v("start")])),
+                        ])),
+                        Stmt::ExprStmt(call("__sched_push", alloc::vec![v("sched"), v("__nd"), v("box"), v("__cont"), iv(0), iv(0)])),
+                    ], alloc::vec![]),
+                    Stmt::Return(iv(0)),
+                ];
+                let _ = &mut poll_body;
+                ordered.push(mkfn("__kt_select_poll", alloc::vec![("sched", Ty::I64), ("box", Ty::I64), ("branches", Ty::I64), ("start", Ty::I64)], poll_body));
+            }
             // __kt_lazy_get(lazy_obj) -> value: compute the thunk once then memoize.
             ordered.push(mkfn("__kt_lazy_get", alloc::vec![("o", Ty::I64)], alloc::vec![
                 Stmt::If(eq(idx(v("o"), 0), iv(0)), alloc::vec![
@@ -3435,6 +3548,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             _ => RecvKind::Unknown,
         },
         Expr::Method(r, m, _) if matches!(m.as_str(), "reverse" | "append" | "insert" | "delete" | "setLength") => recv_kind_of(em, r),
+        Expr::Method(_, m, _) if matches!(m.as_str(), "onReceive" | "onAwait") => RecvKind::Unknown,
         Expr::Method(_, m, _) => match m.as_str() {
             "toString" | "toUpperCase" | "toLowerCase" | "trim" | "substring" | "replace"
             | "charAt" | "upper" | "lower" | "strip" | "concat" | "uppercase" | "lowercase" | "replaceAll" => RecvKind::Str,
@@ -8298,6 +8412,36 @@ fn kotlin_rewrite_coro_expr(e: &mut Expr, suspend_names: &[String], ctr: &mut us
     match e {
         Expr::Call(name, args) => {
             let n = name.clone();
+            if n == "select" && !args.is_empty() {
+                // Kotlin `select<T> { branch; ... }` -> await a select over the branch descriptors.
+                if let Some(Expr::Lambda(_, body)) = args.last_mut() {
+                    let mut branches: Vec<Expr> = Vec::new();
+                    for st in body.iter() {
+                        let ex = match st {
+                            Stmt::ExprStmt(x) | Stmt::Return(x) => x,
+                            _ => continue,
+                        };
+                        match ex {
+                            Expr::Method(recv, m, targs) if m == "onAwait" && targs.len() == 1 => {
+                                branches.push(Expr::List(alloc::vec![Expr::Int(0), (**recv).clone(), targs[0].clone()]));
+                            }
+                            Expr::Method(recv, m, targs) if m == "onReceive" && targs.len() == 1 => {
+                                branches.push(Expr::List(alloc::vec![Expr::Int(1), (**recv).clone(), targs[0].clone()]));
+                            }
+                            Expr::Call(cn, ca) if cn == "onTimeout" && ca.len() == 2 => {
+                                branches.push(Expr::List(alloc::vec![Expr::Int(2), ca[0].clone(), ca[1].clone()]));
+                            }
+                            _ => {}
+                        }
+                    }
+                    let bl = Expr::List(branches);
+                    let call = Expr::Call(String::from("__kt_select"), alloc::vec![
+                        Expr::Var(String::from("__sched")), bl,
+                    ]);
+                    *e = Expr::Call(String::from("__await"), alloc::vec![call]);
+                    return;
+                }
+            }
             if n == "runBlocking" && !args.is_empty() {
                 if let Some(last) = args.last_mut() {
                     let body_opt = match last { Expr::Lambda(_, body) => Some(core::mem::take(body)), _ => None };
@@ -10743,6 +10887,16 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let lst = emit_expr(em, b, &args[0])?;
                 let val = emit_expr(em, b, &args[1])?;
                 return Ok(b.builtin(easy_lang_ir::B::Append, &[lst, val], Ty::Unit));
+            }
+            if name == "__list_pop" && args.len() == 1 {
+                let lst = emit_expr(em, b, &args[0])?;
+                return Ok(b.builtin(easy_lang_ir::B::Pop, &[lst], Ty::I64));
+            }
+            if name == "__kt_assign_idx" && args.len() == 3 {
+                let lst = emit_expr(em, b, &args[0])?;
+                let idx = emit_expr(em, b, &args[1])?;
+                let val = emit_expr(em, b, &args[2])?;
+                return Ok(b.coll_op(easy_lang_ir::CollOp::ListSet, &[lst, idx, val]));
             }
             if name == "__schedule" && args.len() == 1 {
                 let fv = emit_expr(em, b, &args[0])?;
@@ -14129,6 +14283,14 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         let one = b.const_i64(1);
                         return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, one]));
                     }
+                }
+                // Kotlin `coll.isEmpty` (Channel/List/Set/Map): empty when length == 0. Checked
+                // without static type info so captured variables inside lifted lambdas work too.
+                if fname == "isEmpty" {
+                    let rv = emit_expr(em, b, a)?;
+                    let n = b.coll_op(easy_lang_ir::CollOp::Len, &[rv]);
+                    let z = b.const_i64(0);
+                    return Ok(b.bin(BinOp::Eq, n, z));
                 }
                 if let Expr::Var(base) = &**a {
                     if base == "Dispatchers" {
