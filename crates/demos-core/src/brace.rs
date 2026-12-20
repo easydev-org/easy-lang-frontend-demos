@@ -4403,12 +4403,11 @@ impl P {
                         }
                         return Ok(Expr::Call(alloc::format!("__new_{}", w), Vec::new()));
                     }
-                    // Kotlin generic construction with arguments: `Channel<Int>(2)`.
+                    // Kotlin generic construction with arguments: `Channel<Int>(2)`,
+                    // `MutableSharedFlow<Int>(replay = 1)` (named arguments supported).
                     if self.syn.kotlin && self.at_op("(") {
-                        self.i += 1;
-                        let mut args = Vec::new();
-                        if !self.at_op(")") { loop { args.push(self.expr()?); if self.at_op(",") { self.i += 1; } else { break; } } }
-                        self.eat_op(")")?;
+                        self.i += 1; // consume '(' — parse_call_args expects it consumed
+                        let args = self.parse_call_args()?;
                         return Ok(Expr::Call(alloc::format!("__new_{}", w), args));
                     }
                     self.i = save; // not a generic construction; rewind
