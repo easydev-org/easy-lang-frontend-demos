@@ -3452,6 +3452,13 @@ fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
             }
         }
         if let Expr::Method(r, m, _) = rhs {
+            if let Some(ncls) = jamo_net_class_of(em, rhs) {
+                let mapped = match ncls {
+                    "Locale" => "java/util/Locale", "Currency" => "java/util/Currency", other => other,
+                };
+                em.var_types.borrow_mut().insert(var.to_string(), String::from(mapped));
+                return;
+            }
             if m == "openConnection" && jamo_net_class_of(em, r) == Some("URL") {
                 em.var_types.borrow_mut().insert(var.to_string(), String::from("java/net/HttpURLConnection"));
                 return;
@@ -4845,6 +4852,11 @@ fn jamo_net_class_of(em: &Emitter, e: &Expr) -> Option<&'static str> {
                 _ => return None,
             }
         }
+        Expr::Method(r, m, _) => match (&**r, m.as_str()) {
+            (Expr::Var(c), _) if c == "Locale" && matches!(m.as_str(), "getDefault" | "forLanguageTag" | "getAvailableLocales") => String::from("Locale"),
+            (Expr::Var(c), _) if c == "Currency" && m.as_str() == "getInstance" => String::from("Currency"),
+            _ => return None,
+        },
         Expr::Call(n, _) => {
             let raw = n.strip_prefix("__new_").unwrap_or(n);
             match raw {
