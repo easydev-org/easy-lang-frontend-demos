@@ -4152,6 +4152,7 @@ impl P {
                         | "Optional" | "HashSet" | "LinkedHashSet" | "TreeSet" | "ArrayDeque" | "Deque" | "BigInteger"
                         | "LocalDate" | "LocalTime" | "LocalDateTime" | "Instant" | "Duration" | "Period" | "DateTimeFormatter" | "DayOfWeek" | "Month" | "Paths" | "Path" | "Files" | "Stream" | "IntStream" | "Collectors" | "Comparator"
                         | "URI" | "URL" | "URLEncoder" | "URLDecoder" | "Timestamp" | "java.sql.Date" | "java.sql.Time" | "java.sql.Timestamp"
+                        | "DriverManager" | "Class"
                         | "int" | "long" | "double" | "float" | "bool" | "string" | "char" | "decimal"
                         | "JSON" | "Object" | "Array" | "Number" | "Date" | "RegExp" | "Promise" | "Task" | "Thread")
                         // Java qualified static calls (`java.sql.Date.valueOf(...)`): keep the full path.

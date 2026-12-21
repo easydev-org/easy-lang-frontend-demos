@@ -13,7 +13,9 @@
 //! `java.util.concurrent` (atomics, `CountDownLatch`, `ConcurrentHashMap`, copy-on-write and
 //! concurrent collections, `ReentrantLock`, `Semaphore`, `TimeUnit`, `ThreadLocal`), and
 //! `java.net`/`java.sql` (`URLEncoder`/`URLDecoder`, `URI`, `URL`, `java.sql.Date`/`Time`/
-//! `Timestamp`), live `Socket`/`ServerSocket`/`java.io` stream I/O, `HttpURLConnection`
+//! `Timestamp`), JDBC (`DriverManager`/`Connection`/`Statement`/`PreparedStatement`/`ResultSet`
+//! over real SQLite in the interpreter and real `java.sql.*` calls on the JVM target),
+//! live `Socket`/`ServerSocket`/`java.io` stream I/O, `HttpURLConnection`
 //! HTTP client I/O and `javax.net.ssl.HttpsURLConnection` TLS client I/O (real host TLS in the
 //! interpreter, real JDK calls on the JVM target), and `Locale`/`Currency` locale-sensitive formatting on the JVM target,
 //! mirrored in the reference interpreter.

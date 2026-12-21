@@ -241,6 +241,7 @@ fn is_lib_class(n: &str) -> bool {
         | "Optional" | "HashSet" | "LinkedHashSet" | "TreeSet" | "ArrayDeque" | "Deque" | "BigInteger"
         | "TimeUnit" | "ThreadLocal" | "URI" | "URL" | "URLEncoder" | "URLDecoder" | "Timestamp"
         | "ServerSocket" | "Socket" | "InetSocketAddress" | "OutputStream" | "InputStream" | "HttpURLConnection" | "HttpsURLConnection"
+        | "DriverManager" | "Connection" | "Statement" | "PreparedStatement" | "ResultSet" | "ResultSetMetaData"
         | "DynamicLibrary"
         | "Integer" | "Long" | "Int32" | "Console" | "Double" | "Float" | "Short" | "Byte" | "System"
         | "int" | "long" | "double" | "float" | "bool" | "string" | "char" | "decimal"
@@ -3470,6 +3471,12 @@ fn jamo_dyn_str_expr(em: &Emitter, e: &Expr) -> bool {
             _ => false,
         },
         Expr::Var(v) => em.var_type_names.get(v).map(|t| t == "Object" || t == "String").unwrap_or(false),
+        // JDBC getters: `rs.getInt(...)`/`rs.getLong(...)`/`rs.getDouble(...)`/`rs.getBoolean(...)`
+        // return statically-typed primitives; a string `+` converts them at runtime via
+        // `String.valueOf` (and `ValToStr` on the JVM target) — never re-tag as an existing string.
+        Expr::Method(r, m, _) if matches!(m.as_str(), "getInt" | "getLong" | "getDouble" | "getBoolean" | "getString") => {
+            matches!(recv_cls_of(em, r).as_deref(), Some("ResultSet"))
+        }
         _ => false,
     }
 }
@@ -3982,6 +3989,30 @@ fn proxy_expr_iface(e: &Expr) -> Option<String> {
         _ => proxy_new_iface(e),
     }
 }
+/// Is `c` one of the hosted JDBC types (`Connection`, `Statement`, ...)?
+fn jamo_jdbc_simple(c: &str) -> Option<&'static str> {
+    let last = c.rsplit(['.', '/']).next().unwrap_or(c).trim_end_matches("<>");
+    Some(match last {
+        "Connection" => "Connection", "Statement" => "Statement", "PreparedStatement" => "PreparedStatement",
+        "CallableStatement" => "PreparedStatement", "ResultSet" => "ResultSet",
+        "ResultSetMetaData" => "ResultSetMetaData", "DriverManager" => "DriverManager",
+        _ => return None,
+    })
+}
+
+/// JDBC result class of a method on a JDBC receiver.
+fn jamo_jdbc_method_result(cls: &str, m: &str) -> Option<&'static str> {
+    match (cls, m) {
+        ("DriverManager", "getConnection") => Some("Connection"),
+        ("Connection", "createStatement") => Some("Statement"),
+        ("Connection", "prepareStatement" | "prepareCall") => Some("PreparedStatement"),
+        ("Statement" | "PreparedStatement", "executeQuery") => Some("ResultSet"),
+        ("Statement" | "PreparedStatement", "getResultSet") => Some("ResultSet"),
+        ("ResultSet", "getMetaData") => Some("ResultSetMetaData"),
+        _ => None,
+    }
+}
+
 fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
     if em.host_jvm {
         if matches!(rhs, Expr::ClosureRef(..) | Expr::FnRef(_) | Expr::Lambda(..) | Expr::NamedLambda(..)) {
@@ -4036,6 +4067,24 @@ fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
         }
     }
     if em.host_jvm {
+        // Hosted JDBC objects: track the declared type (or the result type of a JDBC call).
+        if let Some(t) = em.var_type_names.get(var).and_then(|t| jamo_jdbc_simple(t)) {
+            em.var_types.borrow_mut().insert(var.to_string(), String::from(t));
+            return;
+        }
+        if let Expr::Method(r, m, _) = rhs {
+            if let Some(rc) = match &**r {
+                Expr::Var(v) => em.var_types.borrow().get(v).cloned(),
+                _ => None,
+            } {
+                if let Some(simple) = jamo_jdbc_simple(&rc) {
+                    if let Some(res) = jamo_jdbc_method_result(simple, m) {
+                        em.var_types.borrow_mut().insert(var.to_string(), String::from(res));
+                        return;
+                    }
+                }
+            }
+        }
         if let Expr::Call(cn, ca) = rhs {
             if cn == "__cast" && ca.len() == 2 {
                 if let Expr::Str(t) = &ca[0] {
@@ -5782,6 +5831,25 @@ fn emit_host_jvm_static(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Exp
             _ => {}
         }
     }
+    if cls == "DriverManager" || cls == "java.sql.DriverManager" {
+        match q {
+            "getConnection" if args.len() >= 1 => {
+                let url = emit_expr(em, b, &args[0])?;
+                let s = b.call_extern("ext/jvm/box-str(J)J", &[url], Ty::I64);
+                return Ok(Some(b.call_extern(&jvm_sym_type("java/sql/DriverManager", "getConnection", "(Ljava/lang/String;)Ljava/sql/Connection;"), &[s], Ty::I64)));
+            }
+            _ => {}
+        }
+    }
+    if cls == "Class" || cls == "java.lang.Class" {
+        if q == "forName" && args.len() == 1 {
+            // `Class.forName("org.sqlite.JDBC")` — register the JDBC driver (JDBC 4 auto-loads it on
+            // the JVM target; the interpreter's SQLite backend is built in).
+            let n = emit_expr(em, b, &args[0])?;
+            let s = b.call_extern("ext/jvm/box-str(J)J", &[n], Ty::I64);
+            return Ok(Some(b.call_extern(&jvm_sym_type("java/lang/Class", "forName", "(Ljava/lang/String;)Ljava/lang/Class;"), &[s], Ty::I64)));
+        }
+    }
     if cls == "Proxy" || cls == "java.lang.reflect.Proxy" {
         match q {
             "newProxyInstance" if args.len() == 3 => {
@@ -6166,6 +6234,133 @@ fn emit_host_jvm_static(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Exp
 /// Hosted-JVM method dispatch for stdlib objects (StringBuilder / HashMap): emits real
 /// `ext/jvm/obj-method/...` calls. Returns `None` when the method is not one of the mapped ones
 /// (caller falls back to the portable builtin simulation).
+/// Emit a hosted JDBC method call (`java.sql.*`) as a real JDK call on the JVM target.
+fn jamo_jdbc_method(
+    em: &Emitter, b: &mut FnBuilder, cls: &str, name: &str,
+    recv: u32, av: &[u32], margs: &[Expr],
+) -> Result<Option<u32>, String> {
+    use easy_lang_ir::Ty;
+    let _ = (em, margs);
+    let obj = |b: &mut FnBuilder, owner: &str, m: &str, desc: &str, vals: &[u32], ty: Ty| -> u32 {
+        b.call_extern(&jvm_sym_obj(owner, m, desc), vals, ty)
+    };
+    let iface = |b: &mut FnBuilder, owner: &str, m: &str, desc: &str, vals: &[u32], ty: Ty| -> u32 {
+        b.call_extern(&jvm_sym_iface(owner, m, desc), vals, ty)
+    };
+    let sarg = |b: &mut FnBuilder, v: u32| -> u32 { b.call_extern("ext/jvm/box-str(J)J", &[v], Ty::I64) };
+    match cls {
+        "Connection" => match name {
+            "createStatement" if av.is_empty() => return Ok(Some(iface(b, "java/sql/Connection", "createStatement", "()Ljava/sql/Statement;", &[recv], Ty::I64))),
+            "prepareStatement" if av.len() == 1 => {
+                let s = sarg(b, av[0]);
+                return Ok(Some(iface(b, "java/sql/Connection", "prepareStatement", "(Ljava/lang/String;)Ljava/sql/PreparedStatement;", &[recv, s], Ty::I64)));
+            }
+            "close" if av.is_empty() => { iface(b, "java/sql/Connection", "close", "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            "isClosed" if av.is_empty() => return Ok(Some(iface(b, "java/sql/Connection", "isClosed", "()Z", &[recv], Ty::Bool))),
+            "setAutoCommit" if av.len() == 1 => { iface(b, "java/sql/Connection", "setAutoCommit", "(Z)V", &[recv, av[0]], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            "getAutoCommit" if av.is_empty() => return Ok(Some(iface(b, "java/sql/Connection", "getAutoCommit", "()Z", &[recv], Ty::Bool))),
+            "commit" | "rollback" if av.is_empty() => { iface(b, "java/sql/Connection", name, "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            _ => {}
+        },
+        "Statement" | "PreparedStatement" => match name {
+            "executeQuery" if av.len() == 1 => {
+                let s = sarg(b, av[0]);
+                return Ok(Some(iface(b, "java/sql/Statement", "executeQuery", "(Ljava/lang/String;)Ljava/sql/ResultSet;", &[recv, s], Ty::I64)));
+            }
+            "executeQuery" if av.is_empty() && cls == "PreparedStatement" => {
+                return Ok(Some(iface(b, "java/sql/PreparedStatement", "executeQuery", "()Ljava/sql/ResultSet;", &[recv], Ty::I64)));
+            }
+            "executeUpdate" if av.len() == 1 => {
+                let s = sarg(b, av[0]);
+                return Ok(Some(iface(b, "java/sql/Statement", "executeUpdate", "(Ljava/lang/String;)I", &[recv, s], Ty::I64)));
+            }
+            "executeUpdate" if av.is_empty() && cls == "PreparedStatement" => {
+                return Ok(Some(iface(b, "java/sql/PreparedStatement", "executeUpdate", "()I", &[recv], Ty::I64)));
+            }
+            "execute" if av.len() == 1 => {
+                let s = sarg(b, av[0]);
+                return Ok(Some(iface(b, "java/sql/Statement", "execute", "(Ljava/lang/String;)Z", &[recv, s], Ty::Bool)));
+            }
+            "execute" if av.is_empty() && cls == "PreparedStatement" => {
+                return Ok(Some(iface(b, "java/sql/PreparedStatement", "execute", "()Z", &[recv], Ty::Bool)));
+            }
+            "close" if av.is_empty() => { iface(b, "java/sql/Statement", "close", "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            "isClosed" if av.is_empty() => return Ok(Some(iface(b, "java/sql/Statement", "isClosed", "()Z", &[recv], Ty::Bool))),
+            "getUpdateCount" if av.is_empty() => return Ok(Some(iface(b, "java/sql/Statement", "getUpdateCount", "()I", &[recv], Ty::I64))),
+            "setInt" if av.len() == 2 => { iface(b, "java/sql/PreparedStatement", "setInt", "(II)V", &[recv, av[0], av[1]], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            "setLong" if av.len() == 2 => { iface(b, "java/sql/PreparedStatement", "setLong", "(IJ)V", &[recv, av[0], av[1]], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            "setDouble" | "setFloat" if av.len() == 2 => {
+                let d = if matches!(b.ty_of(av[1]), Ty::F64) { av[1] } else { b.builtin(easy_lang_ir::B::ToDouble, &[av[1]], Ty::F64) };
+                iface(b, "java/sql/PreparedStatement", name, "(ID)V", &[recv, av[0], d], Ty::Unit); return Ok(Some(b.const_i64(0)));
+            }
+            "setString" if av.len() == 2 => {
+                let s = sarg(b, av[1]);
+                iface(b, "java/sql/PreparedStatement", "setString", "(ILjava/lang/String;)V", &[recv, av[0], s], Ty::Unit); return Ok(Some(b.const_i64(0)));
+            }
+            "setBoolean" if av.len() == 2 => { iface(b, "java/sql/PreparedStatement", "setBoolean", "(IZ)V", &[recv, av[0], av[1]], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            "setNull" if av.len() == 2 => { iface(b, "java/sql/PreparedStatement", "setNull", "(II)V", &[recv, av[0], av[1]], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            "setObject" if av.len() == 2 => {
+                let v = b.call_extern("ext/jvm/box-int(J)J", &[av[1]], Ty::I64);
+                iface(b, "java/sql/PreparedStatement", "setObject", "(ILjava/lang/Object;)V", &[recv, av[0], v], Ty::Unit); return Ok(Some(b.const_i64(0)));
+            }
+            "clearParameters" if av.is_empty() => { iface(b, "java/sql/PreparedStatement", "clearParameters", "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            _ => {}
+        },
+        "ResultSet" => match name {
+            "next" if av.is_empty() => return Ok(Some(iface(b, "java/sql/ResultSet", "next", "()Z", &[recv], Ty::Bool))),
+            "close" if av.is_empty() => { iface(b, "java/sql/ResultSet", "close", "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            "isClosed" if av.is_empty() => return Ok(Some(iface(b, "java/sql/ResultSet", "isClosed", "()Z", &[recv], Ty::Bool))),
+            "wasNull" if av.is_empty() => return Ok(Some(iface(b, "java/sql/ResultSet", "wasNull", "()Z", &[recv], Ty::Bool))),
+            "getRow" if av.is_empty() => return Ok(Some(iface(b, "java/sql/ResultSet", "getRow", "()I", &[recv], Ty::I64))),
+            "findColumn" if av.len() == 1 => {
+                let s = sarg(b, av[0]);
+                return Ok(Some(iface(b, "java/sql/ResultSet", "findColumn", "(Ljava/lang/String;)I", &[recv, s], Ty::I64)));
+            }
+            "getMetaData" if av.is_empty() => return Ok(Some(iface(b, "java/sql/ResultSet", "getMetaData", "()Ljava/sql/ResultSetMetaData;", &[recv], Ty::I64))),
+            "getInt" | "getLong" | "getShort" | "getByte" if av.len() == 1 => {
+                let rd = match name { "getLong" => "J", "getShort" => "S", "getByte" => "B", _ => "I" };
+                return Ok(Some(jdbc_getter(b, iface, recv, av[0], margs.first(), name, rd, Ty::I64)));
+            }
+            "getDouble" | "getFloat" if av.len() == 1 => {
+                return Ok(Some(jdbc_getter(b, iface, recv, av[0], margs.first(), name, "D", Ty::F64)));
+            }
+            "getBoolean" if av.len() == 1 => {
+                return Ok(Some(jdbc_getter(b, iface, recv, av[0], margs.first(), name, "Z", Ty::Bool)));
+            }
+            "getString" if av.len() == 1 => {
+                return Ok(Some(jdbc_getter(b, iface, recv, av[0], margs.first(), name, "Ljava/lang/String;", Ty::Str)));
+            }
+            "getObject" if av.len() == 1 => {
+                let raw = jdbc_getter(b, iface, recv, av[0], margs.first(), name, "Ljava/lang/Object;", Ty::I64);
+                return Ok(Some(b.call_extern("ext/jvm/unbox(J)J", &[raw], Ty::I64)));
+            }
+            _ => {}
+        },
+        "ResultSetMetaData" => match name {
+            "getColumnCount" if av.is_empty() => return Ok(Some(iface(b, "java/sql/ResultSetMetaData", "getColumnCount", "()I", &[recv], Ty::I64))),
+            "getColumnLabel" | "getColumnName" if av.len() == 1 => {
+                return Ok(Some(iface(b, "java/sql/ResultSetMetaData", name, "(I)Ljava/lang/String;", &[recv, av[0]], Ty::Str)));
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+    Ok(None)
+}
+
+/// `rs.getX(col)`: a 1-based integer index or a column-label string selects the overload.
+fn jdbc_getter<F: Fn(&mut FnBuilder, &str, &str, &str, &[u32], easy_lang_ir::Ty) -> u32>(
+    b: &mut FnBuilder, iface: F, recv: u32, col: u32, col_expr: Option<&Expr>, name: &str, ret_desc: &str, ty: easy_lang_ir::Ty,
+) -> u32 {
+    let desc = alloc::format!("(I){}", ret_desc);
+    if matches!(col_expr, Some(Expr::Str(_))) || matches!(b.ty_of(col), easy_lang_ir::Ty::Str) {
+        let s = b.call_extern("ext/jvm/box-str(J)J", &[col], easy_lang_ir::Ty::I64);
+        let d = alloc::format!("(Ljava/lang/String;){}", ret_desc);
+        return iface(b, "java/sql/ResultSet", name, &d, &[recv, s], ty);
+    }
+    iface(b, "java/sql/ResultSet", name, &desc, &[recv, col], ty)
+}
+
 fn emit_host_jvm_method(
     em: &Emitter, b: &mut FnBuilder, kind: RecvKind, name: &str,
     recv: u32, recv_expr: &Expr, av: &[u32], margs: &[Expr],
@@ -6198,6 +6393,12 @@ fn emit_host_jvm_method(
         }
         _ => None,
     };
+    // Hosted JDBC (`java.sql.Connection`/`Statement`/`PreparedStatement`/`ResultSet`).
+    if em.host_jvm {
+        if let Some(jc) = recv_class.as_deref().and_then(jamo_jdbc_simple) {
+            if let Some(v) = jamo_jdbc_method(em, b, jc, name, recv, av, margs)? { return Ok(Some(v)); }
+        }
+    }
     // java.net URI/URL and java.sql Date/Time/Timestamp.
     if let Some(ncls) = jamo_net_class_of(em, recv_expr) {
         if let Some(v) = jamo_net_method(em, b, ncls, name, recv, av, margs)? { return Ok(Some(v)); }
@@ -12129,10 +12330,19 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if *op == BinOp::Add {
                 let ls = expr_is_str(em, l);
                 let rs = expr_is_str(em, r);
+                // Hosted JVM: String.valueOf for float/bool operands keeps the typed value
+                // (a double must not be truncated to a long word before stringification).
+                let jvm_value_of = |b: &mut FnBuilder, v: u32| -> u32 {
+                    match b.ty_of(v) {
+                        Ty::F64 | Ty::F32 => b.call_extern(&jvm_sym_type("java/lang/String", "valueOf", "(D)Ljava/lang/String;"), &[v], Ty::Str),
+                        Ty::Bool => b.call_extern(&jvm_sym_type("java/lang/String", "valueOf", "(Z)Ljava/lang/String;"), &[v], Ty::Str),
+                        _ => b.builtin(easy_lang_ir::B::Str, &[v], Ty::Str),
+                    }
+                };
                 if ls && !rs {
-                    rv = if jamo_dyn_str_expr(em, r) { b.as_str(rv) } else { b.builtin(easy_lang_ir::B::Str, &[rv], Ty::Str) };
+                    rv = if jamo_dyn_str_expr(em, r) { b.as_str(rv) } else if em.host_jvm { jvm_value_of(b, rv) } else { b.builtin(easy_lang_ir::B::Str, &[rv], Ty::Str) };
                 } else if rs && !ls {
-                    lv = if jamo_dyn_str_expr(em, l) { b.as_str(lv) } else { b.builtin(easy_lang_ir::B::Str, &[lv], Ty::Str) };
+                    lv = if jamo_dyn_str_expr(em, l) { b.as_str(lv) } else if em.host_jvm { jvm_value_of(b, lv) } else { b.builtin(easy_lang_ir::B::Str, &[lv], Ty::Str) };
                 }
             }
             // Dart `/` is always floating-point division (int / int -> double).
