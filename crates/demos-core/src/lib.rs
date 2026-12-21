@@ -1635,9 +1635,43 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     // Dart `dart:` library helpers: Random (Dart VM mix64 + MWC PRNG state).
     let dart_uses_lib = ast.dart && (ast.funcs.iter().any(|f| f.body.iter().any(stmt_uses_dart_lib))
         || ast.structs.iter().any(|sd| sd.methods.iter().any(|m| m.body.iter().any(stmt_uses_dart_lib))));
+    fn stmts_have_to_collection(body: &[Stmt]) -> bool {
+        fn expr_has(e: &Expr) -> bool {
+            match e {
+                Expr::Call(n, a) => n == "Collectors.toCollection" || a.iter().any(expr_has),
+                Expr::Method(r, _, a) => expr_has(r) || a.iter().any(expr_has),
+                Expr::Bin(_, a, b) => expr_has(a) || expr_has(b),
+                Expr::Neg(a) | Expr::Not(a) | Expr::Field(a, _) => expr_has(a),
+                Expr::Index(a, b) => expr_has(a) || expr_has(b),
+                Expr::List(xs) => xs.iter().any(expr_has),
+                Expr::Lambda(_, b) | Expr::NamedLambda(_, _, b) => stmts_have_to_collection(b),
+                _ => false,
+            }
+        }
+        body.iter().any(|st| match st {
+            Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => expr_has(e),
+            Stmt::If(c, t, f) => expr_has(c) || stmts_have_to_collection(t) || stmts_have_to_collection(f),
+            Stmt::While(c, b) => expr_has(c) || stmts_have_to_collection(b),
+            Stmt::Block(b) => stmts_have_to_collection(b),
+            Stmt::ForEach(_, c, b) => expr_has(c) || stmts_have_to_collection(b),
+            Stmt::Try(t, _, _, h, fin) => stmts_have_to_collection(t) || stmts_have_to_collection(h) || stmts_have_to_collection(fin),
+            _ => false,
+        })
+    }
+    let jamo_coll_uses = em.host_jvm && (ast.funcs.iter().any(|f| stmts_have_to_collection(&f.body))
+        || ast.structs.iter().any(|sd| sd.methods.iter().any(|m| stmts_have_to_collection(&m.body))));
     if dart_uses_lib {
         em.dart_lib_used.set(true);
         for h in dart_lib_funcs() { ordered.push(h); }
+    }
+    if jamo_coll_uses {
+        // Supplier for `Collectors.toCollection(ArrayList::new)`: returns a fresh JDK list object.
+        ordered.push(Func {
+            name: String::from("__jamo_new_arraylist"), tparams: Vec::new(),
+            params: Vec::new(), ret: Ty::I64,
+            body: alloc::vec![Stmt::Return(Expr::Call(String::from("__jdk_new_arraylist"), Vec::new()))],
+            is_static: false, is_export: false, defaults: Vec::new(),
+        });
     }
     if em.host_jvm && ordered.iter().any(|f| f.body.iter().any(jamo_stmt_uses_reflect)) {
         em.jamo_reflect_used.set(true);
@@ -3551,7 +3585,7 @@ fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
         return;
     }
     if let Expr::Method(r, m, _) = rhs {
-        if jamo_stream_class_of(em, r).is_some() && matches!(m.as_str(), "findFirst" | "max" | "min") {
+        if jamo_stream_class_of(em, r).is_some() && matches!(m.as_str(), "findFirst" | "findAny" | "max" | "min") {
             let c = if jamo_stream_class_of(em, r) == Some("IntStream") { "OptionalInt" } else { "Optional" };
             em.var_types.borrow_mut().insert(var.to_string(), String::from(c));
             return;
@@ -4403,6 +4437,15 @@ fn jamo_stream_terminal_scalar(em: &Emitter, e: &Expr) -> bool {
                 },
                 _ => false,
             };
+            let is_map_collector = match e {
+                Expr::Method(_, _, args) if !args.is_empty() => match &args[0] {
+                    Expr::Method(rr, mm, _) => matches!(mm.as_str(), "groupingBy" | "partitioningBy") && matches!(&**rr, Expr::Var(v) if v == "Collectors"),
+                    Expr::Call(n, _) => n == "Collectors.groupingBy" || n == "Collectors.partitioningBy",
+                    _ => false,
+                },
+                _ => false,
+            };
+            if is_map_collector { return true; }
             return !is_list_collector;
         }
     }
@@ -4412,7 +4455,7 @@ fn jamo_stream_terminal_scalar(em: &Emitter, e: &Expr) -> bool {
 /// Expression that yields a JDK `Optional`/`OptionalInt` (printed via `toString()` on the JVM).
 fn jamo_stream_optional_expr(em: &Emitter, e: &Expr) -> bool {
     if let Expr::Method(r, m, _) = e {
-        if matches!(m.as_str(), "findFirst" | "max" | "min") && jamo_stream_class_of(em, r).is_some() {
+        if matches!(m.as_str(), "findFirst" | "findAny" | "max" | "min") && jamo_stream_class_of(em, r).is_some() {
             return true;
         }
         if m == "reduce" { return matches!(e, Expr::Method(_, _, a) if a.len() == 1); }
@@ -4447,6 +4490,11 @@ fn emit_host_jvm_stream_method(
         b.call_extern("ext/jvm/stream-adapter(J)J", &[x], Ty::I64)
     };
     match name {
+        "parallel" | "sequential" | "unordered" if av.is_empty() => {
+            // Declared on `BaseStream` as `()LBaseStream;` (covariant return); invokeinterface on
+            // that interface matches the real JDK descriptor.
+            return Ok(Some(call_iface(b, "java/util/stream/BaseStream", name, "()Ljava/util/stream/BaseStream;", &[recv], Ty::I64)));
+        }
         "filter" if av.len() == 1 => {
             let a = adapter(b, av[0]);
             let iface = if cls == "IntStream" { "java/util/function/IntPredicate" } else { "java/util/function/Predicate" };
@@ -4507,7 +4555,7 @@ fn emit_host_jvm_stream_method(
         "sum" if av.is_empty() => {
             return Ok(Some(call_iface(b, "java/util/stream/IntStream", "sum", "()I", &[recv], Ty::I64)));
         }
-        "findFirst" if av.is_empty() => {
+        "findFirst" | "findAny" if av.is_empty() => {
             let desc = if cls == "IntStream" { "()Ljava/util/OptionalInt;" } else { "()Ljava/util/Optional;" };
             return Ok(Some(call_iface(b, owner, "findFirst", desc, &[recv], Ty::I64)));
         }
@@ -4542,19 +4590,25 @@ fn emit_host_jvm_stream_method(
         "collect" if av.len() == 1 => {
             // The collector argument is already a JDK Collector object handle (Collectors.toList()).
             let raw = call_iface(b, owner, "collect", "(Ljava/util/stream/Collector;)Ljava/lang/Object;", &[recv, av[0]], Ty::I64);
-            // joining/counting produce a scalar (String/long); toList/toSet a java.util.List.
-            let scalar = match &margs[0] {
-                Expr::Method(r, m, _) if m == "joining" || m == "counting" => matches!(&**r, Expr::Var(v) if v == "Collectors"),
-                Expr::Call(n, _) if n == "Collectors.joining" || n == "Collectors.counting" => true,
-                _ => false,
+            // Determine result shape from the collector expression.
+            let m = match &margs[0] {
+                Expr::Method(r, m, _) if matches!(&**r, Expr::Var(v) if v == "Collectors") => m.as_str(),
+                Expr::Call(n, _) => n.strip_prefix("Collectors.").unwrap_or(""),
+                _ => "",
             };
-            let is_joining = match &margs[0] {
-                Expr::Method(r, m, _) => m == "joining" && matches!(&**r, Expr::Var(v) if v == "Collectors"),
-                Expr::Call(n, _) => n == "Collectors.joining",
-                _ => false,
-            };
-            if is_joining { return Ok(Some(b.call_extern("ext/jvm/unbox-str(J)J", &[raw], Ty::Str))); }
-            if scalar { return Ok(Some(b.call_extern("ext/jvm/unbox(J)J", &[raw], Ty::I64))); }
+            let str_ret = m == "joining";
+            let scalar = matches!(m, "counting" | "summingInt" | "summingDouble" | "averagingInt" | "summarizingInt");
+            let map_ret = matches!(m, "groupingBy" | "partitioningBy");
+            if str_ret { return Ok(Some(b.call_extern("ext/jvm/unbox-str(J)J", &[raw], Ty::Str))); }
+            if scalar {
+                if matches!(m, "summingDouble" | "averagingInt") {
+                    // Double result: unbox to a double-valued word (F64) instead of truncating.
+                    let iw = b.call_extern("ext/jvm/unbox(J)J", &[raw], Ty::I64);
+                    return Ok(Some(b.call_extern("ext/jvm/unbox-double(J)D", &[raw], Ty::F64)));
+                }
+                return Ok(Some(b.call_extern("ext/jvm/unbox(J)J", &[raw], Ty::I64)));
+            }
+            if map_ret { return Ok(Some(b.call_extern("ext/jvm/obj-to-str(J)J", &[raw], Ty::Str))); }
             return Ok(Some(b.call_extern("ext/jvm/list-from-obj(J)J", &[raw], Ty::Unit)));
         }
         "toList" if av.is_empty() => {
@@ -5210,9 +5264,6 @@ fn emit_host_jvm_static(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Exp
         ("Collectors", "toSet") if args.is_empty() => {
             return Ok(Some(b.call_extern(&jvm_sym_type("java/util/stream/Collectors", "toSet", "()Ljava/util/stream/Collector;"), &[], Ty::I64)));
         }
-        ("Collectors", "toCollection") if !args.is_empty() => {
-            return Ok(None);
-        }
         ("Collections", "reverseOrder") if args.is_empty() => {
             return Ok(Some(b.call_extern(&jvm_sym_type("java/util/Collections", "reverseOrder", "()Ljava/util/Comparator;"), &[], Ty::I64)));
         }
@@ -5225,10 +5276,68 @@ fn emit_host_jvm_static(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Exp
                 let cs = b.call_extern("ext/jvm/box-str(J)J", &[sep], Ty::I64);
                 return Ok(Some(b.call_extern(&jvm_sym_type("java/util/stream/Collectors", "joining", "(Ljava/lang/CharSequence;)Ljava/util/stream/Collector;"), &[cs], Ty::I64)));
             }
+            if args.len() == 3 {
+                let sep = emit_expr(em, b, &args[0])?;
+                let pre = emit_expr(em, b, &args[1])?;
+                let suf = emit_expr(em, b, &args[2])?;
+                let cs = b.call_extern("ext/jvm/box-str(J)J", &[sep], Ty::I64);
+                let cp = b.call_extern("ext/jvm/box-str(J)J", &[pre], Ty::I64);
+                let cf = b.call_extern("ext/jvm/box-str(J)J", &[suf], Ty::I64);
+                return Ok(Some(b.call_extern(&jvm_sym_type("java/util/stream/Collectors", "joining", "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Ljava/util/stream/Collector;"), &[cs, cp, cf], Ty::I64)));
+            }
             return Ok(None);
         }
         ("Collectors", "counting") if args.is_empty() => {
             return Ok(Some(b.call_extern(&jvm_sym_type("java/util/stream/Collectors", "counting", "()Ljava/util/stream/Collector;"), &[], Ty::I64)));
+        }
+        ("Collectors", "summingInt") if args.len() == 1 => {
+            let f = emit_expr(em, b, &args[0])?;
+            let a = b.call_extern("ext/jvm/stream-adapter(J)J", &[f], Ty::I64);
+            return Ok(Some(b.call_extern(&jvm_sym_type("java/util/stream/Collectors", "summingInt", "(Ljava/util/function/ToIntFunction;)Ljava/util/stream/Collector;"), &[a], Ty::I64)));
+        }
+        ("Collectors", "summingDouble") if args.len() == 1 => {
+            let f = emit_expr(em, b, &args[0])?;
+            let a = b.call_extern("ext/jvm/stream-adapter(J)J", &[f], Ty::I64);
+            return Ok(Some(b.call_extern(&jvm_sym_type("java/util/stream/Collectors", "summingDouble", "(Ljava/util/function/ToDoubleFunction;)Ljava/util/stream/Collector;"), &[a], Ty::I64)));
+        }
+        ("Collectors", "averagingInt") if args.len() == 1 => {
+            let f = emit_expr(em, b, &args[0])?;
+            let a = b.call_extern("ext/jvm/stream-adapter(J)J", &[f], Ty::I64);
+            return Ok(Some(b.call_extern(&jvm_sym_type("java/util/stream/Collectors", "averagingInt", "(Ljava/util/function/ToIntFunction;)Ljava/util/stream/Collector;"), &[a], Ty::I64)));
+        }
+        ("Collectors", "summarizingInt") if args.len() == 1 => {
+            let f = emit_expr(em, b, &args[0])?;
+            let a = b.call_extern("ext/jvm/stream-adapter(J)J", &[f], Ty::I64);
+            return Ok(Some(b.call_extern(&jvm_sym_type("java/util/stream/Collectors", "summarizingInt", "(Ljava/util/function/ToIntFunction;)Ljava/util/stream/Collector;"), &[a], Ty::I64)));
+        }
+        ("Collectors", "groupingBy") if args.len() == 1 || args.len() == 2 => {
+            let f = emit_expr(em, b, &args[0])?;
+            let a = b.call_extern("ext/jvm/stream-adapter(J)J", &[f], Ty::I64);
+            if args.len() == 1 {
+                return Ok(Some(b.call_extern(&jvm_sym_type("java/util/stream/Collectors", "groupingBy", "(Ljava/util/function/Function;)Ljava/util/stream/Collector;"), &[a], Ty::I64)));
+            }
+            // 2-arg groupingBy(Function, Collector): the nested collector is already a handle.
+            let col = emit_expr(em, b, &args[1])?;
+            return Ok(Some(b.call_extern(&jvm_sym_type("java/util/stream/Collectors", "groupingBy", "(Ljava/util/function/Function;Ljava/util/stream/Collector;)Ljava/util/stream/Collector;"), &[a, col], Ty::I64)));
+        }
+        ("Collectors", "partitioningBy") if args.len() == 1 => {
+            let f = emit_expr(em, b, &args[0])?;
+            let a = b.call_extern("ext/jvm/stream-adapter(J)J", &[f], Ty::I64);
+            return Ok(Some(b.call_extern(&jvm_sym_type("java/util/stream/Collectors", "partitioningBy", "(Ljava/util/function/Predicate;)Ljava/util/stream/Collector;"), &[a], Ty::I64)));
+        }
+        ("Collectors", "toCollection") if args.len() == 1 => {
+            // `Collectors.toCollection(ArrayList::new)`: the supplier is a method reference; the
+            // collector object is a marker for a list result (the supplier itself is unused).
+            let a = match &args[0] {
+                // Constructor/method references: use a tiny helper returning a fresh JDK list
+                // object, wrapped as a real JDK Supplier adapter (non-null `supplier.get()`).
+                Expr::FnRef(_) | Expr::ClosureRef(..) => {
+                    let f = b.make_closure(helper_index(em, "__jamo_new_arraylist"), &[]);
+                    b.call_extern("ext/jvm/stream-adapter(J)J", &[f], Ty::I64)
+                }
+                other => { let f = emit_expr(em, b, other)?; b.call_extern("ext/jvm/stream-adapter(J)J", &[f], Ty::I64) }
+            };
+            return Ok(Some(b.call_extern(&jvm_sym_type("java/util/stream/Collectors", "toCollection", "(Ljava/util/function/Supplier;)Ljava/util/stream/Collector;"), &[a], Ty::I64)));
         }
         ("IntStream", "range") | ("IntStream", "rangeClosed") if args.len() == 2 => {
             let a = emit_expr(em, b, &args[0])?;
@@ -8721,6 +8830,7 @@ fn mirror_dispatch_funcs(em: &Emitter) -> Vec<Func> {
 /// The state is a 2-element list `[lo, hi]` mutated in place.
 fn dart_lib_funcs() -> Vec<Func> {
     use Expr as E;
+    let mut out: Vec<Func> = Vec::new();
     let v = |n: &str| E::Var(String::from(n));
     let iv = |n: i64| E::Int(n);
     let idx = |e: E, i: i64| E::Index(Box::new(e), Box::new(E::Int(i)));
@@ -13968,6 +14078,9 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let p1 = b.const_str(ptys.get(1).map(|x| x.as_str()).unwrap_or("i64"));
                 b.obj_set(obj, "__p1", p1);
                 return Ok(obj);
+            }
+            if target == "__jdk_new_arraylist" && args.is_empty() {
+                return Ok(b.call_extern("ext/jvm/new/java/util/ArrayList()V", &[], Ty::I64));
             }
             if target == "__apply" && !args.is_empty() {
                 let fv = av[0];
