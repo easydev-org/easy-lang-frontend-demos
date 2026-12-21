@@ -240,7 +240,7 @@ fn is_lib_class(n: &str) -> bool {
         || matches!(n, "Math" | "String" | "Arrays" | "Collections" | "Objects" | "Character" | "Boolean"
         | "Optional" | "HashSet" | "LinkedHashSet" | "TreeSet" | "ArrayDeque" | "Deque" | "BigInteger"
         | "TimeUnit" | "ThreadLocal" | "URI" | "URL" | "URLEncoder" | "URLDecoder" | "Timestamp"
-        | "ServerSocket" | "Socket" | "InetSocketAddress" | "OutputStream" | "InputStream" | "HttpURLConnection"
+        | "ServerSocket" | "Socket" | "InetSocketAddress" | "OutputStream" | "InputStream" | "HttpURLConnection" | "HttpsURLConnection"
         | "DynamicLibrary"
         | "Integer" | "Long" | "Int32" | "Console" | "Double" | "Float" | "Short" | "Byte" | "System"
         | "int" | "long" | "double" | "float" | "bool" | "string" | "char" | "decimal"
@@ -3960,11 +3960,11 @@ fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
                 em.var_types.borrow_mut().insert(var.to_string(), String::from("java/net/HttpURLConnection"));
                 return;
             }
-            if m == "getInputStream" && jamo_net_class_of(em, r) == Some("HttpURLConnection") {
+            if m == "getInputStream" && matches!(jamo_net_class_of(em, r), Some("HttpURLConnection" | "HttpsURLConnection")) {
                 em.var_types.borrow_mut().insert(var.to_string(), String::from("java/io/InputStream"));
                 return;
             }
-            if m == "getOutputStream" && jamo_net_class_of(em, r) == Some("HttpURLConnection") {
+            if m == "getOutputStream" && matches!(jamo_net_class_of(em, r), Some("HttpURLConnection" | "HttpsURLConnection")) {
                 em.var_types.borrow_mut().insert(var.to_string(), String::from("java/io/OutputStream"));
                 return;
             }
@@ -3989,6 +3989,7 @@ fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
                 "OutputStream" => "java/io/OutputStream", "InputStream" => "java/io/InputStream",
                 "JString" => "java/lang/String", "InetSocketAddress" => "java/net/InetSocketAddress",
                 "HttpURLConnection" => "java/net/HttpURLConnection",
+                "HttpsURLConnection" => "java/net/HttpsURLConnection",
                 "Locale" => "java/util/Locale", "Currency" => "java/util/Currency", other => other,
             }));
             return;
@@ -5364,6 +5365,7 @@ fn jamo_net_class_of(em: &Emitter, e: &Expr) -> Option<&'static str> {
                 "OutputStream" => String::from("OutputStream"), "InputStream" => String::from("InputStream"),
                 "String" => String::from("JString"), "InetSocketAddress" => String::from("InetSocketAddress"),
                 "HttpURLConnection" => String::from("HttpURLConnection"),
+                "HttpsURLConnection" => String::from("HttpsURLConnection"),
                 "Locale" => String::from("Locale"),
                 "Currency" => String::from("Currency"),
                 _ => return None,
@@ -5398,6 +5400,7 @@ fn jamo_net_class_of(em: &Emitter, e: &Expr) -> Option<&'static str> {
         "OutputStream" => "OutputStream", "InputStream" => "InputStream",
         "JString" => "JString", "InetSocketAddress" => "InetSocketAddress",
         "HttpURLConnection" => "HttpURLConnection",
+        "HttpsURLConnection" => "HttpsURLConnection",
         "Locale" => "Locale",
         "Currency" => "Currency",
         _ => return None,
@@ -5414,6 +5417,7 @@ fn jamo_net_class_of_simple(simple: &str) -> Option<&'static str> {
         "OutputStream" => "OutputStream", "InputStream" => "InputStream",
         "JString" => "JString", "InetSocketAddress" => "InetSocketAddress",
         "HttpURLConnection" => "HttpURLConnection",
+        "HttpsURLConnection" => "HttpsURLConnection",
         "Locale" => "Locale",
         "Currency" => "Currency",
         _ => return None,
@@ -5509,29 +5513,33 @@ fn jamo_net_method(
             "getDefaultFractionDigits" if av.is_empty() => return Ok(Some(obj(b, "java/util/Currency", "getDefaultFractionDigits", "()I", &[recv], Ty::I64))),
             _ => {}
         },
-        "HttpURLConnection" => match name {
+        "HttpURLConnection" | "HttpsURLConnection" => {
+            let owner = if cls == "HttpsURLConnection" { "javax/net/ssl/HttpsURLConnection" } else { "java/net/HttpURLConnection" };
+            match name {
             "setRequestMethod" if av.len() == 1 => {
                 let s = b.call_extern("ext/jvm/box-str(J)J", &[av[0]], Ty::I64);
-                obj(b, "java/net/HttpURLConnection", "setRequestMethod", "(Ljava/lang/String;)V", &[recv, s], Ty::Unit);
+                obj(b, owner, "setRequestMethod", "(Ljava/lang/String;)V", &[recv, s], Ty::Unit);
                 return Ok(Some(b.const_i64(0)));
             }
-            "setDoOutput" if av.len() == 1 => { obj(b, "java/net/HttpURLConnection", "setDoOutput", "(Z)V", &[recv, av[0]], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            "setDoOutput" if av.len() == 1 => { obj(b, owner, "setDoOutput", "(Z)V", &[recv, av[0]], Ty::Unit); return Ok(Some(b.const_i64(0))); }
             "setRequestProperty" if av.len() == 2 => {
                 let k = b.call_extern("ext/jvm/box-str(J)J", &[av[0]], Ty::I64);
                 let v = b.call_extern("ext/jvm/box-str(J)J", &[av[1]], Ty::I64);
-                obj(b, "java/net/HttpURLConnection", "setRequestProperty", "(Ljava/lang/String;Ljava/lang/String;)V", &[recv, k, v], Ty::Unit);
+                obj(b, owner, "setRequestProperty", "(Ljava/lang/String;Ljava/lang/String;)V", &[recv, k, v], Ty::Unit);
                 return Ok(Some(b.const_i64(0)));
             }
-            "getOutputStream" if av.is_empty() => return Ok(Some(obj(b, "java/net/HttpURLConnection", "getOutputStream", "()Ljava/io/OutputStream;", &[recv], Ty::I64))),
-            "getInputStream" if av.is_empty() => return Ok(Some(obj(b, "java/net/HttpURLConnection", "getInputStream", "()Ljava/io/InputStream;", &[recv], Ty::I64))),
-            "getResponseCode" if av.is_empty() => return Ok(Some(obj(b, "java/net/HttpURLConnection", "getResponseCode", "()I", &[recv], Ty::I64))),
-            "getResponseMessage" if av.is_empty() => return Ok(Some(obj(b, "java/net/HttpURLConnection", "getResponseMessage", "()Ljava/lang/String;", &[recv], Ty::Str))),
+            "getOutputStream" if av.is_empty() => return Ok(Some(obj(b, owner, "getOutputStream", "()Ljava/io/OutputStream;", &[recv], Ty::I64))),
+            "getInputStream" if av.is_empty() => return Ok(Some(obj(b, owner, "getInputStream", "()Ljava/io/InputStream;", &[recv], Ty::I64))),
+            "getResponseCode" if av.is_empty() => return Ok(Some(obj(b, owner, "getResponseCode", "()I", &[recv], Ty::I64))),
+            "getResponseMessage" if av.is_empty() => return Ok(Some(obj(b, owner, "getResponseMessage", "()Ljava/lang/String;", &[recv], Ty::Str))),
             "getHeaderField" if av.len() == 1 => {
                 let k = b.call_extern("ext/jvm/box-str(J)J", &[av[0]], Ty::I64);
-                return Ok(Some(obj(b, "java/net/HttpURLConnection", "getHeaderField", "(Ljava/lang/String;)Ljava/lang/String;", &[recv, k], Ty::Str)));
+                return Ok(Some(obj(b, owner, "getHeaderField", "(Ljava/lang/String;)Ljava/lang/String;", &[recv, k], Ty::Str)));
             }
-            "disconnect" if av.is_empty() => { obj(b, "java/net/HttpURLConnection", "disconnect", "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            "getCipherSuite" if av.is_empty() => return Ok(Some(obj(b, owner, "getCipherSuite", "()Ljava/lang/String;", &[recv], Ty::Str))),
+            "disconnect" if av.is_empty() => { obj(b, owner, "disconnect", "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
             _ => {}
+            }
         },
         "SqlDate" => match name {
             "getTime" if av.is_empty() => return Ok(Some(obj(b, "java/sql/Date", "getTime", "()J", &[recv], Ty::I64))),
@@ -11143,6 +11151,57 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
                 }
                 _ => Ok(None),
             };
+        }
+    }
+    // Dart `resp.headers.value(name)`: case-insensitive header lookup over the response/request
+    // header list `[[k, v], ...]` (returns null when the header is absent).
+    if em.dart && mname == "value" && margs.len() == 1 {
+        if let Expr::Field(base, fld) = recv {
+            if fld == "headers" {
+                let is_http = matches!(recv_cls_of(em, base).as_deref(), Some("HttpClientResponse") | Some("HttpClientRequest"));
+                if is_http {
+                    let hdrs = emit_expr(em, b, recv)?;
+                    let want = emit_expr(em, b, &margs[0])?;
+                    let want_l = b.builtin(B::Lower, &[want], Ty::Str);
+                    let n = b.coll_op(CollOp::Len, &[hdrs]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let resv = alloc::format!("__hd_res_{}", b.block_count());
+                    let i_n = alloc::format!("__hd_i_{}", b.block_count());
+                    let hn = alloc::format!("__hd_h_{}", b.block_count());
+                    let wn = alloc::format!("__hd_w_{}", b.block_count());
+                    b.define(&resv, zero);
+                    b.define(&i_n, zero);
+                    b.define(&hn, hdrs);
+                    b.define(&wn, want_l);
+                    let res_c = resv.clone(); let i_c = i_n.clone(); let h_c = hn.clone(); let w_c = wn.clone();
+                    b.while_loop(
+                        |bb| {
+                            let i = bb.load(&i_c).map_err(|e| alloc::format!("{}", e))?;
+                            let nv = bb.coll_op(CollOp::Len, &[bb.load(&h_c).map_err(|e| alloc::format!("{}", e))?]);
+                            Ok(bb.bin(BO::Lt, i, nv))
+                        },
+                        |bb| {
+                            let i = bb.load(&i_c).map_err(|e| alloc::format!("{}", e))?;
+                            let h = bb.load(&h_c).map_err(|e| alloc::format!("{}", e))?;
+                            let pair = bb.coll_op(CollOp::ListGet, &[h, i]);
+                            let k = bb.coll_op(CollOp::ListGet, &[pair, zero]);
+                            let kl = bb.builtin(B::Lower, &[k], Ty::Str);
+                            let w = bb.load(&w_c).map_err(|e| alloc::format!("{}", e))?;
+                            let hit = bb.bin(BO::Eq, kl, w);
+                            let v = bb.coll_op(CollOp::ListGet, &[pair, one]);
+                            let cur = bb.load(&res_c).map_err(|e| alloc::format!("{}", e))?;
+                            let nv = bb.if_else_value(hit, |_| Ok(v), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&res_c, nv);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define(&i_c, i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let out = b.load(&resv).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(out));
+                }
+            }
         }
     }
     // Dart `Process` result streams: `p.stdout` / `p.stderr` (and their `.transform(utf8.decoder)`

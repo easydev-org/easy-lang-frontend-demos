@@ -14,7 +14,8 @@
 //! concurrent collections, `ReentrantLock`, `Semaphore`, `TimeUnit`, `ThreadLocal`), and
 //! `java.net`/`java.sql` (`URLEncoder`/`URLDecoder`, `URI`, `URL`, `java.sql.Date`/`Time`/
 //! `Timestamp`), live `Socket`/`ServerSocket`/`java.io` stream I/O, `HttpURLConnection`
-//! HTTP client I/O, and `Locale`/`Currency` locale-sensitive formatting on the JVM target,
+//! HTTP client I/O and `javax.net.ssl.HttpsURLConnection` TLS client I/O (real host TLS in the
+//! interpreter, real JDK calls on the JVM target), and `Locale`/`Currency` locale-sensitive formatting on the JVM target,
 //! mirrored in the reference interpreter.
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
