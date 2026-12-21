@@ -13,7 +13,8 @@
 //! `dart:async` (`Timer`, `StreamController`, `Completer`), `dart:ffi` `Struct`/`Union` compound types
 //! (`@Int32`-style fields, `sizeOf<T>`, `.ref` field access over native memory, nested struct fields
 //! and `@Array(N)` inline array fields with chained/indexed access), `Process.start`
-//! (`Future<Process>`, `stdout`/`stderr` `.transform(utf8.decoder).join()/listen`, `exitCode`, `pid`),
+//! (`Future<Process>`, `stdout`/`stderr` `.transform(utf8.decoder).join()/listen`, `exitCode`, `pid`,
+//! interactive `stdin.write/writeln/close` piping, `kill()`), `ReceivePort.listen` multi-isolate delivery,
 //! HTTPS `HttpClient` (`getUrl(Uri.parse('https://...'))`, `resp.headers.value(name)`, TLS via the
 //! host trust store / `SSL_CERT_FILE`), `BigInt` arbitrary-precision integers
 //! (`BigInt.parse`/`from`, arithmetic, `toRadixString`, `pow`/`gcd`, comparisons), `dart:io` (`File`/`Directory`

@@ -517,7 +517,7 @@ struct Emitter {
 /// Does a Dart AST contain calls that need the dart: library helper functions (Random PRNG)?
 fn expr_uses_dart_lib(e: &Expr) -> bool {
     match e {
-        Expr::Call(n, a) => matches!(n.as_str(), "Random" | "Timer" | "StreamController" | "__new_StreamController" | "ReceivePort" | "Isolate.spawn") || a.iter().any(expr_uses_dart_lib),
+        Expr::Call(n, a) => matches!(n.as_str(), "Random" | "Timer" | "StreamController" | "__new_StreamController" | "ReceivePort" | "Isolate.spawn" | "Process.start") || a.iter().any(expr_uses_dart_lib),
         Expr::Method(r, _, a) => expr_uses_dart_lib(r) || a.iter().any(expr_uses_dart_lib),
         Expr::Bin(_, a, b) => expr_uses_dart_lib(a) || expr_uses_dart_lib(b),
         Expr::Neg(a) | Expr::Not(a) => expr_uses_dart_lib(a),
@@ -9736,8 +9736,19 @@ fn dart_lib_funcs() -> Vec<Func> {
         name: String::from("__dart_port_send"), tparams: Vec::new(),
         params: alloc::vec![(String::from("port"), Ty::I64), (String::from("msg"), Ty::I64)], ret: Ty::I64,
         body: alloc::vec![
-            Stmt::Let(String::from("__b"), None, E::Field(Box::new(E::Var(String::from("port"))), String::from("__port"))),
-            Stmt::ExprStmt(E::Call(String::from("__promise_settle"), alloc::vec![E::Var(String::from("__b")), iv(1), E::Var(String::from("msg"))])),
+            // Settle the pending `first` promise box (only the first message wins).
+            Stmt::If(E::Bin(BinOp::Eq, Box::new(E::Field(Box::new(v("port")), String::from("__sent"))), Box::new(iv(0))), alloc::vec![
+                Stmt::Let(String::from("__b"), None, E::Field(Box::new(E::Var(String::from("port"))), String::from("__port"))),
+                Stmt::ExprStmt(E::Call(String::from("__promise_settle"), alloc::vec![E::Var(String::from("__b")), iv(1), E::Var(String::from("msg"))])),
+                Stmt::FieldAssign(v("port"), String::from("__sent"), iv(1)),
+            ], Vec::new()),
+            // Deliver to a registered `listen(cb)` listener (every message, in order).
+            Stmt::If(E::Bin(BinOp::And,
+                Box::new(E::Bin(BinOp::Ne, Box::new(E::Field(Box::new(v("port")), String::from("__listener"))), Box::new(iv(0)))),
+                Box::new(E::Bin(BinOp::Eq, Box::new(E::Field(Box::new(v("port")), String::from("__closed"))), Box::new(iv(0))))),
+                alloc::vec![
+                    Stmt::ExprStmt(E::Call(String::from("__apply"), alloc::vec![E::Field(Box::new(v("port")), String::from("__listener")), E::Var(String::from("msg"))])),
+                ], Vec::new()),
             Stmt::Return(iv(0)),
         ],
         is_static: false, is_export: false, defaults: Vec::new(),
@@ -9757,6 +9768,23 @@ fn dart_lib_funcs() -> Vec<Func> {
         params: alloc::vec![(String::from("worker"), Ty::I64), (String::from("arg"), Ty::I64)], ret: Ty::I64,
         body: alloc::vec![
             Stmt::ExprStmt(E::Call(String::from("__apply"), alloc::vec![E::Var(String::from("worker")), E::Var(String::from("arg"))])),
+            Stmt::Return(iv(0)),
+        ],
+        is_static: false, is_export: false, defaults: Vec::new(),
+    });
+    // __dart_proc_ensure(proc): if the child has not been waited for yet, wait for it (collecting
+    // stdout/stderr and the exit code) and settle the exitCode promise box. Idempotent.
+    out.push(Func {
+        name: String::from("__dart_proc_ensure"), tparams: Vec::new(),
+        params: alloc::vec![(String::from("proc"), Ty::I64)], ret: Ty::I64,
+        body: alloc::vec![
+            Stmt::If(E::Bin(BinOp::Ne, Box::new(E::Field(Box::new(v("proc")), String::from("__waited"))), Box::new(iv(0))), alloc::vec![Stmt::Return(iv(0))], Vec::new()),
+            Stmt::FieldAssign(v("proc"), String::from("__waited"), iv(1)),
+            Stmt::Let(String::from("__raw"), None, E::Call(String::from("__proc_wait"), alloc::vec![E::Field(Box::new(v("proc")), String::from("__handle"))])),
+            Stmt::FieldAssign(v("proc"), String::from("__code"), idx(v("__raw"), 0)),
+            Stmt::FieldAssign(v("proc"), String::from("__out_text"), idx(v("__raw"), 1)),
+            Stmt::FieldAssign(v("proc"), String::from("__err_text"), idx(v("__raw"), 2)),
+            Stmt::ExprStmt(E::Call(String::from("__promise_settle"), alloc::vec![E::Field(Box::new(v("proc")), String::from("__exit")), iv(1), idx(v("__raw"), 0)])),
             Stmt::Return(iv(0)),
         ],
         is_static: false, is_export: false, defaults: Vec::new(),
@@ -11139,35 +11167,38 @@ fn emit_dart_call(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Expr]) ->
         return Ok(Some(b.builtin(B::IoProcessRunSync, &[exe, argv], Ty::Unit)));
     }
     if name == "Process.start" && args.len() >= 2 {
-        // Dart `Process.start(exe, args)` -> Future<Process>. The demo model runs the child to
-        // completion synchronously (IoProcessStart) and settles the result streams.
+        // Dart `Process.start(exe, args)` -> Future<Process>. The child is spawned immediately
+        // with piped stdin/stdout/stderr (`IoProcSpawn`); output/exit code are collected when the
+        // streams or `exitCode` are awaited (`__dart_proc_ensure`).
         let exe = emit_expr(em, b, &args[0])?;
         let argv = emit_expr(em, b, &args[1])?;
-        let raw = b.builtin(B::IoProcessStart, &[exe, argv], Ty::Unit);
+        let raw = b.builtin(B::IoProcSpawn, &[exe, argv], Ty::Unit);
         let z = b.const_i64(0);
         let one = b.const_i64(1);
-        let two = b.const_i64(2);
-        let three = b.const_i64(3);
-        let code = b.coll_op(CollOp::ListGet, &[raw, z]);
-        let out_s = b.coll_op(CollOp::ListGet, &[raw, one]);
-        let err_s = b.coll_op(CollOp::ListGet, &[raw, two]);
-        let pid = b.coll_op(CollOp::ListGet, &[raw, three]);
+        let handle = b.coll_op(CollOp::ListGet, &[raw, z]);
+        let pid = b.coll_op(CollOp::ListGet, &[raw, one]);
         let empty = b.coll_op(CollOp::NewList, &[]);
-        // stdout/stderr stream objects carrying the decoded text and a settled promise box.
-        let out_p = b.coll_op(CollOp::NewList, &[one, out_s, empty]);
-        let out_obj = b.new_obj(&["__text", "__promise"]);
-        b.obj_set(out_obj, "__text", out_s);
-        b.obj_set(out_obj, "__promise", out_p);
-        let err_p = b.coll_op(CollOp::NewList, &[one, err_s, empty]);
-        let err_obj = b.new_obj(&["__text", "__promise"]);
-        b.obj_set(err_obj, "__text", err_s);
-        b.obj_set(err_obj, "__promise", err_p);
-        let exit_p = b.coll_op(CollOp::NewList, &[one, code, empty]);
-        let proc = b.new_obj(&["__stdout", "__stderr", "__exit", "__pid"]);
+        // stdout/stderr stream objects referencing the proc (text filled on demand).
+        let out_obj = b.new_obj(&["__proc", "__which"]);
+        let err_obj = b.new_obj(&["__proc", "__which"]);
+        let two = b.const_i64(2);
+        let proc = b.new_obj(&["__handle", "__pid", "__stdout", "__stderr", "__exit", "__waited", "__out_text", "__err_text", "__code"]);
+        b.obj_set(out_obj, "__proc", proc);
+        b.obj_set(out_obj, "__which", one);
+        b.obj_set(err_obj, "__proc", proc);
+        b.obj_set(err_obj, "__which", two);
+        // Pending exitCode promise box, settled by __dart_proc_ensure.
+        let st = b.const_i64(2);
+        let exit_p = b.coll_op(CollOp::NewList, &[st, z, empty]);
+        b.obj_set(proc, "__handle", handle);
+        b.obj_set(proc, "__pid", pid);
         b.obj_set(proc, "__stdout", out_obj);
         b.obj_set(proc, "__stderr", err_obj);
         b.obj_set(proc, "__exit", exit_p);
-        b.obj_set(proc, "__pid", pid);
+        b.obj_set(proc, "__waited", z);
+        b.obj_set(proc, "__out_text", empty);
+        b.obj_set(proc, "__err_text", empty);
+        b.obj_set(proc, "__code", z);
         // Future<Process> box, already fulfilled.
         let fut = b.coll_op(CollOp::NewList, &[one, proc, empty]);
         return Ok(Some(fut));
@@ -11211,9 +11242,11 @@ fn emit_dart_call(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Expr]) ->
         let z = b.const_i64(0);
         let rs = b.coll_op(CollOp::NewList, &[]);
         let pbox = b.coll_op(CollOp::NewList, &[st, z, rs]);
-        let obj = b.new_obj(&["__port", "__closed"]);
+        let obj = b.new_obj(&["__port", "__closed", "__listener", "__sent"]);
         b.obj_set(obj, "__port", pbox);
         b.obj_set(obj, "__closed", z);
+        b.obj_set(obj, "__listener", z);
+        b.obj_set(obj, "__sent", z);
         return Ok(Some(obj));
     }
     if name == "Isolate.spawn" && args.len() >= 2 {
@@ -11513,13 +11546,30 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
             "transform" => return Ok(Some(emit_expr(em, b, recv)?)),
             "join" if margs.is_empty() => {
                 let rv = emit_expr(em, b, recv)?;
-                return Ok(Some(b.obj_get(rv, "__promise")));
+                let proc = b.obj_get(rv, "__proc");
+                let _ = b.call(helper_index(em, "__dart_proc_ensure"), &[proc], Ty::I64);
+                let one = b.const_i64(1);
+                let which = b.obj_get(rv, "__which");
+                let is_out = b.bin(BinOp::Eq, which, one);
+                let out_t = b.obj_get(proc, "__out_text");
+                let err_t = b.obj_get(proc, "__err_text");
+                let text = b.if_else_value(is_out, |_| Ok(out_t), |_| Ok(err_t)).map_err(|e| alloc::format!("{}", e))?;
+                let st = b.const_i64(1);
+                let empty = b.coll_op(CollOp::NewList, &[]);
+                return Ok(Some(b.coll_op(CollOp::NewList, &[st, text, empty])));
             }
             "listen" if margs.len() == 1 => {
                 // Emit one event per line (the child's captured output chunked as the
                 // `utf8.decoder` line stream does), each including its trailing newline.
                 let rv = emit_expr(em, b, recv)?;
-                let text = b.obj_get(rv, "__text");
+                let proc = b.obj_get(rv, "__proc");
+                let _ = b.call(helper_index(em, "__dart_proc_ensure"), &[proc], Ty::I64);
+                let one0 = b.const_i64(1);
+                let which = b.obj_get(rv, "__which");
+                let is_out = b.bin(BinOp::Eq, which, one0);
+                let out_t = b.obj_get(proc, "__out_text");
+                let err_t = b.obj_get(proc, "__err_text");
+                let text = b.if_else_value(is_out, |_| Ok(out_t), |_| Ok(err_t)).map_err(|e| alloc::format!("{}", e))?;
                 let cb = emit_expr(em, b, &margs[0])?;
                 let nl = b.const_str("\n");
                 let parts = b.builtin(easy_lang_ir::B::Split, &[text, nl], Ty::Unit);
@@ -11568,23 +11618,51 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
             }
             "first" if margs.is_empty() => {
                 let rv = emit_expr(em, b, recv)?;
-                let text = b.obj_get(rv, "__text");
+                let proc = b.obj_get(rv, "__proc");
+                let _ = b.call(helper_index(em, "__dart_proc_ensure"), &[proc], Ty::I64);
                 let one = b.const_i64(1);
+                let which = b.obj_get(rv, "__which");
+                let is_out = b.bin(BinOp::Eq, which, one);
+                let out_t = b.obj_get(proc, "__out_text");
+                let err_t = b.obj_get(proc, "__err_text");
+                let text = b.if_else_value(is_out, |_| Ok(out_t), |_| Ok(err_t)).map_err(|e| alloc::format!("{}", e))?;
                 let empty = b.coll_op(CollOp::NewList, &[]);
                 return Ok(Some(b.coll_op(CollOp::NewList, &[one, text, empty])));
             }
             _ => {}
         }
     }
-    // Dart `p.stdin` (Process): write/writeln/close are accepted as no-ops (stdin piping is not
-    // modelled; the child runs with EOF on stdin).
+    // Dart `p.stdin` (Process): write/writeln feed the child's real stdin pipe; close sends EOF.
     if em.dart && margs.len() <= 1 && matches!(mname, "write" | "writeln" | "close") {
         if let Expr::Field(inner, f) = recv {
             if f == "stdin" {
                 if let Expr::Var(v) = &**inner {
                     if em.dart_obj_vars.borrow().get(v).map(|c| c == "Process").unwrap_or(false) {
-                        let _ = margs.first().map(|a| emit_expr(em, b, a)).transpose()?;
-                        return Ok(Some(b.const_i64(0)));
+                        let base = emit_expr(em, b, recv)?;
+                        let _ = base;
+                        let proc = emit_expr(em, b, &Expr::Var(v.clone()))?;
+                        let handle = b.obj_get(proc, "__handle");
+                        match mname {
+                            "write" | "writeln" => {
+                                let mut data = match margs.first() {
+                                    Some(a) => {
+                                        let av = emit_expr(em, b, a)?;
+                                        b.builtin(easy_lang_ir::B::Str, &[av], Ty::Str)
+                                    }
+                                    None => b.const_str(""),
+                                };
+                                if mname == "writeln" {
+                                    let nl = b.const_str("\n");
+                                    data = b.bin(BinOp::Add, data, nl);
+                                }
+                                let _ = b.builtin(easy_lang_ir::B::IoProcStdin, &[handle, data], Ty::Unit);
+                                return Ok(Some(b.const_i64(0)));
+                            }
+                            _ => {
+                                let _ = b.builtin(easy_lang_ir::B::IoProcCloseStdin, &[handle], Ty::Unit);
+                                return Ok(Some(b.const_i64(0)));
+                            }
+                        }
                     }
                 }
             }
@@ -11999,12 +12077,32 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
             }
             return Ok(None);
         }
+        "Process" => {
+            if mname == "kill" && margs.len() <= 1 {
+                // `p.kill()` sends SIGTERM (Dart's default) to the live child; returns true when
+                // the signal was delivered.
+                let rv = emit_expr(em, b, recv)?;
+                let handle = b.obj_get(rv, "__handle");
+                let ok = b.builtin(easy_lang_ir::B::IoProcKill, &[handle], Ty::I64);
+                let z = b.const_i64(0);
+                return Ok(Some(b.bin(BinOp::Ne, ok, z)));
+            }
+            return Ok(None);
+        }
         "ReceivePort" => {
             if mname == "close" && margs.is_empty() {
                 let rv = emit_expr(em, b, recv)?;
                 let one = b.const_i64(1);
                 b.obj_set(rv, "__closed", one);
                 return Ok(Some(b.const_i64(0)));
+            }
+            if mname == "listen" && margs.len() == 1 {
+                // `rp.listen(cb)`: every message sent to the port is delivered to `cb` in order.
+                let rv = emit_expr(em, b, recv)?;
+                let cb = emit_expr(em, b, &margs[0])?;
+                b.obj_set(rv, "__listener", cb);
+                let z = b.const_i64(0);
+                return Ok(Some(b.coll_op(CollOp::NewList, &[z])));
             }
             return Ok(None);
         }
@@ -13208,6 +13306,26 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let v = emit_expr(em, b, &args[1])?;
                 let rs = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
                 return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[st, v, rs]));
+            }
+            if name == "__proc_wait" && args.len() == 1 {
+                let h = emit_expr(em, b, &args[0])?;
+                return Ok(b.builtin(easy_lang_ir::B::IoProcWait, &[h], Ty::Unit));
+            }
+            if name == "__proc_stdin" && args.len() == 2 {
+                let h = emit_expr(em, b, &args[0])?;
+                let v = emit_expr(em, b, &args[1])?;
+                let s = b.builtin(easy_lang_ir::B::Str, &[v], Ty::Str);
+                let _ = b.builtin(easy_lang_ir::B::IoProcStdin, &[h, s], Ty::Unit);
+                return Ok(b.const_i64(0));
+            }
+            if name == "__proc_close_stdin" && args.len() == 1 {
+                let h = emit_expr(em, b, &args[0])?;
+                let _ = b.builtin(easy_lang_ir::B::IoProcCloseStdin, &[h], Ty::Unit);
+                return Ok(b.const_i64(0));
+            }
+            if name == "__proc_kill" && args.len() == 1 {
+                let h = emit_expr(em, b, &args[0])?;
+                return Ok(b.builtin(easy_lang_ir::B::IoProcKill, &[h], Ty::Unit));
             }
             if name == "__list_push" && args.len() == 2 {
                 let lst = emit_expr(em, b, &args[0])?;
@@ -17271,6 +17389,9 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     if em.dart_obj_vars.borrow().get(v).map(|c| c == "Process").unwrap_or(false) {
                         if let Some(fld) = match fname.as_str() { "stdout" => Some("__stdout"), "stderr" => Some("__stderr"), "exitCode" => Some("__exit"), "pid" => Some("__pid"), _ => None } {
                             let base = emit_expr(em, b, a)?;
+                            if fname == "exitCode" {
+                                let _ = b.call(helper_index(em, "__dart_proc_ensure"), &[base], Ty::I64);
+                            }
                             return Ok(b.obj_get(base, fld));
                         }
                     }
