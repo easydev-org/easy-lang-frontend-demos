@@ -5489,6 +5489,9 @@ fn emit_host_jvm_method(
     // standard-library collections (Set/Deque/Optional) that are real JVM objects on this target.
     let recv_class: Option<String> = match recv_expr {
         Expr::Var(v) => em.var_types.borrow().get(v).cloned(),
+        Expr::Method(r, m, _) if matches!(m.as_str(), "findFirst" | "findAny" | "max" | "min") && jamo_stream_class_of(em, r).is_some() => {
+            Some(String::from(if jamo_stream_class_of(em, r) == Some("IntStream") { "OptionalInt" } else { "Optional" }))
+        }
         Expr::Call(n, _) => {
             if let Some(cls) = n.strip_prefix("__new_") { Some(cls.to_string()) }
             else if let Some(c) = jamo_time_factory_class(n) { Some(String::from(c)) }
