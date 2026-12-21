@@ -732,6 +732,7 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
         }
     }
     ast.enums = p.enums.clone();
+    ast.declared_var_types = p.declared_var_types.clone();
     ast.sealed_classes = p.sealed_names.clone();
     ast.async_funcs = p.async_names.clone();
     ast.dart_typedefs = p.dart_typedefs.clone();
@@ -926,6 +927,8 @@ impl P {
                     "str"|"string"|"String" => Ty::Str,
                     "char" => Ty::I32,
                     "void"|"unit"|"()" => Ty::Unit,
+                    // `java.lang.Object` is an untyped reference: any reference/value assignable.
+                    "Object" => Ty::Unit,
                     _ => Ty::I64, // user type / type param / unknown -> i64 handle
                 };
                 // Dart nullable type `T?`.
@@ -1288,13 +1291,25 @@ impl P {
                     // Two identifiers with no colon: could be `Type name` (C/Java) or `name Type`
                     // (Go). Disambiguate by whether the FIRST token is a known type keyword.
                     let first_is_type = is_type_keyword(&first)
-                        || (self.syn.dart && matches!(first.chars().next(), Some(c) if c.is_uppercase()) && matches!(self.peek(), Tk::Id(_)));
+                        || (self.syn.dart && matches!(first.chars().next(), Some(c) if c.is_uppercase()) && matches!(self.peek(), Tk::Id(_)))
+                        // Java/Hosted C-family `Type name` with a capitalized reference type
+                        // (`Method method`, `Class<?> cls`, `InvocationHandler h`).
+                        || (self.syn.host_jvm && matches!(first.chars().next(), Some(c) if c.is_uppercase())
+                            && matches!(self.peek(), Tk::Id(w) if matches!(w.chars().next(), Some(c) if c.is_lowercase())));
                     if first_is_type {
                         // `Type name` — consume an optional `[]` (array type) after the type.
                         // An array-typed parameter is a list reference (Ty::Unit), not a scalar.
+                        let tname = first.clone();
                         self.i -= 1; let mut t = self.ty()?;
-                        while self.at_op("[") { self.i += 1; if self.at_op("]") { self.i += 1; } t = Ty::Unit; }
-                        let n = self.ident()?; (n, t)
+                        let mut is_arr = false;
+                        while self.at_op("[") { self.i += 1; if self.at_op("]") { self.i += 1; } t = Ty::Unit; is_arr = true; }
+                        let n = self.ident()?;
+                        if self.syn.host_jvm && tname.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) {
+                            self.declared_var_types.insert(n.clone(), if is_arr { alloc::format!("{}[]", tname) } else { tname });
+                        } else if self.syn.host_jvm && tname == "Object" {
+                            self.declared_var_types.insert(n.clone(), String::from("Object"));
+                        }
+                        (n, t)
                     } else {
                         // `name Type` (Go): consume the type, name stays.
                         let t = self.ty()?; (first, t)
@@ -2357,10 +2372,13 @@ impl P {
                     | "break" | "continue" | "switch" | "case" | "default" | "try" | "catch" | "finally" | "throw"
                     | "print" | "println" | "assert" | "synchronized" | "yield" | "await" | "delete" | "typeof"))
             && matches!(self.peek_n(1), Tk::Id(_)) && matches!(self.peek_n(2), Tk::Op("=") | Tk::Op(";")) {
-            let _ty = self.ident()?;
+            let tyn = self.ident()?;
             let n = self.ident()?;
             let init = if self.at_op("=") { self.i += 1; self.expr()? } else { Expr::Int(0) };
             self.end_stmt()?;
+            if tyn.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) {
+                self.declared_var_types.insert(n.clone(), tyn);
+            }
             return Ok(Stmt::Let(n, None, init));
         }
         // Dart nullable-typed local declaration: `P? p = null;` / `P? p;`.

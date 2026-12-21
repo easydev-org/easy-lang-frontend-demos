@@ -654,5 +654,7 @@ pub fn parse(src: &str, print: &'static str) -> Result<Ast, String> {
         annotation_uses: Vec::new(),
         struct_field_classes: alloc::collections::BTreeMap::new(),
         dart_typedefs: alloc::collections::BTreeMap::new(),
+        declared_var_types: alloc::collections::BTreeMap::new(),
+        iface_method_rets: alloc::collections::BTreeMap::new(),
     })
 }

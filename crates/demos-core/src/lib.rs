@@ -245,7 +245,7 @@ fn is_lib_class(n: &str) -> bool {
         | "Integer" | "Long" | "Int32" | "Console" | "Double" | "Float" | "Short" | "Byte" | "System"
         | "int" | "long" | "double" | "float" | "bool" | "string" | "char" | "decimal"
         | "JSON" | "Object" | "Array" | "Number" | "Date" | "RegExp" | "Promise" | "Task" | "Thread"
-        | "Locale" | "Currency" | "BigInt")
+        | "Locale" | "Currency" | "BigInt" | "Proxy" | "Method" | "InvocationHandler")
 }
 
 /// A constant value of an annotation member (`@Info("hi")`, `@Info(n = 3)`): literal form only
@@ -328,10 +328,15 @@ pub struct Ast {
     pub struct_field_classes: BTreeMap<String, BTreeMap<String, String>>,
     /// Dart `typedef Name = Ret Function(Args...)` declarations: name -> (ret, params).
     pub dart_typedefs: BTreeMap<String, (String, Vec<String>)>,
+    /// Declared source type names for variables/params (`Method method`, `Object[] args`) in
+    /// hosted C-family languages; used to recover runtime type info erased into handles.
+    pub declared_var_types: BTreeMap<String, String>,
+    /// Java interface-name -> (method -> declared return type name) for dynamic dispatch.
+    pub iface_method_rets: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl Default for Ast {
-    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono, externs: Vec::new(), static_init_classes: Vec::new(), extern_types: Vec::new(), extern_sigs: Vec::new(), host_jvm: false, host_clr: false, host_js: false, kotlin: false, dart: false, enums: Vec::new(), consts: Vec::new(), sealed_classes: Vec::new(), async_funcs: Vec::new(), annotations: Vec::new(), annotation_uses: Vec::new(), struct_field_classes: BTreeMap::new(), dart_typedefs: BTreeMap::new() } }
+    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono, externs: Vec::new(), static_init_classes: Vec::new(), extern_types: Vec::new(), extern_sigs: Vec::new(), host_jvm: false, host_clr: false, host_js: false, kotlin: false, dart: false, enums: Vec::new(), consts: Vec::new(), sealed_classes: Vec::new(), async_funcs: Vec::new(), annotations: Vec::new(), annotation_uses: Vec::new(), struct_field_classes: BTreeMap::new(), dart_typedefs: BTreeMap::new(), declared_var_types: BTreeMap::new(), iface_method_rets: BTreeMap::new() } }
 }
 
 impl Ast {
@@ -462,6 +467,15 @@ struct Emitter {
     jamo_ann_obj_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
     /// Jamo: materialize the runtime reflection dispatch helpers.
     jamo_reflect_used: core::cell::Cell<bool>,
+    /// Jamo: variables holding a dynamic `Proxy.newProxyInstance` result.
+    jamo_proxy_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
+    /// Jamo: materialize the dynamic-proxy dispatch helpers (generated when an interface method
+    /// or `Proxy` is used).
+    jamo_proxy_used: core::cell::Cell<bool>,
+    /// Jamo: variables holding a lambda/closure value (for InvocationHandler lambda wrapping).
+    jamo_lambda_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
+    /// Jamo: variables assigned a closure/function reference (interface functional values).
+    jamo_closure_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
     /// Nested struct field types (struct -> field -> class name), for `o.inner.member`.
     struct_field_classes: BTreeMap<String, BTreeMap<String, String>>,
     /// Kotlin: whether a coroutine scheduler is present (for Thread.currentThread/coroutineContext).
@@ -473,6 +487,12 @@ struct Emitter {
     kt_state_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
     kt_shared_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
     dart_typedefs: BTreeMap<String, (String, Vec<String>)>,
+    /// Declared source type names (`Method` -> param typed `Method`, `Object[]`).
+    var_type_names: BTreeMap<String, String>,
+    /// Java interface-name -> (method -> declared return type name).
+    iface_method_rets: BTreeMap<String, BTreeMap<String, String>>,
+    /// Java interface-name -> (method -> parameter count).
+    iface_method_arities: BTreeMap<String, BTreeMap<String, usize>>,
     /// Dart FFI function variables: variable -> "ptr"/"void"/"f64"/"i64" return class.
     ffi_fn_ret: core::cell::RefCell<BTreeMap<String, String>>,
     /// Dart FFI pointer values derived from `.asTypedList(n)` (byte view).
@@ -568,12 +588,19 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         jamo_class_obj_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         jamo_ann_obj_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         jamo_reflect_used: core::cell::Cell::new(false),
+        jamo_proxy_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
+        jamo_proxy_used: core::cell::Cell::new(false),
+        jamo_lambda_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
+        jamo_closure_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         struct_field_classes: ast.struct_field_classes.clone(),
         kotlin_sched_used: core::cell::Cell::new(false),
         kotlin_atomic_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         kt_state_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         kt_shared_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         dart_typedefs: ast.dart_typedefs.clone(),
+        var_type_names: ast.declared_var_types.clone(),
+        iface_method_rets: ast.iface_method_rets.clone(),
+        iface_method_arities: BTreeMap::new(),
         ffi_fn_ret: core::cell::RefCell::new(BTreeMap::new()),
         ffi_typed_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         kotlin_lazy_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
@@ -625,6 +652,10 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
             }
             cur = bs.base.clone();
         }
+        if !flat.methods.is_empty() || flat.fields.is_empty() {
+            let ent = em.iface_method_arities.entry(flat.name.clone()).or_default();
+            for m in &flat.methods { ent.insert(m.name.clone(), m.params.len()); }
+        }
         // Interfaces: register their (default) methods; a subclass's own impl wins.
         for iface in &flat.ifaces {
             if let Some(is) = by_name.get(iface) {
@@ -665,6 +696,35 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         names.sort();
         for (k, n) in names.into_iter().enumerate() {
             em.class_ids.insert(n, (k as i64) + 1);
+        }
+        if em.host_jvm {
+            // Synthetic runtime class of `java.lang.reflect.Proxy` proxy instances.
+            let next = em.class_ids.values().copied().max().unwrap_or(0) + 1;
+            em.class_ids.insert(String::from("$Proxy0"), next);
+            em.class_ids.insert(String::from("$LambdaHandler"), next + 1);
+        }
+    }
+    // Java interface method metadata (return type names) for dynamic dispatch.
+    if em.host_jvm {
+        for sd in &ast.structs {
+            let is_iface = !sd.methods.is_empty() && sd.methods.iter().all(|m| m.body.is_empty());
+            if is_iface {
+                let mut m = BTreeMap::new();
+                for f in &sd.methods {
+                    let tn = match f.ret { Ty::Str => "String", Ty::Bool => "boolean", Ty::Unit => "void", Ty::F64 | Ty::F32 => "double", _ => "int" };
+                    m.insert(f.name.clone(), String::from(tn));
+                }
+                em.iface_method_rets.insert(sd.name.clone(), m);
+            }
+        }
+        // Also classes that declare empty-body methods (abstract classes).
+        for sd in &ast.structs {
+            for f in &sd.methods {
+                if f.body.is_empty() {
+                    let tn = match f.ret { Ty::Str => "String", Ty::Bool => "boolean", Ty::Unit => "void", Ty::F64 | Ty::F32 => "double", _ => "int" };
+                    em.iface_method_rets.entry(sd.name.clone()).or_default().entry(f.name.clone()).or_insert(String::from(tn));
+                }
+            }
         }
     }
     // Seed: non-template functions keep their names; template declarations are recorded for later.
@@ -1676,10 +1736,24 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     if em.host_jvm && ordered.iter().any(|f| f.body.iter().any(jamo_stmt_uses_reflect)) {
         em.jamo_reflect_used.set(true);
     }
+    if em.host_jvm && ordered.iter().any(|f| f.body.iter().any(jamo_stmt_uses_proxy)) {
+        em.jamo_proxy_used.set(true);
+        em.jamo_reflect_used.set(true);
+    }
+    // InvocationHandler lambdas: their params (`method`, `args`, `proxy`) carry Java type names
+    // erased into handles at the call site; record the declared names so method calls dispatch.
+    if em.host_jvm {
+        for f in &ordered {
+            for (pn, _) in &f.params {
+                if pn == "method" { em.var_type_names.entry(pn.clone()).or_insert_with(|| String::from("Method")); }
+                if pn == "args" { em.var_type_names.entry(pn.clone()).or_insert_with(|| String::from("Object[]")); }
+            }
+        }
+    }
     // Jamo: materialize the reflection helpers when used. They need class ids (assigned above).
-    if em.host_jvm && (em.jamo_class_name_used.get() || em.jamo_class_lit_by_name.get() || em.jamo_reflect_used.get()) {
-        if em.jamo_class_name_used.get() || em.jamo_reflect_used.get() { ordered.push(jamo_class_name_func(&em)); }
-        if em.jamo_class_lit_by_name.get() || em.jamo_reflect_used.get() { ordered.push(jamo_class_by_name_func(&em)); }
+    if em.host_jvm && (em.jamo_class_name_used.get() || em.jamo_class_lit_by_name.get() || em.jamo_reflect_used.get() || em.jamo_proxy_used.get()) {
+        if em.jamo_class_name_used.get() || em.jamo_reflect_used.get() || em.jamo_proxy_used.get() { ordered.push(jamo_class_name_func(&em)); }
+        if em.jamo_class_lit_by_name.get() || em.jamo_reflect_used.get() || em.jamo_proxy_used.get() { ordered.push(jamo_class_by_name_func(&em)); }
         if em.jamo_reflect_used.get() { for h in jamo_reflect_funcs(&em) { ordered.push(h); } }
     }
     for (i, f) in ordered.iter().enumerate() { em.fns.insert(f.name.clone(), i as u16); }
@@ -1917,7 +1991,7 @@ fn collect_used_expr(e: &Expr, used: &mut alloc::collections::BTreeSet<String>) 
 /// and must never be captured as lambda free variables.
 fn is_global_name(n: &str) -> bool {
     matches!(n, "Dispatchers" | "CoroutineStart" | "CoroutineName" | "coroutineContext" | "Thread" | "System" | "Math" | "String" | "Integer" | "Long" | "Object" | "AtomicInteger" | "AtomicBoolean" | "AtomicReference" | "AtomicLong" | "CoroutineStart"
-        | "utf8" | "base64" | "base64Url" | "ascii" | "json" | "HttpClient" | "HttpServer" | "InternetAddress" | "Platform" | "Directory" | "File" | "Process" | "RegExp" | "Uri" | "DateTime" | "Duration" | "Timer" | "Completer" | "StreamController" | "JsonEncoder" | "LineSplitter" | "DynamicLibrary" | "Isolate" | "ReceivePort" | "SendPort" | "BigInt")
+        | "utf8" | "base64" | "base64Url" | "ascii" | "json" | "HttpClient" | "HttpServer" | "InternetAddress" | "Platform" | "Directory" | "File" | "Process" | "RegExp" | "Uri" | "DateTime" | "Duration" | "Timer" | "Completer" | "StreamController" | "JsonEncoder" | "LineSplitter" | "DynamicLibrary" | "Isolate" | "ReceivePort" | "SendPort" | "BigInt" | "Proxy")
 }
 
 fn collect_used_expr_scoped(e: &Expr, used: &mut alloc::collections::BTreeSet<String>, enclosing: &alloc::collections::BTreeSet<String>) {
@@ -2698,6 +2772,38 @@ fn jamo_expr_uses_reflect(e: &Expr) -> bool {
         _ => false,
     }
 }
+/// Does an expression call `java.lang.reflect.Proxy` (`newProxyInstance` / `isProxyClass`)?
+fn jamo_expr_uses_proxy(e: &Expr) -> bool {
+    match e {
+        Expr::Call(n, a) => n == "Proxy.newProxyInstance" || n == "Proxy.isProxyClass" || a.iter().any(jamo_expr_uses_proxy),
+        Expr::Method(r, m, a) => {
+            (m == "newProxyInstance" || m == "isProxyClass") && matches!(&**r, Expr::Var(v) if v == "Proxy")
+                || jamo_expr_uses_proxy(r) || a.iter().any(jamo_expr_uses_proxy)
+        }
+        Expr::Bin(_, a, b) => jamo_expr_uses_proxy(a) || jamo_expr_uses_proxy(b),
+        Expr::Neg(a) | Expr::Not(a) | Expr::Field(a, _) => jamo_expr_uses_proxy(a),
+        Expr::Index(a, b) => jamo_expr_uses_proxy(a) || jamo_expr_uses_proxy(b),
+        Expr::List(xs) => xs.iter().any(jamo_expr_uses_proxy),
+        Expr::Dict(kv) => kv.iter().any(|(k, v)| jamo_expr_uses_proxy(k) || jamo_expr_uses_proxy(v)),
+        Expr::Record(fs) => fs.iter().any(|(_, v)| jamo_expr_uses_proxy(v)),
+        Expr::Lambda(_, b) | Expr::NamedLambda(_, _, b) => b.iter().any(jamo_stmt_uses_proxy),
+        Expr::LambdaCases(cs) => cs.iter().any(|(_, b)| b.iter().any(jamo_stmt_uses_proxy)),
+        _ => false,
+    }
+}
+fn jamo_stmt_uses_proxy(s: &Stmt) -> bool {
+    match s {
+        Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => jamo_expr_uses_proxy(e),
+        Stmt::IndexAssign(a, i, v) => jamo_expr_uses_proxy(a) || jamo_expr_uses_proxy(i) || jamo_expr_uses_proxy(v),
+        Stmt::FieldAssign(a, _, v) => jamo_expr_uses_proxy(a) || jamo_expr_uses_proxy(v),
+        Stmt::If(c, t, e) => jamo_expr_uses_proxy(c) || t.iter().any(jamo_stmt_uses_proxy) || e.iter().any(jamo_stmt_uses_proxy),
+        Stmt::While(c, b) => jamo_expr_uses_proxy(c) || b.iter().any(jamo_stmt_uses_proxy),
+        Stmt::Block(b) => b.iter().any(jamo_stmt_uses_proxy),
+        Stmt::ForEach(_, c, b) => jamo_expr_uses_proxy(c) || b.iter().any(jamo_stmt_uses_proxy),
+        Stmt::Try(t, _, _, h, fin) => t.iter().any(jamo_stmt_uses_proxy) || h.iter().any(jamo_stmt_uses_proxy) || fin.iter().any(jamo_stmt_uses_proxy),
+        _ => false,
+    }
+}
 fn jamo_stmt_uses_reflect(s: &Stmt) -> bool {
     match s {
         Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => jamo_expr_uses_reflect(e),
@@ -3016,6 +3122,12 @@ fn jamo_class_of_expr(em: &Emitter, e: &Expr) -> Option<String> {
         }
         Expr::Var(n) => em.class_var.borrow().get(n).cloned(),
         Expr::Method(r, m, _) if m == "getClass" => {
+            // A dynamic proxy's runtime class is the synthetic `$Proxy0`, not its interface/cast type.
+            if let Expr::Var(v) = &**r {
+                if em.jamo_proxy_vars.borrow().contains(v) {
+                    return Some(String::from("$Proxy0"));
+                }
+            }
             jamo_class_of_expr(em, r).or_else(|| receiver_class_of(em, r))
         }
         Expr::Method(r, m, _) if m == "annotationType" => jamo_ann_of_expr(em, r).map(|(n, _)| n),
@@ -3175,26 +3287,32 @@ fn emit_user_method(
         let is_abstract = em.abstract_methods.contains(target)
             && em.structs.get(owner).map(|sd| sd.methods.iter().any(|m| m.name == *target && m.body.is_empty())).unwrap_or(false);
         if is_abstract {
-            // Receiver may be a concrete subclass instance (dispatch) or a closure value.
-            let recv_expr = args.first();
-            let _ = recv_expr;
-            let concrete_cls = receiver_class_of(em, &Expr::Var(String::from("__nope")));
-            let _ = concrete_cls;
-            // If the receiver is a tracked class instance, its override was already picked by the
-            // caller (resolve_method_owner). Otherwise the receiver holds a closure.
-            if args.is_empty() && av.len() == 0 && args.len() == av.len() {
-                // unreachable normally
+            // Functional-interface value held directly in the receiver (lambda/closure variable,
+            // or an `InvocationHandler` passed as a lambda): call it as a closure.
+            let recv_is_closure = match args.first() {
+                Some(Expr::Var(v)) => em.jamo_closure_vars.borrow().contains(v),
+                Some(Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_)) => true,
+                _ => false,
+            };
+            if recv_is_closure && !av.is_empty() {
+                if av.len() == 1 { return Ok(Some(b.call_ind(rv, av[0]))); }
+                if av.len() == 2 { return Ok(Some(b.call_ind2(rv, av[0], av[1]))); }
+                return Ok(Some(b.apply(rv, av)));
+            }
+            // Dynamic dispatch: when the receiver's static class doesn't resolve to a concrete
+            // implementation, select the runtime implementation by the object's `__class` tag.
+            let rt = ret_ty_of(em, fi);
+            if em.host_jvm && args.len() == av.len() {
+                return emit_dynamic_method(em, b, owner, target, rv, av, args, rt).map(Some);
             }
             let av2: Vec<u32> = {
                 let mut full = alloc::vec![rv];
                 full.extend(av.iter().copied());
                 full
             };
-            // Closure receiver: rv itself is the function value, arguments are `av`.
             if av.len() == 1 { return Ok(Some(b.call_ind(rv, av[0]))); }
             if av.len() == 2 { return Ok(Some(b.call_ind2(rv, av[0], av[1]))); }
             if !av.is_empty() { return Ok(Some(b.apply(rv, av))); }
-            let rt = ret_ty_of(em, fi);
             return Ok(Some(b.call(fi, &av2, rt)));
         }
         let rt = ret_ty_of(em, fi);
@@ -3213,8 +3331,140 @@ fn emit_user_method(
     Ok(None)
 }
 
+/// Check whether a class offers a concrete implementation of `target` (declared anywhere in its
+/// base chain or implemented interfaces).
+fn has_runtime_impl(em: &Emitter, cls: &str, target: &str) -> Option<String> {
+    let mut cur = Some(cls.to_string());
+    let mut guard = 0;
+    while let Some(c) = cur {
+        if guard > 32 { break; }
+        guard += 1;
+        let sd = em.structs.get(&c)?;
+        if sd.methods.iter().any(|m| m.name == target && !m.body.is_empty()) { return Some(c.clone()); }
+        cur = sd.base.clone();
+    }
+    None
+}
+
+/// Runtime polymorphic dispatch for an interface/abstract method call `owner.target(rv, av...)`:
+/// switch on the receiver's hidden `__class` tag over every concrete class that implements
+/// `target`, calling `<Class>__<target>`; proxy objects invoke their `InvocationHandler.invoke`.
+fn emit_dynamic_method(
+    em: &Emitter, b: &mut FnBuilder, owner: &str, target: &str, rv: u32,
+    av: &[u32], args: &[Expr], ret_ty: easy_lang_ir::Ty,
+) -> Result<u32, String> {
+    use easy_lang_ir::Ty;
+    // Build the dispatch over all classes implementing the method. Only consider classes whose
+    // method chains include the interface (or all classes declaring the method for abstract
+    // base classes).
+    let mut cands: Vec<(String, u16)> = Vec::new();
+    for (cname, chain) in em.class_chain.iter() {
+        if !chain.iter().any(|c| c == owner) { continue; }
+        if let Some(impl_owner) = has_runtime_impl(em, cname, target) {
+            if let Some(&fi) = em.fns.get(&alloc::format!("{}__{}", impl_owner, target)) {
+                cands.push((cname.clone(), fi));
+            }
+        }
+    }
+    cands.sort_by_key(|(c, _)| em.class_ids.get(c).copied().unwrap_or(0));
+    let tag = b.obj_get(rv, CLASS_TAG_FIELD);
+    let mut acc: Option<u32> = None;
+    for (cname, fi) in &cands {
+        let id = em.class_ids.get(cname).copied().unwrap_or(0);
+        let cv = b.const_i64(id);
+        let hit = b.bin(BinOp::Eq, tag, cv);
+        let mut cav = alloc::vec![rv];
+        cav.extend(av.iter().copied());
+        let frt = ret_ty_of(em, *fi);
+        let res = b.call(*fi, &cav, frt);
+        acc = Some(match acc {
+            None => res,
+            Some(prev) => b.if_else_value(hit, |_| Ok(res), |_| Ok(prev)).map_err(|e| alloc::format!("{}", e))?,
+        });
+    }
+    // Proxy branch: tag == $Proxy0 -> handler.invoke(proxy, methodName, argsList).
+    let pid = em.class_ids.get("$Proxy0").copied().unwrap_or(0);
+    let pc = b.const_i64(pid);
+    let is_proxy = b.bin(BinOp::Eq, tag, pc);
+    let prox_res = emit_proxy_invoke(em, b, rv, &av, target, ret_ty)?;
+    let mut out = match acc {
+        None => prox_res,
+        Some(prev) => b.if_else_value(is_proxy, |_| Ok(prox_res), |_| Ok(prev)).map_err(|e| alloc::format!("{}", e))?,
+    };
+    // `as_str` re-tag: the caller knows the declared return type; when a dynamic dispatch
+    // produces a String from a String-typed method, make the register type carry that.
+    if matches!(ret_ty, Ty::Str) && !matches!(b.ty_of(out), Ty::Str) {
+        out = b.as_str(out);
+    }
+    Ok(out)
+}
+
+/// Emit a proxy method call: `handler.invoke(proxy, methodNameString, argsList)`.
+fn emit_proxy_invoke(
+    em: &Emitter, b: &mut FnBuilder, pv: u32, av: &[u32], target: &str, _ret_ty: easy_lang_ir::Ty,
+) -> Result<u32, String> {
+    use easy_lang_ir::Ty;
+    let handler = b.obj_get(pv, "__handler");
+    let mname = b.const_str(target);
+    let args_list = b.coll_op(easy_lang_ir::CollOp::NewList, av);
+    let zero = b.const_i64(0);
+    let hid = b.obj_get(handler, "__class");
+    let lam_id = em.class_ids.get("$LambdaHandler").copied().unwrap_or(0);
+    let lc = b.const_i64(lam_id);
+    let is_lam = b.bin(BinOp::Eq, hid, lc);
+    // Collect concrete classes implementing `invoke(proxy, method, args)` (4 params incl. this).
+    let mut cands: Vec<(String, u16)> = Vec::new();
+    for cname in em.structs.keys() {
+        if let Some(owner) = has_runtime_impl(em, cname, "invoke") {
+            if let Some(&fi) = em.fns.get(&alloc::format!("{}__invoke", owner)) {
+                let arity = em.funcs.get(fi as usize).map(|f| f.params.len()).unwrap_or(0);
+                if arity == 4 { cands.push((cname.clone(), fi)); }
+            }
+        }
+    }
+    cands.sort_by_key(|(c, _)| em.class_ids.get(c).copied().unwrap_or(0));
+    let r = b.if_else_value(is_lam,
+        |bb| {
+            let clo = bb.obj_get(handler, "__clo");
+            Ok(bb.apply(clo, &[zero, mname, args_list]))
+        },
+        |bb| {
+            let mut acc: Option<u32> = None;
+            for (cname, fi) in &cands {
+                let id = em.class_ids.get(cname).copied().unwrap_or(0);
+                let cv = bb.const_i64(id);
+                let hit = bb.bin(BinOp::Eq, hid, cv);
+                let rt = ret_ty_of(em, *fi);
+                let res = bb.call(*fi, &[handler, zero, mname, args_list], rt);
+                acc = Some(match acc {
+                    None => res,
+                    Some(prev) => bb.if_else_value(hit, |_| Ok(res), |_| Ok(prev)).map_err(|e| alloc::format!("{}", e))?,
+                });
+            }
+            Ok(acc.unwrap_or_else(|| bb.const_i64(0)))
+        },
+    ).map_err(|e| alloc::format!("{}", e))?;
+    let _ = Ty::I64;
+    Ok(r)
+}
+
 /// Track the concrete class of a variable bound to a `new X` / `X(...)` construction, so later
 /// `v.m()` calls dispatch on the real class.
+/// Hosted-JVM dynamic string word: an element of an `Object[]` (e.g. the `args` array passed to
+/// `InvocationHandler.invoke`). At the IR level such a slot holds a string handle but its static
+/// type is I64, so string concatenation re-tags it instead of numerically stringifying.
+fn jamo_dyn_str_expr(em: &Emitter, e: &Expr) -> bool {
+    if !em.host_jvm { return false; }
+    match e {
+        Expr::Index(a, _) => match &**a {
+            Expr::Var(v) => em.var_type_names.get(v).map(|t| t == "Object[]").unwrap_or(false),
+            _ => false,
+        },
+        Expr::Var(v) => em.var_type_names.get(v).map(|t| t == "Object" || t == "String").unwrap_or(false),
+        _ => false,
+    }
+}
+
 /// Does `e` denote a Dart `BigInt` expression (variable holding one, constructor call, or an
 /// arithmetic/comparison result of BigInt operands)?
 fn dart_bigint_expr(em: &Emitter, e: &Expr) -> bool {
@@ -3525,7 +3775,48 @@ fn dart_builtin_ctor(n: &str) -> Option<&'static str> {
     }
 }
 
+/// Interface name passed to `Proxy.newProxyInstance(loader, new Class[]{ Iface.class }, h)`.
+fn proxy_new_iface(e: &Expr) -> Option<String> {
+    let args = match e {
+        Expr::Call(n, a) if n == "Proxy.newProxyInstance" => a,
+        Expr::Method(r, m, a) if m == "newProxyInstance" && matches!(&**r, Expr::Var(v) if v == "Proxy") => a,
+        _ => return None,
+    };
+    if let Some(Expr::List(xs)) = args.get(1) {
+        for x in xs {
+            if let Expr::Call(n2, a2) = x {
+                if n2 == "__class_lit" {
+                    if let Some(Expr::Str(s)) = a2.first() { return Some(s.clone()); }
+                }
+            }
+        }
+    }
+    None
+}
+fn proxy_expr_iface(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Call(n, a) if n == "__cast" && a.len() == 2 => proxy_expr_iface(&a[1]),
+        _ => proxy_new_iface(e),
+    }
+}
 fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
+    if em.host_jvm {
+        if matches!(rhs, Expr::ClosureRef(..) | Expr::FnRef(_) | Expr::Lambda(..) | Expr::NamedLambda(..)) {
+            em.jamo_closure_vars.borrow_mut().insert(var.to_string());
+        } else {
+            em.jamo_closure_vars.borrow_mut().remove(var);
+        }
+    }
+    if em.host_jvm {
+        if let Some(iface) = proxy_expr_iface(rhs) {
+            em.jamo_proxy_vars.borrow_mut().insert(var.to_string());
+            // Direct (uncast) proxy variable: remember the interface for method dispatch.
+            let has_cast = matches!(rhs, Expr::Call(n, a) if n == "__cast" && a.len() == 2);
+            if !has_cast {
+                em.var_types.borrow_mut().insert(var.to_string(), iface);
+            }
+        }
+    }
     if let Expr::Call(n, a) = rhs {
         if n == "__jvm_typed" && a.len() == 2 {
             // JDK-returned collections (e.g. `Files.readAllLines`) are host objects of their own
@@ -5296,6 +5587,58 @@ fn emit_host_jvm_static(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Exp
                 let v = emit_expr(em, b, &args[0])?;
                 let s = b.call_extern("ext/jvm/box-str(J)J", &[v], Ty::I64);
                 return Ok(Some(b.call_extern(&jvm_sym_type("java/util/Currency", "getInstance", "(Ljava/lang/String;)Ljava/util/Currency;"), &[s], Ty::I64)));
+            }
+            _ => {}
+        }
+    }
+    if cls == "Proxy" || cls == "java.lang.reflect.Proxy" {
+        match q {
+            "newProxyInstance" if args.len() == 3 => {
+                // (loader, Class[]{Iface.class}, InvocationHandler): build a proxy object carrying
+                // the interface name and the handler; method calls go through the handler.
+                let iface = match &args[1] {
+                    Expr::List(xs) => xs.iter().find_map(|x| if let Expr::Call(n, a) = x {
+                        if n == "__class_lit" { if let Some(Expr::Str(s)) = a.first() { return Some(s.clone()); } }
+                        None
+                    } else { None }).unwrap_or_default(),
+                    _ => String::new(),
+                };
+                let _ = emit_expr(em, b, &args[0])?; // loader is unused at runtime
+                let h = emit_expr(em, b, &args[2])?;
+                // A lambda handler gets a marker class tag so `getClass().getSimpleName()` etc. work.
+                let is_lambda = matches!(&args[2], Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_));
+                let hv = if is_lambda {
+                    // Closure ref is a plain word (function index); wrap in a small object so it
+                    // behaves like an InvocationHandler instance.
+                    let o = b.new_obj(&["__class", "__clo"]);
+                    let lam_id = em.class_ids.get("$LambdaHandler").copied().unwrap_or(0);
+                    let lv = b.const_i64(lam_id);
+                    b.obj_set(o, "__class", lv);
+                    b.obj_set(o, "__clo", h);
+                    o
+                } else { h };
+                let o = b.new_obj(&["__class", "__proxy_iface", "__handler"]);
+                let pid = em.class_ids.get("$Proxy0").copied().unwrap_or(0);
+                let pv = b.const_i64(pid);
+                b.obj_set(o, "__class", pv);
+                let ifr = b.const_str(&iface);
+                b.obj_set(o, "__proxy_iface", ifr);
+                b.obj_set(o, "__handler", hv);
+                return Ok(Some(o));
+            }
+            "isProxyClass" if args.len() == 1 => {
+                let cv = emit_expr(em, b, &args[0])?;
+                let zero = b.const_i64(0);
+                let cid = b.coll_op(easy_lang_ir::CollOp::ListGet, &[cv, zero]);
+                let pid = em.class_ids.get("$Proxy0").copied().unwrap_or(0);
+                let pc = b.const_i64(pid);
+                let same = b.bin(BinOp::Eq, cid, pc);
+                return Ok(Some(same));
+            }
+            "getInvocationHandler" if args.len() == 1 => {
+                let pv = emit_expr(em, b, &args[0])?;
+                let h = b.obj_get(pv, "__handler");
+                return Ok(Some(h));
             }
             _ => {}
         }
@@ -11389,8 +11732,11 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if *op == BinOp::Add {
                 let ls = expr_is_str(em, l);
                 let rs = expr_is_str(em, r);
-                if ls && !rs { rv = b.builtin(easy_lang_ir::B::Str, &[rv], Ty::Str); }
-                else if rs && !ls { lv = b.builtin(easy_lang_ir::B::Str, &[lv], Ty::Str); }
+                if ls && !rs {
+                    rv = if jamo_dyn_str_expr(em, r) { b.as_str(rv) } else { b.builtin(easy_lang_ir::B::Str, &[rv], Ty::Str) };
+                } else if rs && !ls {
+                    lv = if jamo_dyn_str_expr(em, l) { b.as_str(lv) } else { b.builtin(easy_lang_ir::B::Str, &[lv], Ty::Str) };
+                }
             }
             // Dart `/` is always floating-point division (int / int -> double).
             if em.dart && *op == BinOp::Div && !em.fns.contains_key("__dart_float_div") {
@@ -14600,6 +14946,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 // `x.getClass()` -> Class object for x's static class, or a runtime lookup by the
                 // hidden `__class` tag when only the dynamic class is known.
                 if mname == "getClass" && margs.is_empty() {
+                    // Dynamic proxy instance: the runtime class is the synthetic `$Proxy0`.
+                    if let Expr::Var(v) = &**recv {
+                        if em.jamo_proxy_vars.borrow().contains(v) {
+                            return Ok(emit_class_obj(em, b, "$Proxy0"));
+                        }
+                    }
                     if let Some(cls) = receiver_class_of(em, recv) {
                         return Ok(emit_class_obj(em, b, &cls));
                     }
@@ -14615,6 +14967,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         "getSimpleName" | "getName" | "getCanonicalName" => {
                             let simple = cls.rsplit('.').next().unwrap_or(&cls).to_string();
                             return Ok(b.const_str(&simple));
+                        }
+                        "getClassLoader" if margs.is_empty() => {
+                            // ClassLoader is an opaque value in the demo subset.
+                            return Ok(b.const_i64(0));
                         }
                         "getAnnotation" if margs.len() == 1 => {
                             // Compile-time: present + runtime-retained -> annotation instance;
@@ -14692,6 +15048,26 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                             return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &regs));
                         }
                         _ => {}
+                    }
+                }
+                // Runtime `Method` objects passed to `InvocationHandler.invoke(proxy, method, args)`:
+                // a plain string handle holding the method name.
+                if mname == "getName" {
+                    let is_method_var = |e: &Expr| -> bool {
+                        match e {
+                            Expr::Var(v) => em.var_type_names.get(v).map(|t| t == "Method").unwrap_or(false),
+                            _ => false,
+                        }
+                    };
+                    if is_method_var(recv) {
+                        let rv = emit_expr(em, b, recv)?;
+                        return Ok(b.as_str(rv));
+                    }
+                    if let Expr::Method(inner, im, _) = &**recv {
+                        if im == "getName" && is_method_var(inner) {
+                            let rv = emit_expr(em, b, recv)?;
+                            return Ok(b.as_str(rv));
+                        }
                     }
                 }
                 // Methods on a reflected member (Method/Field object `[name, class, annRec]`).

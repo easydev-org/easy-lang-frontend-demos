@@ -13,7 +13,14 @@ use crate::{Ast, BinOp, Expr, Func, Stmt, Ty, TypeStrategy};
 enum CT { Int, Bool, Str, Float, Any }
 
 fn from_ty(t: Ty) -> CT {
-    match t { Ty::Bool => CT::Bool, Ty::Str => CT::Str, Ty::F32 | Ty::F64 => CT::Float, _ => CT::Int }
+    match t {
+        Ty::Bool => CT::Bool,
+        Ty::Str => CT::Str,
+        Ty::F32 | Ty::F64 => CT::Float,
+        // `void` and `java.lang.Object` (untyped reference) accept any value.
+        Ty::Unit => CT::Any,
+        _ => CT::Int,
+    }
 }
 
 pub fn check(ast: &Ast) -> Result<(), String> {
@@ -45,6 +52,7 @@ fn infer(e: &Expr, env: &BTreeMap<String, CT>) -> CT {
         Expr::Float(_) => CT::Float,
         Expr::Bool(_) => CT::Bool,
         Expr::Str(_) => CT::Str,
+        Expr::Call(n, a) if n == "__null" && a.is_empty() => CT::Any,
         Expr::FnRef(_) => CT::Any,
         Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::LambdaCases(..) => CT::Any,
         // `raise E` diverges (value type is irrelevant); `try…with` yields its last arm's type.
