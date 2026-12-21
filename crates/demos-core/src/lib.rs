@@ -242,7 +242,8 @@ fn is_lib_class(n: &str) -> bool {
         | "DynamicLibrary"
         | "Integer" | "Long" | "Int32" | "Console" | "Double" | "Float" | "Short" | "Byte" | "System"
         | "int" | "long" | "double" | "float" | "bool" | "string" | "char" | "decimal"
-        | "JSON" | "Object" | "Array" | "Number" | "Date" | "RegExp" | "Promise" | "Task" | "Thread")
+        | "JSON" | "Object" | "Array" | "Number" | "Date" | "RegExp" | "Promise" | "Task" | "Thread"
+        | "Locale" | "Currency")
 }
 
 /// A constant value of an annotation member (`@Info("hi")`, `@Info(n = 3)`): literal form only
@@ -482,7 +483,7 @@ struct Emitter {
 /// Does a Dart AST contain calls that need the dart: library helper functions (Random PRNG)?
 fn expr_uses_dart_lib(e: &Expr) -> bool {
     match e {
-        Expr::Call(n, a) => matches!(n.as_str(), "Random" | "Timer" | "StreamController" | "__new_StreamController") || a.iter().any(expr_uses_dart_lib),
+        Expr::Call(n, a) => matches!(n.as_str(), "Random" | "Timer" | "StreamController" | "__new_StreamController" | "ReceivePort" | "Isolate.spawn") || a.iter().any(expr_uses_dart_lib),
         Expr::Method(r, _, a) => expr_uses_dart_lib(r) || a.iter().any(expr_uses_dart_lib),
         Expr::Bin(_, a, b) => expr_uses_dart_lib(a) || expr_uses_dart_lib(b),
         Expr::Neg(a) | Expr::Not(a) => expr_uses_dart_lib(a),
@@ -824,7 +825,9 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     // as helper calls.
     if ast.kotlin && ordered.iter().any(|f| body_has_call(&f.body, "lazy") || body_has_call(&f.body, "Thread.currentThread") || body_has_call(&f.body, "newSingleThreadContext") || body_has_call(&f.body, "CoroutineName") || body_has_call(&f.body, "awaitAll"))
     { has_promise_cb = true; }
-    if ast.dart && ordered.iter().any(|f| body_has_call(&f.body, "__promise_settle")) { has_promise_cb = true; }
+    if ast.dart && (ordered.iter().any(|f| body_has_call(&f.body, "__promise_settle"))
+        || ordered.iter().any(|f| f.body.iter().any(stmt_uses_dart_lib))
+        || ordered.iter().any(|f| body_has_call(&f.body, "ReceivePort") || body_has_call(&f.body, "Isolate.spawn"))) { has_promise_cb = true; }
     if has_promise_cb {
         for h in promise_helper_funcs() { ordered.push(h); }
         // ---- Kotlin coroutine scheduler helpers (virtual time + FIFO tie-break) ----
@@ -1872,7 +1875,7 @@ fn collect_used_expr(e: &Expr, used: &mut alloc::collections::BTreeSet<String>) 
 /// and must never be captured as lambda free variables.
 fn is_global_name(n: &str) -> bool {
     matches!(n, "Dispatchers" | "CoroutineStart" | "CoroutineName" | "coroutineContext" | "Thread" | "System" | "Math" | "String" | "Integer" | "Long" | "Object" | "AtomicInteger" | "AtomicBoolean" | "AtomicReference" | "AtomicLong" | "CoroutineStart"
-        | "utf8" | "base64" | "base64Url" | "ascii" | "json" | "HttpClient" | "HttpServer" | "InternetAddress" | "Platform" | "Directory" | "File" | "Process" | "RegExp" | "Uri" | "DateTime" | "Duration" | "Timer" | "Completer" | "StreamController" | "JsonEncoder" | "LineSplitter" | "DynamicLibrary")
+        | "utf8" | "base64" | "base64Url" | "ascii" | "json" | "HttpClient" | "HttpServer" | "InternetAddress" | "Platform" | "Directory" | "File" | "Process" | "RegExp" | "Uri" | "DateTime" | "Duration" | "Timer" | "Completer" | "StreamController" | "JsonEncoder" | "LineSplitter" | "DynamicLibrary" | "Isolate" | "ReceivePort" | "SendPort")
 }
 
 fn collect_used_expr_scoped(e: &Expr, used: &mut alloc::collections::BTreeSet<String>, enclosing: &alloc::collections::BTreeSet<String>) {
@@ -3217,6 +3220,7 @@ fn record_dart_type(em: &Emitter, var: &str, rhs: &Expr) {
             "Socket.connect" => Some("Socket"),
             "HttpClient" => Some("HttpClient"),
             "__dart_lookup_function" => Some("FfiFn"),
+            "ReceivePort" | "__new_ReceivePort" => Some("ReceivePort"),
             "InternetAddress.loopbackIPv4" => Some("InternetAddress"),
             _ => None,
         },
@@ -3480,7 +3484,8 @@ fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
                 "ServerSocket" => "java/net/ServerSocket", "Socket" => "java/net/Socket",
                 "OutputStream" => "java/io/OutputStream", "InputStream" => "java/io/InputStream",
                 "JString" => "java/lang/String", "InetSocketAddress" => "java/net/InetSocketAddress",
-                "HttpURLConnection" => "java/net/HttpURLConnection", other => other,
+                "HttpURLConnection" => "java/net/HttpURLConnection",
+                "Locale" => "java/util/Locale", "Currency" => "java/util/Currency", other => other,
             }));
             return;
         }
@@ -3780,6 +3785,39 @@ fn record_var_kind(em: &Emitter, var: &str, dt: &Option<Ty>, rhs: &Expr) {
 /// Wrap a value handle as a JVM `Object` argument for a hosted call: strings go through
 /// `ext/jvm/box-str`, everything else (ints/bools/longs) through `ext/jvm/box-int`. Already-boxed
 /// object handles (non-string) are passed through unchanged.
+/// Is `e` a `Locale` expression (`Locale.US`, `Locale.FRANCE`, `new Locale(...)`, `Locale.forLanguageTag`)?
+fn jamo_locale_expr(em: &Emitter, e: &Expr) -> Option<String> {
+    match e {
+        Expr::Field(base, f) if matches!(&**base, Expr::Var(v) if v == "Locale") && matches!(f.as_str(), "US" | "UK" | "GERMANY" | "FRANCE" | "JAPAN" | "CHINA" | "ITALY" | "CANADA" | "ROOT" | "ENGLISH" | "FRENCH" | "GERMAN" | "JAPANESE" | "CHINESE" | "KOREA" | "TAIWAN" | "PRC" | "SIMPLIFIED_CHINESE" | "TRADITIONAL_CHINESE" | "KOREAN") => Some(f.clone()),
+        Expr::Call(n, _) if n == "__new_Locale" || n == "Locale" => Some(String::from("new")),
+        Expr::Var(v) => em.var_types.borrow().get(v).filter(|c| c.as_str() == "Locale" || c.as_str() == "java/util/Locale").map(|_| String::from("var")),
+        Expr::Method(r, m, _) if m == "forLanguageTag" => {
+            if matches!(&**r, Expr::Var(v) if v == "Locale") { Some(String::from("tag")) } else { None }
+        }
+        _ => None,
+    }
+}
+
+/// Does the Java format string use a floating-point conversion for the argument at position
+/// `arg_idx` (0-based, excluding the format string)?
+fn jamo_fmt_uses_float(fmt: &str, arg_idx: usize) -> bool {
+    let ch: Vec<char> = fmt.chars().collect();
+    let mut i = 0usize; let mut ai = 0usize;
+    while i < ch.len() {
+        if ch[i] == '%' && i + 1 < ch.len() {
+            let mut j = i + 1;
+            while j < ch.len() && !ch[j].is_alphabetic() && ch[j] != '%' { j += 1; }
+            if j >= ch.len() { break; }
+            let c = ch[j];
+            if c == '%' || c == 'n' { i = j + 1; continue; }
+            if ai == arg_idx { return matches!(c, 'f' | 'F' | 'e' | 'E' | 'g' | 'G' | 'a' | 'A'); }
+            ai += 1; i = j + 1; continue;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn jvm_box_arg(em: &Emitter, b: &mut FnBuilder, e: &Expr, v: u32) -> u32 {
     if expr_is_str(em, e) {
         b.call_extern("ext/jvm/box-str(J)J", &[v], Ty::I64)
@@ -4790,6 +4828,8 @@ fn jamo_net_class_of(em: &Emitter, e: &Expr) -> Option<&'static str> {
         }
     }
     let simple = match e {
+        Expr::Field(base, f) if matches!(&**base, Expr::Var(v) if v == "Locale") && matches!(f.as_str(), "US" | "UK" | "GERMANY" | "FRANCE" | "JAPAN" | "CHINA" | "ITALY" | "CANADA" | "ROOT" | "ENGLISH" | "FRENCH" | "GERMAN" | "JAPANESE" | "CHINESE" | "KOREA" | "TAIWAN" | "PRC" | "SIMPLIFIED_CHINESE" | "TRADITIONAL_CHINESE" | "KOREAN") => String::from("Locale"),
+        Expr::Field(_, _) if false => unreachable!(),
         Expr::Var(v) => {
             let c = em.var_types.borrow().get(v).cloned()?;
             let last = c.rsplit(['.', '/']).next().unwrap_or(&c).trim_end_matches("<>").to_string();
@@ -4800,6 +4840,8 @@ fn jamo_net_class_of(em: &Emitter, e: &Expr) -> Option<&'static str> {
                 "OutputStream" => String::from("OutputStream"), "InputStream" => String::from("InputStream"),
                 "String" => String::from("JString"), "InetSocketAddress" => String::from("InetSocketAddress"),
                 "HttpURLConnection" => String::from("HttpURLConnection"),
+                "Locale" => String::from("Locale"),
+                "Currency" => String::from("Currency"),
                 _ => return None,
             }
         }
@@ -4811,6 +4853,8 @@ fn jamo_net_class_of(em: &Emitter, e: &Expr) -> Option<&'static str> {
                 "java.sql.Time.valueOf" | "Time.valueOf" => String::from("SqlTime"),
                 "java.sql.Timestamp.valueOf" | "Timestamp.valueOf" => String::from("SqlTimestamp"),
                 "String" | "__new_String" => String::from("JString"),
+                "Locale.forLanguageTag" | "Locale.getDefault" | "Locale" | "__new_Locale" => String::from("Locale"),
+                "Currency.getInstance" | "Currency" => String::from("Currency"),
                 _ => raw.rsplit('.').next().unwrap_or(raw).trim_end_matches("<>").to_string(),
             }
         }
@@ -4825,6 +4869,8 @@ fn jamo_net_class_of(em: &Emitter, e: &Expr) -> Option<&'static str> {
         "OutputStream" => "OutputStream", "InputStream" => "InputStream",
         "JString" => "JString", "InetSocketAddress" => "InetSocketAddress",
         "HttpURLConnection" => "HttpURLConnection",
+        "Locale" => "Locale",
+        "Currency" => "Currency",
         _ => return None,
     })
 }
@@ -4839,6 +4885,8 @@ fn jamo_net_class_of_simple(simple: &str) -> Option<&'static str> {
         "OutputStream" => "OutputStream", "InputStream" => "InputStream",
         "JString" => "JString", "InetSocketAddress" => "InetSocketAddress",
         "HttpURLConnection" => "HttpURLConnection",
+        "Locale" => "Locale",
+        "Currency" => "Currency",
         _ => return None,
     })
 }
@@ -4858,6 +4906,9 @@ fn jamo_net_method(
     };
     let iface = |b: &mut FnBuilder, owner: &str, m: &str, desc: &str, vals: &[u32], ty: Ty| -> u32 {
         b.call_extern(&jvm_sym_iface(owner, m, desc), vals, ty)
+    };
+    let call_static = |b: &mut FnBuilder, owner: &str, m: &str, desc: &str, vals: &[u32], ty: Ty| -> u32 {
+        b.call_extern(&jvm_sym_type(owner, m, desc), vals, ty)
     };
     match cls {
         "URI" => match name {
@@ -4900,6 +4951,33 @@ fn jamo_net_method(
                 return Ok(Some(obj(b, "java/net/URL", "equals", "(Ljava/lang/Object;)Z", &[recv, s], Ty::Bool)));
             }
             "openConnection" if av.is_empty() => return Ok(Some(obj(b, "java/net/URL", "openConnection", "()Ljava/net/URLConnection;", &[recv], Ty::I64))),
+            _ => {}
+        },
+        "Locale" => match name {
+            "forLanguageTag" if av.len() == 1 => {
+                let s = b.call_extern("ext/jvm/box-str(J)J", &[av[0]], Ty::I64);
+                return Ok(Some(call_static(b, "java/util/Locale", "forLanguageTag", "(Ljava/lang/String;)Ljava/util/Locale;", &[s], Ty::I64)));
+            }
+            "getDefault" if av.is_empty() => return Ok(Some(call_static(b, "java/util/Locale", "getDefault", "()Ljava/util/Locale;", &[], Ty::I64))),
+            "setDefault" if av.len() == 1 => { obj(b, "java/util/Locale", "setDefault", "(Ljava/util/Locale;)V", &[av[0]], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            "getLanguage" if av.is_empty() => return Ok(Some(obj(b, "java/util/Locale", "getLanguage", "()Ljava/lang/String;", &[recv], Ty::Str))),
+            "getCountry" if av.is_empty() => return Ok(Some(obj(b, "java/util/Locale", "getCountry", "()Ljava/lang/String;", &[recv], Ty::Str))),
+            "getDisplayName" if av.is_empty() => return Ok(Some(obj(b, "java/util/Locale", "getDisplayName", "()Ljava/lang/String;", &[recv], Ty::Str))),
+            "getDisplayLanguage" if av.is_empty() => return Ok(Some(obj(b, "java/util/Locale", "getDisplayLanguage", "()Ljava/lang/String;", &[recv], Ty::Str))),
+            "getDisplayCountry" if av.is_empty() => return Ok(Some(obj(b, "java/util/Locale", "getDisplayCountry", "()Ljava/lang/String;", &[recv], Ty::Str))),
+            "toString" if av.is_empty() => return Ok(Some(obj(b, "java/util/Locale", "toString", "()Ljava/lang/String;", &[recv], Ty::Str))),
+            "toLanguageTag" if av.is_empty() => return Ok(Some(obj(b, "java/util/Locale", "toLanguageTag", "()Ljava/lang/String;", &[recv], Ty::Str))),
+            "equals" if av.len() == 1 => { let o = b.call_extern("ext/jvm/box-int(J)J", &[av[0]], Ty::I64); return Ok(Some(obj(b, "java/util/Locale", "equals", "(Ljava/lang/Object;)Z", &[recv, o], Ty::Bool))); }
+            _ => {}
+        },
+        "Currency" => match name {
+            "getInstance" if av.len() == 1 => {
+                let s = b.call_extern("ext/jvm/box-str(J)J", &[av[0]], Ty::I64);
+                return Ok(Some(call_static(b, "java/util/Currency", "getInstance", "(Ljava/lang/String;)Ljava/util/Currency;", &[s], Ty::I64)));
+            }
+            "getCurrencyCode" if av.is_empty() => return Ok(Some(obj(b, "java/util/Currency", "getCurrencyCode", "()Ljava/lang/String;", &[recv], Ty::Str))),
+            "getSymbol" if av.is_empty() => return Ok(Some(obj(b, "java/util/Currency", "getSymbol", "()Ljava/lang/String;", &[recv], Ty::Str))),
+            "getDefaultFractionDigits" if av.is_empty() => return Ok(Some(obj(b, "java/util/Currency", "getDefaultFractionDigits", "()I", &[recv], Ty::I64))),
             _ => {}
         },
         "HttpURLConnection" => match name {
@@ -5047,6 +5125,27 @@ fn emit_host_jvm_static(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Exp
     };
     if matches!(cls, "LocalDate" | "LocalTime" | "LocalDateTime" | "Instant" | "Duration" | "Period" | "DateTimeFormatter" | "DayOfWeek" | "Month" | "Paths" | "Path" | "Files") {
         if let Some(v) = jamo_time_static(em, b, cls, q, args)? { return Ok(Some(v)); }
+    }
+    if cls == "Locale" {
+        match q {
+            "getDefault" if args.is_empty() => return Ok(Some(b.call_extern(&jvm_sym_type("java/util/Locale", "getDefault", "()Ljava/util/Locale;"), &[], Ty::I64))),
+            "forLanguageTag" if args.len() == 1 => {
+                let v = emit_expr(em, b, &args[0])?;
+                let s = b.call_extern("ext/jvm/box-str(J)J", &[v], Ty::I64);
+                return Ok(Some(b.call_extern(&jvm_sym_type("java/util/Locale", "forLanguageTag", "(Ljava/lang/String;)Ljava/util/Locale;"), &[s], Ty::I64)));
+            }
+            _ => {}
+        }
+    }
+    if cls == "Currency" {
+        match q {
+            "getInstance" if args.len() == 1 => {
+                let v = emit_expr(em, b, &args[0])?;
+                let s = b.call_extern("ext/jvm/box-str(J)J", &[v], Ty::I64);
+                return Ok(Some(b.call_extern(&jvm_sym_type("java/util/Currency", "getInstance", "(Ljava/lang/String;)Ljava/util/Currency;"), &[s], Ty::I64)));
+            }
+            _ => {}
+        }
     }
     match (cls, q) {
         ("Collectors", "toList") if args.is_empty() => {
@@ -5232,10 +5331,25 @@ fn emit_host_jvm_static(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Exp
             return Ok(Some(b.call_extern(&sym, &[a], Ty::Str)));
         }
         ("String", "format") if !args.is_empty() => {
-            let fmt = emit_expr(em, b, &args[0])?;
-            let mut boxed = alloc::vec![fmt];
-            for a in args.iter().skip(1) { let v = emit_expr(em, b, a)?; boxed.push(obj_arg(b, a, v)); }
-            return Ok(Some(b.call_extern(&jvm_sym_type("java/lang/String", "format", "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;"), &boxed, Ty::Str)));
+            // `String.format(Locale, fmt, args...)` vs `String.format(fmt, args...)`.
+            let has_loc = jamo_locale_expr(em, &args[0]).is_some();
+            let (desc, fi) = if has_loc {
+                ("(Ljava/util/Locale;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;", 1usize)
+            } else { ("(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;", 0usize) };
+            let mut boxed = alloc::vec![emit_expr(em, b, &args[0])?];
+            if has_loc { boxed.push(emit_expr(em, b, &args[1])?); }
+            else { boxed[0] = emit_expr(em, b, &args[0])?; }
+            for (k, a) in args.iter().enumerate().skip(fi + 1) {
+                let v = emit_expr(em, b, a)?;
+                if let Expr::Str(f) = &args[fi] {
+                    if jamo_fmt_uses_float(f, k - fi - 1) {
+                        boxed.push(b.call_extern("ext/jvm/box-double(D)J", &[v], Ty::I64));
+                        continue;
+                    }
+                }
+                boxed.push(obj_arg(b, a, v));
+            }
+            return Ok(Some(b.call_extern(&jvm_sym_type("java/lang/String", "format", desc), &boxed, Ty::Str)));
         }
         ("Arrays", "toString") if args.len() == 1 => {
             let a = emit_expr(em, b, &args[0])?;
@@ -8634,6 +8748,36 @@ fn dart_lib_funcs() -> Vec<Func> {
         is_static: false, is_export: false, defaults: Vec::new(),
     });
     // __dart_timer_enq(cb): schedule a microtask that fires `cb`.
+    // __dart_port_send(port, msg): settle the ReceivePort's pending box with msg.
+    out.push(Func {
+        name: String::from("__dart_port_send"), tparams: Vec::new(),
+        params: alloc::vec![(String::from("port"), Ty::I64), (String::from("msg"), Ty::I64)], ret: Ty::I64,
+        body: alloc::vec![
+            Stmt::Let(String::from("__b"), None, E::Field(Box::new(E::Var(String::from("port"))), String::from("__port"))),
+            Stmt::ExprStmt(E::Call(String::from("__promise_settle"), alloc::vec![E::Var(String::from("__b")), iv(1), E::Var(String::from("msg"))])),
+            Stmt::Return(iv(0)),
+        ],
+        is_static: false, is_export: false, defaults: Vec::new(),
+    });
+    // __dart_rp_first(rp): returns rp.__port (the pending promise box that `await` suspends on).
+    out.push(Func {
+        name: String::from("__dart_rp_first"), tparams: Vec::new(),
+        params: alloc::vec![(String::from("rp"), Ty::I64)], ret: Ty::I64,
+        body: alloc::vec![
+            Stmt::Return(E::Field(Box::new(E::Var(String::from("rp"))), String::from("__port"))),
+        ],
+        is_static: false, is_export: false, defaults: Vec::new(),
+    });
+    // __dart_isolate_run(worker, arg): invoke the spawned worker with the SendPort argument.
+    out.push(Func {
+        name: String::from("__dart_isolate_run"), tparams: Vec::new(),
+        params: alloc::vec![(String::from("worker"), Ty::I64), (String::from("arg"), Ty::I64)], ret: Ty::I64,
+        body: alloc::vec![
+            Stmt::ExprStmt(E::Call(String::from("__apply"), alloc::vec![E::Var(String::from("worker")), E::Var(String::from("arg"))])),
+            Stmt::Return(iv(0)),
+        ],
+        is_static: false, is_export: false, defaults: Vec::new(),
+    });
     out.push(Func {
         name: String::from("__dart_timer_enq"), tparams: Vec::new(),
         params: alloc::vec![(String::from("cb"), Ty::I64)], ret: Ty::I64,
@@ -10024,6 +10168,29 @@ fn emit_dart_call(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Expr]) ->
         b.obj_set(obj, "__closed", z);
         return Ok(Some(obj));
     }
+    if name == "ReceivePort" || name.starts_with("__new_ReceivePort") {
+        // ReceivePort -> object with a pending promise box; `.first` awaits the first message.
+        let st = b.const_i64(2);
+        let z = b.const_i64(0);
+        let rs = b.coll_op(CollOp::NewList, &[]);
+        let pbox = b.coll_op(CollOp::NewList, &[st, z, rs]);
+        let obj = b.new_obj(&["__port", "__closed"]);
+        b.obj_set(obj, "__port", pbox);
+        b.obj_set(obj, "__closed", z);
+        return Ok(Some(obj));
+    }
+    if name == "Isolate.spawn" && args.len() >= 2 {
+        // Spawn the worker closure with a SendPort handle (the receive port object) as its
+        // argument, scheduled as a microtask (concurrent isolate semantics).
+        let worker = emit_expr(em, b, &args[0])?;
+        let arg = emit_expr(em, b, &args[1])?;
+        let sched = b.make_closure(helper_index(em, "__dart_isolate_run"), &[worker, arg]);
+        b.schedule(sched);
+        let st = b.const_i64(1);
+        let rs = b.coll_op(CollOp::NewList, &[]);
+        let z2 = b.const_i64(0);
+        return Ok(Some(b.coll_op(CollOp::NewList, &[st, rs, z2])));
+    }
     if name == "DynamicLibrary.open" && args.len() == 1 {
         let n = emit_expr(em, b, &args[0])?;
         let lib = b.builtin(B::IoDlOpen, &[n], Ty::I64);
@@ -10203,6 +10370,14 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
         }
     }
     // Receiver that is a variable with a known dart: library static type.
+    // Dart `SendPort.send(v)` on a port object (`__port` field) or lambda parameter: settle the
+    // port's pending box with the message.
+    if mname == "send" && margs.len() == 1 {
+        let rv = emit_expr(em, b, recv)?;
+        let v = emit_expr(em, b, &margs[0])?;
+        let _ = b.call(helper_index(em, "__dart_port_send"), &[rv, v], Ty::I64);
+        return Ok(Some(b.const_i64(0)));
+    }
     // Dart socket-like fallbacks: a `ServerSocket`/`Socket` value passed as a lambda parameter
     // has no static class; `listen`/`write`/`close` on such a receiver route to the raw socket
     // builtins (runtime distinguishes server vs connected socket by object fields).
@@ -10550,6 +10725,15 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
             if mname == "close" && margs.is_empty() {
                 let rv = emit_expr(em, b, recv)?;
                 let _ = b.builtin(B::IoSocketClose, &[rv], Ty::I64);
+                return Ok(Some(b.const_i64(0)));
+            }
+            return Ok(None);
+        }
+        "ReceivePort" => {
+            if mname == "close" && margs.is_empty() {
+                let rv = emit_expr(em, b, recv)?;
+                let one = b.const_i64(1);
+                b.obj_set(rv, "__closed", one);
                 return Ok(Some(b.const_i64(0)));
             }
             return Ok(None);
@@ -12621,6 +12805,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         "ServerSocket" => Some(("java/net/ServerSocket", String::from(if args.is_empty() { "()V" } else { "(I)V" }))),
                         "Socket" => Some(("java/net/Socket", String::from(if args.len() == 2 { "(Ljava/lang/String;I)V" } else { "(Ljava/net/SocketAddress;)V" }))),
                         "InetSocketAddress" => Some(("java/net/InetSocketAddress", String::from(if args.len() == 2 { "(Ljava/lang/String;I)V" } else { "(I)V" }))),
+                        "Locale" => Some(("java/util/Locale", String::from(match args.len() { 1 => "(Ljava/lang/String;)V", 2 => "(Ljava/lang/String;Ljava/lang/String;)V", _ => "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V" }))),
                         "String" if args.len() == 3 => {
                             let mut cav = Vec::new();
                             for a in args { cav.push(emit_expr(em, b, a)?); }
@@ -13422,11 +13607,29 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if (target == "equals" || target == "Equals") && av.len() == 2 {
                 return Ok(b.bin(easy_lang_ir::BinOp::Eq, av[0], av[1]));
             }
-            // Java `String.format(fmt, args...)` -> hosted JVM call (real `java.lang.String.format`).
+            // Java `String.format(fmt, args...)` / `String.format(Locale, fmt, args...)` ->
+            // hosted JVM call (real `java.lang.String.format`).
             if em.host_jvm && target == "String.format" && !args.is_empty() {
-                let sym = "ext/jvm/type-method/java/lang/String/format(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;";
-                let mut boxed = alloc::vec![av[0]];
-                for (k, a) in args.iter().enumerate().skip(1) { boxed.push(jvm_box_arg(em, b, a, av[k])); }
+                let loc = jamo_locale_expr(em, &args[0]);
+                let (sym, fmt_idx) = if loc.is_some() {
+                    ("ext/jvm/type-method/java/lang/String/format(Ljava/util/Locale;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;", 1usize)
+                } else {
+                    ("ext/jvm/type-method/java/lang/String/format(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;", 0usize)
+                };
+                let mut boxed: Vec<u32> = Vec::new();
+                if loc.is_some() { boxed.push(av[0]); }
+                boxed.push(av[fmt_idx]);
+                for (k, a) in args.iter().enumerate().skip(fmt_idx + 1) {
+                    let mut v = av[k];
+                    if let Expr::Str(f) = &args[fmt_idx] {
+                        if jamo_fmt_uses_float(f, k - fmt_idx - 1) {
+                            v = b.call_extern("ext/jvm/box-double(D)J", &[v], Ty::I64);
+                            boxed.push(v);
+                            continue;
+                        }
+                    }
+                    boxed.push(jvm_box_arg(em, b, a, v));
+                }
                 return Ok(b.call_extern(sym, &boxed, Ty::Str));
             }
             // Java `String.format(fmt, args...)` -> `__fmt(fmt, list-of-args)` builtin helper.
@@ -15139,6 +15342,27 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     }
                 }
             }
+            // Dart `ReceivePort.sendPort` (the port object itself) and `ReceivePort.first`.
+            if em.dart {
+                if fname == "sendPort" {
+                    if let Expr::Var(v) = &**a {
+                        if em.dart_obj_vars.borrow().get(v).map(|c| c == "ReceivePort").unwrap_or(false) {
+                            return Ok(emit_expr(em, b, a)?);
+                        }
+                    }
+                }
+                if fname == "first" {
+                    if let Expr::Var(v) = &**a {
+                        if em.dart_obj_vars.borrow().get(v).map(|c| c == "ReceivePort").unwrap_or(false) {
+                            let rv = emit_expr(em, b, a)?;
+                            let pbox = b.obj_get(rv, "__port");
+                            let call = Expr::Call(String::from("__await"), alloc::vec![Expr::Call(String::from("__dart_rp_first"), alloc::vec![Expr::Var(v.clone())])]);
+                            let _ = pbox;
+                            return emit_expr(em, b, &call);
+                        }
+                    }
+                }
+            }
             // Dart `InternetAddress.loopbackIPv4` constant.
             if em.dart && fname == "loopbackIPv4" && matches!(&**a, Expr::Var(v) if v == "InternetAddress") {
                 return Ok(b.const_str("127.0.0.1"));
@@ -15173,6 +15397,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 if let Expr::Var(base) = &**a {
                     if base == "TimeUnit" {
                         let sym = alloc::format!("ext/jvm/static-field/java/util/concurrent/TimeUnit/{}|Ljava/util/concurrent/TimeUnit;", fname);
+                        return Ok(b.call_extern(&sym, &[], Ty::I64));
+                    }
+                    if base == "Locale" && matches!(fname.as_str(), "US" | "UK" | "GERMANY" | "FRANCE" | "JAPAN" | "CHINA" | "ITALY" | "CANADA" | "ROOT" | "ENGLISH" | "FRENCH" | "GERMAN" | "JAPANESE" | "CHINESE" | "KOREA" | "TAIWAN" | "PRC" | "SIMPLIFIED_CHINESE" | "TRADITIONAL_CHINESE" | "KOREAN") {
+                        let sym = alloc::format!("ext/jvm/static-field/java/util/Locale/{}|Ljava/util/Locale;", fname);
                         return Ok(b.call_extern(&sym, &[], Ty::I64));
                     }
                 }

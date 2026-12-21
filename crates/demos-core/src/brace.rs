@@ -1287,7 +1287,8 @@ impl P {
                 } else if matches!(self.peek(), Tk::Id(_)) {
                     // Two identifiers with no colon: could be `Type name` (C/Java) or `name Type`
                     // (Go). Disambiguate by whether the FIRST token is a known type keyword.
-                    let first_is_type = is_type_keyword(&first);
+                    let first_is_type = is_type_keyword(&first)
+                        || (self.syn.dart && matches!(first.chars().next(), Some(c) if c.is_uppercase()) && matches!(self.peek(), Tk::Id(_)));
                     if first_is_type {
                         // `Type name` — consume an optional `[]` (array type) after the type.
                         // An array-typed parameter is a list reference (Ty::Unit), not a scalar.
