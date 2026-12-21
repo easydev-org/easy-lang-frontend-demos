@@ -1502,10 +1502,115 @@ mod tests {
 }
 
 
+/// One identifier occurrence in source mapped to its inferred type (LSP hover/goto-def data).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpannedSymbol {
+    pub name: String,
+    pub ty: TyInfo,
+    /// Byte offsets in the source text (`start..end`).
+    pub start: usize,
+    pub end: usize,
+    /// `true` for the declaration occurrence (first occurrence), `false` for uses.
+    pub is_decl: bool,
+}
+
+fn is_ident_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'$'
+}
+
+/// Lex identifier tokens with byte spans (skips comments and string/char literals).
+fn ident_tokens(src: &str) -> Vec<(String, usize, usize)> {
+    let b = src.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            while i < b.len() && b[i] != b'\n' { i += 1; }
+            continue;
+        }
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') { i += 1; }
+            i += 2;
+            continue;
+        }
+        if c == b'"' || c == b'\'' {
+            let q = c;
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'\\' { i += 2; continue; }
+                if b[i] == q { i += 1; break; }
+                i += 1;
+            }
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == b'_' || c == b'$' {
+            let s = i;
+            while i < b.len() && is_ident_char(b[i]) { i += 1; }
+            out.push((core::str::from_utf8(&b[s..i]).unwrap_or("").to_string(), s, i));
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Build a symbol table with source byte ranges: every identifier occurrence that resolves to a
+/// known declaration (params, locals, lambda params, fields, class names) gets its inferred type.
+pub fn collect_symbols(src: &str, a: &Analysis) -> Vec<SpannedSymbol> {
+    let mut known: BTreeMap<String, TyInfo> = BTreeMap::new();
+    fn add(known: &mut BTreeMap<String, TyInfo>, d: &DeclInfo) {
+        if !matches!(d.ty, TyInfo::Unknown) {
+            known.entry(d.name.clone()).or_insert_with(|| d.ty.clone());
+        }
+    }
+    for f in &a.functions {
+        for p in &f.params { add(&mut known, p); }
+        for l in &f.locals { add(&mut known, l); }
+        for lam in &f.lambdas { for p in lam { add(&mut known, p); } }
+    }
+    for c in &a.classes {
+        known.entry(c.name.clone()).or_insert_with(|| TyInfo::Class(c.name.clone(), Vec::new()));
+        for fld in &c.fields { add(&mut known, fld); }
+        for m in &c.methods {
+            for p in &m.params { add(&mut known, p); }
+            for l in &m.locals { add(&mut known, l); }
+            for lam in &m.lambdas { for p in lam { add(&mut known, p); } }
+        }
+    }
+    let mut seen_decl: BTreeMap<String, bool> = BTreeMap::new();
+    let mut out = Vec::new();
+    for (name, start, end) in ident_tokens(src) {
+        if let Some(ty) = known.get(&name) {
+            let is_decl = !seen_decl.contains_key(&name);
+            seen_decl.entry(name.clone()).or_insert(is_decl);
+            out.push(SpannedSymbol { name, ty: ty.clone(), start, end, is_decl });
+        }
+    }
+    out
+}
+
+/// Type at a byte offset (hover): the symbol whose range contains `offset`, or the identifier
+/// token starting at `offset`; `None` when the position is not a known declaration/use.
+pub fn type_at(src: &str, a: &Analysis, offset: usize) -> Option<TyInfo> {
+    let syms = collect_symbols(src, a);
+    if let Some(s) = syms.iter().find(|s| offset >= s.start && offset < s.end) {
+        return Some(s.ty.clone());
+    }
+    let syms2 = syms;
+    let _ = syms2;
+    None
+}
+
 /// Serialize an `Analysis` as a compact JSON document (for LSP/IDE consumers):
 ///   {"functions":[{"name":..,"params":[{"name":..,"type":".."}],"ret":"..","locals":[...],"lambdas":[[{..}]]}],
 ///    "classes":[{"name":..,"fields":[...],"methods":[..]}]}
-pub fn analysis_to_json(a: &Analysis) -> String {
+pub fn analysis_to_json(a: &Analysis) -> String { analysis_to_json_with_symbols(a, "") }
+
+/// Like [`analysis_to_json`], adding a `"symbols"` array with source byte ranges (when `src` is
+/// provided) for hover/goto-definition queries.
+pub fn analysis_to_json_with_symbols(a: &Analysis, src: &str) -> String {
     fn esc(s: &str) -> String {
         let mut o = String::new();
         for c in s.chars() {
@@ -1534,5 +1639,30 @@ pub fn analysis_to_json(a: &Analysis) -> String {
         let ms: Vec<String> = c.methods.iter().map(func).collect();
         format!("{{\"name\":\"{}\",\"fields\":{},\"methods\":[{}]}}", esc(&c.name), decls(&c.fields), ms.join(","))
     }).collect();
-    format!("{{\"functions\":[{}],\"classes\":[{}]}}", fns.join(","), cls.join(","))
+    let syms: Vec<String> = if src.is_empty() { Vec::new() } else {
+        collect_symbols(src, a).into_iter().map(|s| format!(
+            "{{\"name\":\"{}\",\"type\":\"{}\",\"start\":{},\"end\":{},\"decl\":{}}}",
+            esc(&s.name), esc(&s.ty.to_string()), s.start, s.end, if s.is_decl { "true" } else { "false" }
+        )).collect()
+    };
+    format!("{{\"functions\":[{}],\"classes\":[{}],\"symbols\":[{}]}}", fns.join(","), cls.join(","), syms.join(","))
+}
+
+/// Compact JSON for one hover query: `{"type":"...","name":"..."}` or `{"type":null}`.
+pub fn type_at_json(src: &str, a: &Analysis, offset: usize) -> Option<String> {
+    fn esc(s: &str) -> String {
+        let mut o = String::new();
+        for c in s.chars() {
+            match c {
+                '"' => o.push_str("\\\""),
+                '\\' => o.push_str("\\\\"),
+                '\n' => o.push_str("\\n"),
+                c => o.push(c),
+            }
+        }
+        o
+    }
+    let syms = collect_symbols(src, a);
+    let s = syms.iter().find(|s| offset >= s.start && offset < s.end)?;
+    Some(format!("{{\"name\":\"{}\",\"type\":\"{}\"}}", esc(&s.name), esc(&s.ty.to_string())))
 }

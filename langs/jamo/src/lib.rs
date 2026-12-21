@@ -48,7 +48,7 @@ impl Jamo {
         match brace::parse(src, &SYN) {
             Ok(ast) => {
                 let a = demos_core::semantic::analyze_java_jdk(&ast);
-                demos_core::semantic::analysis_to_json(&a)
+                demos_core::semantic::analysis_to_json_with_symbols(&a, src)
             }
             Err(e) => alloc::format!("{{\"error\":\"{}\"}}", e),
         }
