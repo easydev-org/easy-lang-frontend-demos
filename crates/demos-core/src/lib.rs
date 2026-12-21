@@ -3503,20 +3503,15 @@ fn dart_bigint_expr(em: &Emitter, e: &Expr) -> bool {
 }
 
 /// Dart FFI struct/union layout: `(is_union, [(field, kind, offset)], total_size)`.
+/// Field kinds: primitives (`i8`..`f64`), nested `struct:Name`, fixed arrays `array:N:<elem>`.
 fn dart_struct_layout(em: &Emitter, cls: &str) -> Option<(bool, Vec<(String, String, usize)>, usize)> {
     let (is_union, fields) = em.dart_structs.get(cls)?;
-    let size_align = |kind: &str| -> (usize, usize) {
-        match kind {
-            "i8" | "u8" => (1, 1), "i16" | "u16" => (2, 2), "i32" | "u32" | "f32" => (4, 4),
-            "i64" | "u64" | "f64" => (8, 8), _ => (8, 8),
-        }
-    };
     let mut out: Vec<(String, String, usize)> = Vec::new();
     let mut max_align = 1usize;
     if *is_union {
         let mut max_size = 0usize;
         for (n, k) in fields {
-            let (sz, al) = size_align(k);
+            let (sz, al) = dart_ffi_size_align(em, k);
             max_align = max_align.max(al);
             max_size = max_size.max(sz);
             out.push((n.clone(), k.clone(), 0));
@@ -3526,7 +3521,7 @@ fn dart_struct_layout(em: &Emitter, cls: &str) -> Option<(bool, Vec<(String, Str
     } else {
         let mut off = 0usize;
         for (n, k) in fields {
-            let (sz, al) = size_align(k);
+            let (sz, al) = dart_ffi_size_align(em, k);
             max_align = max_align.max(al);
             off = ((off + al - 1) / al) * al;
             out.push((n.clone(), k.clone(), off));
@@ -3534,6 +3529,82 @@ fn dart_struct_layout(em: &Emitter, cls: &str) -> Option<(bool, Vec<(String, Str
         }
         let total = ((off + max_align - 1) / max_align) * max_align;
         Some((false, out, total))
+    }
+}
+
+/// Size and alignment in bytes of a Dart FFI field kind (primitive, nested struct or array).
+fn dart_ffi_size_align(em: &Emitter, kind: &str) -> (usize, usize) {
+    if let Some(rest) = kind.strip_prefix("array:") {
+        if let Some((n, ek)) = rest.split_once(':') {
+            let count: usize = n.parse().unwrap_or(0);
+            let (es, ea) = dart_ffi_size_align(em, ek);
+            return (es * count, ea);
+        }
+    }
+    if let Some(sn) = kind.strip_prefix("struct:") {
+        if let Some((_u, fs)) = em.dart_structs.get(sn) {
+            let mut al = 1usize;
+            for (_, k) in fs { al = al.max(dart_ffi_size_align(em, k).1); }
+            let total = dart_struct_layout(em, sn).map(|(_, _, t)| t).unwrap_or(8);
+            return (total, al);
+        }
+        return (8, 8);
+    }
+    match kind {
+        "i8" | "u8" => (1, 1), "i16" | "u16" => (2, 2), "i32" | "u32" | "f32" => (4, 4),
+        "i64" | "u64" | "f64" => (8, 8), _ => (8, 8),
+    }
+}
+
+/// Resolve an FFI place expression (`p.ref`, `p.ref.inner.x`, `p.ref.items[1].x`, ...) into
+/// `(ptr_reg, offset_reg, kind)` where `kind` is a primitive field kind, `view:<Struct>` for a
+/// struct view, or `array:<N>:<elem>` for a fixed array field. Returns `Ok(None)` when the
+/// expression is not an FFI struct/array access.
+fn dart_ffi_addr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<Option<(u32, u32, String)>, String> {
+    if !em.dart { return Ok(None); }
+    match e {
+        Expr::Field(inner, f) if f == "ref" => {
+            let sn = match &**inner {
+                Expr::Var(v) => em.ffi_struct_vars.borrow().get(v).cloned(),
+                Expr::Call(n, a) if n == "__dart_ffi_cast" && a.len() >= 2 => match &a[1] { Expr::Str(t) => Some(t.clone()), _ => None },
+                _ => None,
+            };
+            let Some(sn) = sn else { return Ok(None) };
+            if !em.dart_structs.contains_key(&sn) { return Ok(None); }
+            let ptr = emit_expr(em, b, inner)?;
+            let zero = b.const_i64(0);
+            return Ok(Some((ptr, zero, alloc::format!("view:{}", sn))));
+        }
+        Expr::Field(inner, f) => {
+            let Some((ptr, off, kind)) = dart_ffi_addr(em, b, inner)? else { return Ok(None) };
+            let Some(sn) = kind.strip_prefix("view:") else { return Ok(None) };
+            let Some((_u, fields, _sz)) = dart_struct_layout(em, sn) else { return Ok(None) };
+            let Some((_n, fkind, foff)) = fields.into_iter().find(|(n, _, _)| n == f) else { return Ok(None) };
+            let new_off = if foff == 0 { off } else { let c = b.const_i64(foff as i64); b.bin(BinOp::Add, off, c) };
+            let out_kind = if fkind.starts_with("struct:") {
+                alloc::format!("view:{}", fkind["struct:".len()..].to_string())
+            } else {
+                fkind.clone()
+            };
+            Ok(Some((ptr, new_off, out_kind)))
+        }
+        Expr::Index(inner, idx) => {
+            let Some((ptr, off, kind)) = dart_ffi_addr(em, b, inner)? else { return Ok(None) };
+            let Some(rest) = kind.strip_prefix("array:") else { return Ok(None) };
+            let Some((_n, ek)) = rest.split_once(':') else { return Ok(None) };
+            let (esz, _eal) = dart_ffi_size_align(em, ek);
+            let iv = emit_expr(em, b, idx)?;
+            let stride = b.const_i64(esz as i64);
+            let delta = b.bin(BinOp::Mul, iv, stride);
+            let new_off = b.bin(BinOp::Add, off, delta);
+            let out_kind = if ek.starts_with("struct:") {
+                alloc::format!("view:{}", &ek["struct:".len()..])
+            } else {
+                ek.to_string()
+            };
+            Ok(Some((ptr, new_off, out_kind)))
+        }
+        _ => Ok(None),
     }
 }
 
@@ -3555,9 +3626,36 @@ fn dart_ffi_ref<'a>(e: &'a Expr, em: &Emitter) -> Option<(&'a Expr, String)> {
     }
     None
 }
-fn dart_ffi_field_offset(em: &Emitter, sn: &str, fname: &str) -> Option<(String, usize)> {
-    let (_u, fields, _sz) = dart_struct_layout(em, sn)?;
-    fields.into_iter().find(|(n, _, _)| n == fname).map(|(_, k, o)| (k, o))
+
+/// Read a primitive FFI value at `(ptr, off)` with the given field kind.
+fn dart_ffi_load(em: &Emitter, b: &mut FnBuilder, ptr: u32, off: u32, kind: &str) -> Result<u32, String> {
+    let _ = em;
+    let w = match kind { "f32" => 4i64, "f64" => 8, "i8" | "u8" => 1, "i16" | "u16" => 2, "i32" | "u32" => 4, _ => 8 };
+    let wv = b.const_i64(w);
+    if kind.starts_with('f') {
+        return Ok(b.builtin(easy_lang_ir::B::IoMemReadF, &[ptr, off, wv], Ty::F64));
+    }
+    let v = b.builtin(easy_lang_ir::B::IoMemReadN, &[ptr, off, wv], Ty::I64);
+    if kind == "u8" || kind == "u16" || kind == "u32" {
+        let bits = match kind { "u8" => 8u32, "u16" => 16, _ => 32 };
+        let mask = b.const_i64(if bits == 32 { 0xffff_ffff } else { (1i64 << bits) - 1 });
+        return Ok(b.bin(BinOp::BitAnd, v, mask));
+    }
+    Ok(v)
+}
+
+/// Write a primitive FFI value at `(ptr, off)` with the given field kind.
+fn dart_ffi_store(em: &Emitter, b: &mut FnBuilder, ptr: u32, off: u32, val: u32, kind: &str) -> Result<(), String> {
+    let _ = em;
+    let w = match kind { "f32" => 4i64, "f64" => 8, "i8" | "u8" => 1, "i16" | "u16" => 2, "i32" | "u32" => 4, _ => 8 };
+    let wv = b.const_i64(w);
+    if kind.starts_with('f') {
+        let fv = if matches!(b.ty_of(val), Ty::F64) { val } else { b.builtin(easy_lang_ir::B::ToDouble, &[val], Ty::F64) };
+        let _ = b.builtin(easy_lang_ir::B::IoMemWriteF, &[ptr, off, fv, wv], Ty::Unit);
+    } else {
+        let _ = b.builtin(easy_lang_ir::B::IoMemWriteN, &[ptr, off, val, wv], Ty::Unit);
+    }
+    Ok(())
 }
 
 /// Record the static Dart type of a variable (generic args / primitive type) for reified
@@ -7741,6 +7839,17 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
             let v = emit_expr(em, b, e)?; b.ret(v);
         }
         Stmt::IndexAssign(a, i, v) => {
+            // Dart FFI struct array field write: `p.ref.vals[i] = v` / `p.ref.items[i].x = v`.
+            if em.dart {
+                let full = Expr::Index(Box::new(a.clone()), Box::new(i.clone()));
+                if let Some((ptr, off, kind)) = dart_ffi_addr(em, b, &full)? {
+                    if !kind.starts_with("view:") && !kind.starts_with("array:") {
+                        let val = emit_expr(em, b, v)?;
+                        dart_ffi_store(em, b, ptr, off, val, &kind)?;
+                        return Ok(());
+                    }
+                }
+            }
             // Dart FFI pointer/typed-list byte write: store at native address `ptr + idx`.
             if em.dart {
                 if let Expr::Var(vn) = &*a {
@@ -7805,19 +7914,11 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
         }
         Stmt::FieldAssign(a, fname, v) => {
             if em.dart {
-                if let Some((ptr_e, sn)) = dart_ffi_ref(&*a, em) {
-                    if let Some((kind, off)) = dart_ffi_field_offset(em, &sn, fname) {
-                        let ptr = emit_expr(em, b, ptr_e)?;
-                        let ov = b.const_i64(off as i64);
+                let target_expr = Expr::Field(Box::new(a.clone()), fname.clone());
+                if let Some((ptr, off, kind)) = dart_ffi_addr(em, b, &target_expr)? {
+                    if !kind.starts_with("view:") && !kind.starts_with("array:") {
                         let val = emit_expr(em, b, v)?;
-                        let w = match kind.as_str() { "f32" => 4i64, "f64" => 8, "i8" | "u8" => 1, "i16" | "u16" => 2, "i32" | "u32" => 4, _ => 8 };
-                        let wv = b.const_i64(w);
-                        if kind.starts_with('f') {
-                            let fv = if matches!(b.ty_of(val), Ty::F64) { val } else { b.builtin(easy_lang_ir::B::ToDouble, &[val], Ty::F64) };
-                            let _ = b.builtin(easy_lang_ir::B::IoMemWriteF, &[ptr, ov, fv, wv], Ty::Unit);
-                        } else {
-                            let _ = b.builtin(easy_lang_ir::B::IoMemWriteN, &[ptr, ov, val, wv], Ty::Unit);
-                        }
+                        dart_ffi_store(em, b, ptr, off, val, &kind)?;
                         return Ok(());
                     }
                 }
@@ -12170,7 +12271,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     if let Some((_u, fields, total)) = dart_struct_layout(em, t) {
                         let mut max_align = 1usize;
                         for (_, k, _) in &fields {
-                            let al = match k.as_str() { "i8" | "u8" => 1, "i16" | "u16" => 2, "i32" | "u32" | "f32" => 4, _ => 8 };
+                            let al = dart_ffi_size_align(em, k).1;
                             max_align = max_align.max(al);
                         }
                         let v = if name == "__dart_sizeOf" { total as i64 } else { max_align as i64 };
@@ -16324,6 +16425,15 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             return Err(alloc::format!("demo: unknown method `{}`", mname));
         }
         Expr::Index(a, i) => {
+            // Dart FFI struct array field read: `p.ref.vals[i]` / `p.ref.items[i].x`.
+            if em.dart {
+                let full = Expr::Index(Box::new(a.as_ref().clone()), Box::new(i.as_ref().clone()));
+                if let Some((ptr, off, kind)) = dart_ffi_addr(em, b, &full)? {
+                    if !kind.starts_with("view:") && !kind.starts_with("array:") {
+                        return dart_ffi_load(em, b, ptr, off, &kind);
+                    }
+                }
+            }
             // Dart FFI pointer / typed-list indexing: read the native byte at `ptr + idx`.
             if em.dart {
                 if let Expr::Var(v) = &**a {
@@ -16424,26 +16534,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     }
                 }
             }
-            // Dart FFI struct field read: `p.ref.x` -> native memory load at the field offset.
+            // Dart FFI struct field read: `p.ref.x` / `p.ref.inner.x` -> native memory load at the
+            // resolved byte offset.
             if em.dart {
-                if let Some((ptr_e, sn)) = dart_ffi_ref(&**a, em) {
-                    if let Some((kind, off)) = dart_ffi_field_offset(em, &sn, fname) {
-                        let ptr = emit_expr(em, b, ptr_e)?;
-                        let ov = b.const_i64(off as i64);
-                        let ty = if kind.starts_with('f') { Ty::F64 } else { Ty::I64 };
-                        let w = match kind.as_str() { "f32" => 4i64, "f64" => 8, "i8" | "u8" => 1, "i16" | "u16" => 2, "i32" | "u32" => 4, _ => 8 };
-                        let wv = b.const_i64(w);
-                        if kind.starts_with('f') {
-                            return Ok(b.builtin(easy_lang_ir::B::IoMemReadF, &[ptr, ov, wv], Ty::F64));
-                        }
-                        let v = b.builtin(easy_lang_ir::B::IoMemReadN, &[ptr, ov, wv], Ty::I64);
-                        if kind == "u8" || kind == "u16" || kind == "u32" {
-                            // unsign-extend (IoMemReadN sign-extends narrow widths)
-                            let bits = match kind.as_str() { "u8" => 8u32, "u16" => 16, _ => 32 };
-                            let mask = b.const_i64(if bits == 32 { 0xffff_ffff } else { (1i64 << bits) - 1 });
-                            return Ok(b.bin(BinOp::BitAnd, v, mask));
-                        }
-                        return Ok(v);
+                if let Some((ptr, off, kind)) = dart_ffi_addr(em, b, e)? {
+                    if !kind.starts_with("view:") && !kind.starts_with("array:") {
+                        return dart_ffi_load(em, b, ptr, off, &kind);
                     }
                 }
             }

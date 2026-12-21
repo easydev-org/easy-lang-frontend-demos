@@ -23,7 +23,8 @@
 //!     template metaprogramming: boolean/dependent partial specializations (`conditional`,
 //!     `remove_const<const T>`, `is_ptr<T*>`), `integral_constant<T, V>` with `typedef` aliases,
 //!     alias templates (`template<typename T> using Ptr = T*;`), `decltype`, `typename X::type`
-//!     dependent types, and mixed type/value explicit instantiation (`scale<int, 3>`).
+//!     dependent types, and mixed type/value explicit instantiation (`scale<int, 3>`); C++20 module
+//!     declarations (`export module`/`module`/`import`/`export { ... }`/`export namespace`).
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
 
@@ -58,8 +59,24 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
     let mut macros: Vec<(String, String)> = Vec::new();
     let mut fmacros: Vec<(String, Vec<String>, String)> = Vec::new();
     let mut body_lines: Vec<&str> = Vec::new();
+    // C++20 module declarations: `export module name;` / `module name;` are line-oriented and
+    // stripped like preprocessor directives (a single translation unit per demo program; imported
+    // module names resolve to the declarations in the same source, so `import name;` is dropped).
     for l in src.lines() {
         let t = l.trim_start();
+        if let Some(rest) = t.strip_prefix("export module ").or_else(|| t.strip_prefix("module ")) {
+            if rest.trim_end().trim_end_matches(';').chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.') {
+                body_lines.push("");
+                continue;
+            }
+        }
+        if let Some(rest) = t.strip_prefix("import ") {
+            let name = rest.trim_end().trim_end_matches(';');
+            if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == ':') || (name.starts_with('"') && name.ends_with('"')) || (name.starts_with('<') && name.ends_with('>')) {
+                body_lines.push("");
+                continue;
+            }
+        }
         if t.starts_with('#') {
             if let Some(rest) = t.strip_prefix("#define") {
                 let rest = rest.trim();
@@ -201,6 +218,49 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
         const_funcs: alloc::collections::BTreeMap::new(), cur_aliases: Vec::new(), meta_type_args: alloc::collections::BTreeMap::new(), meta_func_headers: alloc::collections::BTreeMap::new(), last_error: None, local_var_types: BTreeMap::new(), concepts: alloc::collections::BTreeMap::new(), global_aliases: alloc::collections::BTreeMap::new(), alias_templates: alloc::collections::BTreeMap::new(), tmpl_arg_paren: false, deduction_guides: Vec::new(), guide_map: alloc::collections::BTreeMap::new(), struct_field_types: alloc::collections::BTreeMap::new(), inst_field_classes: alloc::collections::BTreeMap::new(), cur_struct_fields: alloc::collections::BTreeSet::new(), cur_struct_locals: alloc::collections::BTreeSet::new(), consteval_funcs: alloc::collections::BTreeSet::new(), cur_consteval: false, deduced_vars: alloc::collections::BTreeMap::new() };
     let mut ast = Ast::new().with_memory(MemoryModel::Arc); // C++ objects => ARC
     while !matches!(p.peek(), Tk::Eof) {
+        // C++20 module declaration `export module name;` / `module name;` at top level (the
+        // line pre-pass only strips whole lines; an inline one lands here).
+        if p.at_kw("export") && matches!(p.peek_n(1), Tk::Id(w) if w == "module") {
+            p.i += 2;
+            while !p.at_op(";") && !matches!(p.peek(), Tk::Eof) { p.i += 1; }
+            if p.at_op(";") { p.i += 1; }
+            continue;
+        }
+        if p.at_kw("module") && matches!(p.peek_n(1), Tk::Id(_)) && matches!(p.peek_n(2), Tk::Op(";") | Tk::Op(":")) {
+            p.i += 1;
+            while !p.at_op(";") && !matches!(p.peek(), Tk::Eof) { p.i += 1; }
+            if p.at_op(";") { p.i += 1; }
+            continue;
+        }
+        // C++20 `export { ... }` blocks and `export` on declarations:
+        //  - `export { ... }` parses the enclosed declarations until `}`;
+        //  - `export namespace` / `export template` / `export struct` / `export class` / `export
+        //    enum` / `export using` / `export const` / `export static_assert` just drop `export`
+        //    and let the normal branches below parse the declaration;
+        //  - `export <type> f(...)` parses a function with the export flag set.
+        if p.at_kw("export") && matches!(p.peek_n(1), Tk::Op("{") | Tk::Id(_)) {
+            p.i += 1;
+            if p.at_op("{") {
+                p.i += 1;
+                // Parse declarations until the matching `}`.
+                while !p.at_op("}") && !matches!(p.peek(), Tk::Eof) {
+                    if p.at_kw("struct") || p.at_kw("class") { ast.structs.push(p.parse_struct()?); }
+                    else if p.at_kw("template") { let f = p.parse_template_func()?; ast.funcs.push(f); }
+                    else if p.at_kw("using") || p.at_kw("typedef") || p.at_kw("namespace") || p.at_kw("const") || p.at_kw("constexpr") || p.at_kw("static_assert") { break; }
+                    else if p.at_op(";") { p.i += 1; }
+                    else { ast.funcs.push(p.parse_func()?); }
+                }
+                if p.at_op("}") { p.i += 1; }
+                continue;
+            }
+            if matches!(p.peek(), Tk::Id(w) if matches!(w.as_str(), "namespace" | "template" | "struct" | "class" | "enum" | "using" | "typedef" | "const" | "constexpr" | "static_assert" | "module")) {
+                continue;
+            }
+            let mut f = p.parse_func()?;
+            f.is_export = true;
+            ast.funcs.push(f);
+            continue;
+        }
         // File-scope alias `using Ptr = T*;` / `typedef <type> Name;`.
         if p.at_kw("using") && matches!(p.peek_n(1), Tk::Id(_)) && matches!(p.peek_n(2), Tk::Op("=")) {
             let aname = if let Tk::Id(a) = p.peek_n(1).clone() { a } else { String::new() };

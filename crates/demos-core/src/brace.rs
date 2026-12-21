@@ -1590,26 +1590,49 @@ impl P {
             // consumed into `member_anns` above).
             if self.dart_struct_current.is_some() && self.at_kw("external") {
                 self.i += 1;
-                // type name (possibly `int` / `double` / `Pointer<...>`)
+                // type name (possibly `int` / `double` / `Pointer<...>` / `Array<...>`)
                 let tyn = self.ident().unwrap_or_default();
+                let mut targ = String::new();
                 if self.at_op("<") {
                     let mut depth = 0i32;
                     while !matches!(self.peek(), Tk::Eof) {
-                        if self.at_op("<") { depth += 1; } else if self.at_op(">") { depth -= 1; if depth == 0 { self.i += 1; break; } }
+                        if self.at_op("<") { depth += 1; }
+                        else if self.at_op(">") { depth -= 1; if depth == 0 { self.i += 1; break; } }
+                        else if depth == 1 {
+                            if let Tk::Id(x) = self.peek().clone() { targ.push_str(&x); }
+                        }
                         self.i += 1;
                     }
                 }
                 // field name: may be a keyword token (`external int big;` parsed `big` as ident)
                 let fname = self.ident().unwrap_or_default();
                 if self.at_op(";") { self.i += 1; }
-                let kind = member_anns.iter().map(|(an, _)| match an.as_str() {
-                    "Int8" => "i8", "Uint8" => "u8", "Int16" => "i16", "Uint16" => "u16",
-                    "Int32" => "i32", "Uint32" => "u32", "Int64" => "i64", "Uint64" => "u64",
-                    "Float" => "f32", "Double" => "f64",
-                    _ => if tyn == "double" { "f64" } else { "i64" },
-                }).next().unwrap_or(if tyn == "double" { "f64" } else { "i64" }).to_string();
+                let prim = |name: &str| -> Option<&'static str> {
+                    Some(match name {
+                        "Int8" => "i8", "Uint8" => "u8", "Int16" => "i16", "Uint16" => "u16",
+                        "Int32" => "i32", "Uint32" => "u32", "Int64" => "i64", "Uint64" => "u64",
+                        "Float" => "f32", "Double" => "f64", _ => return None,
+                    })
+                };
+                // `@Array(N) external Array<T> field;` — fixed-size inline array of T.
+                let arr_n: Option<i64> = member_anns.iter().find(|(an, _)| an == "Array").and_then(|(_, vals)| {
+                    vals.iter().find_map(|(k, v)| if k == "value" { if let crate::AnnValue::Int(n) = v { Some(*n) } else { None } } else { None })
+                });
+                let kind = if let Some(n) = arr_n {
+                    let ek = prim(&targ).map(|s| s.to_string()).unwrap_or_else(|| alloc::format!("struct:{}", targ));
+                    alloc::format!("array:{}:{}", n.max(0), ek)
+                } else if let Some(k) = member_anns.iter().find_map(|(an, _)| prim(an)) {
+                    k.to_string()
+                } else if tyn == "double" {
+                    String::from("f64")
+                } else if tyn == "int" {
+                    String::from("i64")
+                } else {
+                    // Nested struct field: `external Inner inner;`
+                    alloc::format!("struct:{}", tyn)
+                };
                 self.dart_struct_fields.push((fname.clone(), kind.clone()));
-                fields.push((fname.clone(), if kind.starts_with('f') { Ty::F64 } else { Ty::I64 }));
+                fields.push((fname.clone(), if kind == "f64" || kind == "f32" { Ty::F64 } else { Ty::I64 }));
                 continue;
             }
             // JS/TS class method `name(params) { ... }` (no `function` keyword; not Dart `P(this.x);`).
