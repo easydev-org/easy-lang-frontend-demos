@@ -3660,6 +3660,7 @@ fn record_dart_type(em: &Emitter, var: &str, rhs: &Expr) {
             "JsonDecoder" | "jsonDecode" if false => None,
             "JsonDecoder" => Some("JsonDecoder"),
             "Process.runSync" | "Process.run" => Some("ProcessResult"),
+            "Process.start" => Some("Process"),
             "HttpServer.bind" => Some("HttpServer"),
             "ServerSocket.bind" => Some("ServerSocket"),
             "Socket.connect" => Some("Socket"),
@@ -8578,6 +8579,7 @@ fn dart_http_cls_of(e: &Expr, vars: &BTreeMap<String, String>) -> Option<&'stati
         Expr::Call(n, _) if n == "HttpServer.bind" => Some("HttpServer"),
         Expr::Call(n, _) if n == "ServerSocket.bind" => Some("ServerSocket"),
         Expr::Call(n, _) if n == "Socket.connect" => Some("Socket"),
+        Expr::Call(n, _) if n == "Process.start" => Some("Process"),
         Expr::Call(n, _) if n == "HttpClient" || n == "__new_HttpClient" => Some("HttpClient"),
         Expr::Method(r, m, _) => {
             let rc = match &**r {
@@ -10826,6 +10828,40 @@ fn emit_dart_call(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Expr]) ->
         let argv = emit_expr(em, b, &args[1])?;
         return Ok(Some(b.builtin(B::IoProcessRunSync, &[exe, argv], Ty::Unit)));
     }
+    if name == "Process.start" && args.len() >= 2 {
+        // Dart `Process.start(exe, args)` -> Future<Process>. The demo model runs the child to
+        // completion synchronously (IoProcessStart) and settles the result streams.
+        let exe = emit_expr(em, b, &args[0])?;
+        let argv = emit_expr(em, b, &args[1])?;
+        let raw = b.builtin(B::IoProcessStart, &[exe, argv], Ty::Unit);
+        let z = b.const_i64(0);
+        let one = b.const_i64(1);
+        let two = b.const_i64(2);
+        let three = b.const_i64(3);
+        let code = b.coll_op(CollOp::ListGet, &[raw, z]);
+        let out_s = b.coll_op(CollOp::ListGet, &[raw, one]);
+        let err_s = b.coll_op(CollOp::ListGet, &[raw, two]);
+        let pid = b.coll_op(CollOp::ListGet, &[raw, three]);
+        let empty = b.coll_op(CollOp::NewList, &[]);
+        // stdout/stderr stream objects carrying the decoded text and a settled promise box.
+        let out_p = b.coll_op(CollOp::NewList, &[one, out_s, empty]);
+        let out_obj = b.new_obj(&["__text", "__promise"]);
+        b.obj_set(out_obj, "__text", out_s);
+        b.obj_set(out_obj, "__promise", out_p);
+        let err_p = b.coll_op(CollOp::NewList, &[one, err_s, empty]);
+        let err_obj = b.new_obj(&["__text", "__promise"]);
+        b.obj_set(err_obj, "__text", err_s);
+        b.obj_set(err_obj, "__promise", err_p);
+        let exit_p = b.coll_op(CollOp::NewList, &[one, code, empty]);
+        let proc = b.new_obj(&["__stdout", "__stderr", "__exit", "__pid"]);
+        b.obj_set(proc, "__stdout", out_obj);
+        b.obj_set(proc, "__stderr", err_obj);
+        b.obj_set(proc, "__exit", exit_p);
+        b.obj_set(proc, "__pid", pid);
+        // Future<Process> box, already fulfilled.
+        let fut = b.coll_op(CollOp::NewList, &[one, proc, empty]);
+        return Ok(Some(fut));
+    }
     if name == "HttpServer.bind" && args.len() >= 2 {
         let port = emit_expr(em, b, &args[1])?;
         return Ok(Some(b.builtin(B::IoHttpBind, &[port], Ty::Unit)));
@@ -10926,6 +10962,20 @@ fn emit_dart_call(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Expr]) ->
 
 /// Emit a Dart `dart:` library method / property access on a known library receiver object.
 /// Returns None when the method is not a Dart library helper.
+/// Is `e` a `Process` result stream (`p.stdout`/`p.stderr`, possibly wrapped in `.transform(...)`)?
+fn dart_is_proc_stream(em: &Emitter, e: &Expr) -> bool {
+    match e {
+        Expr::Field(inner, f) if f == "stdout" || f == "stderr" => {
+            if let Expr::Var(v) = &**inner {
+                em.dart_obj_vars.borrow().get(v).map(|c| c == "Process").unwrap_or(false)
+            } else { false }
+        }
+        Expr::Method(inner, m, _) if m == "transform" => dart_is_proc_stream(em, inner),
+        Expr::Var(v) => em.dart_obj_vars.borrow().get(v).map(|c| c == "ProcessStream").unwrap_or(false),
+        _ => false,
+    }
+}
+
 fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, margs: &[Expr]) -> Result<Option<u32>, String> {
     use easy_lang_ir::{B, BinOp as BO, CollOp};
     // dart:convert singletons parsed as method receivers (`utf8.encode(...)`, `base64.encode(...)`).
@@ -11093,6 +11143,90 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
                 }
                 _ => Ok(None),
             };
+        }
+    }
+    // Dart `Process` result streams: `p.stdout` / `p.stderr` (and their `.transform(utf8.decoder)`
+    // views) support `.join()` (Future<String>), `.listen(cb)` and `.transform(...)` (identity).
+    if em.dart && dart_is_proc_stream(em, recv) {
+        match mname {
+            "transform" => return Ok(Some(emit_expr(em, b, recv)?)),
+            "join" if margs.is_empty() => {
+                let rv = emit_expr(em, b, recv)?;
+                return Ok(Some(b.obj_get(rv, "__promise")));
+            }
+            "listen" if margs.len() == 1 => {
+                // Emit one event per line (the child's captured output chunked as the
+                // `utf8.decoder` line stream does), each including its trailing newline.
+                let rv = emit_expr(em, b, recv)?;
+                let text = b.obj_get(rv, "__text");
+                let cb = emit_expr(em, b, &margs[0])?;
+                let nl = b.const_str("\n");
+                let parts = b.builtin(easy_lang_ir::B::Split, &[text, nl], Ty::Unit);
+                let n = b.coll_op(CollOp::Len, &[parts]);
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                b.define("__fs_i", zero);
+                let nv = alloc::format!("__fs_n_{}", b.block_count());
+                b.define(&nv, n);
+                let pv = alloc::format!("__fs_p_{}", b.block_count());
+                b.define(&pv, parts);
+                let cbv = alloc::format!("__fs_cb_{}", b.block_count());
+                b.define(&cbv, cb);
+                let nvc = nv.clone();
+                let pvc = pv.clone();
+                let cbc = cbv.clone();
+                b.while_loop(
+                    |bb| {
+                        let i = bb.load("__fs_i").map_err(|e| alloc::format!("{}", e))?;
+                        let n = bb.load(&nvc).map_err(|e| alloc::format!("{}", e))?;
+                        Ok(bb.bin(BinOp::Lt, i, n))
+                    },
+                    |bb| {
+                        let i = bb.load("__fs_i").map_err(|e| alloc::format!("{}", e))?;
+                        let parts = bb.load(&pvc).map_err(|e| alloc::format!("{}", e))?;
+                        let line = bb.coll_op(CollOp::ListGet, &[parts, i]);
+                        let nl2 = bb.const_str("\n");
+                        let ev = bb.bin(BinOp::Add, line, nl2);
+                        let n2 = bb.load(&nvc).map_err(|e| alloc::format!("{}", e))?;
+                        let i1 = bb.bin(BinOp::Add, i, one);
+                        let is_last = bb.bin(BinOp::Eq, i1, n2);
+                        let empty = bb.const_str("");
+                        let is_empty = bb.bin(BinOp::Eq, line, empty);
+                        let done = bb.bin(BinOp::And, is_last, is_empty);
+                        let cbv2 = bb.load(&cbc).map_err(|e| alloc::format!("{}", e))?;
+                        bb.if_else_value(done,
+                            |b1| Ok(b1.const_i64(0)),
+                            |bbb| { let _ = bbb.call_ind(cbv2, ev); Ok(bbb.const_i64(0)) },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        bb.define("__fs_i", i1);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                let z = b.const_i64(0);
+                return Ok(Some(b.coll_op(CollOp::NewList, &[z])));
+            }
+            "first" if margs.is_empty() => {
+                let rv = emit_expr(em, b, recv)?;
+                let text = b.obj_get(rv, "__text");
+                let one = b.const_i64(1);
+                let empty = b.coll_op(CollOp::NewList, &[]);
+                return Ok(Some(b.coll_op(CollOp::NewList, &[one, text, empty])));
+            }
+            _ => {}
+        }
+    }
+    // Dart `p.stdin` (Process): write/writeln/close are accepted as no-ops (stdin piping is not
+    // modelled; the child runs with EOF on stdin).
+    if em.dart && margs.len() <= 1 && matches!(mname, "write" | "writeln" | "close") {
+        if let Expr::Field(inner, f) = recv {
+            if f == "stdin" {
+                if let Expr::Var(v) = &**inner {
+                    if em.dart_obj_vars.borrow().get(v).map(|c| c == "Process").unwrap_or(false) {
+                        let _ = margs.first().map(|a| emit_expr(em, b, a)).transpose()?;
+                        return Ok(Some(b.const_i64(0)));
+                    }
+                }
+            }
         }
     }
     let recv_cls: Option<String> = match recv {
@@ -16731,6 +16865,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                             let base = emit_expr(em, b, a)?;
                             let k = b.const_i64(i);
                             return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[base, k]));
+                        }
+                    }
+                    if em.dart_obj_vars.borrow().get(v).map(|c| c == "Process").unwrap_or(false) {
+                        if let Some(fld) = match fname.as_str() { "stdout" => Some("__stdout"), "stderr" => Some("__stderr"), "exitCode" => Some("__exit"), "pid" => Some("__pid"), _ => None } {
+                            let base = emit_expr(em, b, a)?;
+                            return Ok(b.obj_get(base, fld));
                         }
                     }
                     if em.dart_obj_vars.borrow().get(v).map(|c| c == "ProcessResult").unwrap_or(false) {

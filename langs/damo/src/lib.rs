@@ -11,7 +11,9 @@
 //! `utf8.encode`/`decode`, `base64.encode`/`decode`), `dart:collection` (`Queue`, `HashSet`,
 //! `List.unmodifiable`), `Duration`, `DateTime.utc`, `StringBuffer`, `Uri.parse`, `RegExp`, and
 //! `dart:async` (`Timer`, `StreamController`, `Completer`), `dart:ffi` `Struct`/`Union` compound types
-//! (`@Int32`-style fields, `sizeOf<T>`, `.ref` field access over native memory), `BigInt` arbitrary-precision integers
+//! (`@Int32`-style fields, `sizeOf<T>`, `.ref` field access over native memory), `Process.start`
+//! (`Future<Process>`, `stdout`/`stderr` `.transform(utf8.decoder).join()/listen`, `exitCode`, `pid`),
+//! `BigInt` arbitrary-precision integers
 //! (`BigInt.parse`/`from`, arithmetic, `toRadixString`, `pow`/`gcd`, comparisons), `dart:io` (`File`/`Directory`
 //! read/write/append/copy/delete/list via real host filesystem intrinsics, `Platform`), and the
 //! advanced `dart:convert` codecs (`base64Url`, `ascii`, `LineSplitter`, `JsonEncoder.withIndent`,
