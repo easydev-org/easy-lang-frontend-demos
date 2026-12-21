@@ -12955,6 +12955,42 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if name == "__addr_of" && args.len() == 1 {
                 return emit_expr(em, b, &args[0]);
             }
+            // C/C++ lowered pointer alias `__ptr_alias(Type, box)`: the box value itself.
+            if name == "__ptr_alias" && args.len() == 2 {
+                return emit_expr(em, b, &args[1]);
+            }
+            // C/C++ zeroed array allocation `int a[N]` / `new int[N]`: a fresh list of N zeros.
+            if name == "__arr_new" && args.len() == 1 {
+                let n = emit_expr(em, b, &args[0])?;
+                let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                let nv = alloc::format!("__arr_n_{}", b.block_count());
+                let outv = alloc::format!("__arr_o_{}", b.block_count());
+                b.define(&nv, n);
+                b.define(&outv, out);
+                b.define("__arr_i", zero);
+                let nvc = nv.clone();
+                let outvc = outv.clone();
+                b.while_loop(
+                    |bb| {
+                        let i = bb.load("__arr_i").map_err(|e| alloc::format!("{}", e))?;
+                        let n = bb.load(&nvc).map_err(|e| alloc::format!("{}", e))?;
+                        Ok(bb.bin(BinOp::Lt, i, n))
+                    },
+                    |bb| {
+                        let cur = bb.load(&outvc).map_err(|e| alloc::format!("{}", e))?;
+                        let z = bb.const_i64(0);
+                        let pushed = bb.builtin(easy_lang_ir::B::Append, &[cur, z], Ty::Unit);
+                        bb.define(&outvc, pushed);
+                        let i = bb.load("__arr_i").map_err(|e| alloc::format!("{}", e))?;
+                        let i2 = bb.bin(BinOp::Add, i, one);
+                        bb.define("__arr_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return b.load(&outv).map_err(|e| alloc::format!("{}", e));
+            }
             // Promise box `[state, value, reactions]` (state 0 rejected, 1 fulfilled, 2 pending)
             // and microtask scheduling for JS `.then` / `.catch` / `await`.
             if name == "__promise_make" && args.len() == 2 {

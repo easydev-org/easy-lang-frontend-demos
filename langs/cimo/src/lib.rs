@@ -24,13 +24,16 @@
 //!     `remove_const<const T>`, `is_ptr<T*>`), `integral_constant<T, V>` with `typedef` aliases,
 //!     alias templates (`template<typename T> using Ptr = T*;`), `decltype`, `typename X::type`
 //!     dependent types, and mixed type/value explicit instantiation (`scale<int, 3>`); C++20 module
-//!     declarations (`export module`/`module`/`import`/`export { ... }`/`export namespace`).
+//!     declarations (`export module`/`module`/`import`/`export { ... }`/`export namespace`);
+//!     pointer/reference semantics (`&x`, `*p`, `int& r = x`, `new`/`delete`, pointer arithmetic,
+//!     `->`, pointer/reference parameters) and constexpr evaluation of local arrays/pointer writes.
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use alloc::collections::BTreeMap;
+use alloc::boxed::Box;
 use demos_core::{Ast, Expr, Func, MemoryModel, Stmt, StructDecl};
 use easy_lang_ir::{BinOp, Ty};
 use easy_lang_sdk::{easy_lang_plugin, Plugin};
@@ -215,7 +218,7 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
         last_was_meta: false, in_template: false, inst_depth: 0, last_pattern: None, known_templates: Vec::new(), last_func_spec: None,
         generated_consts: alloc::collections::BTreeMap::new(), generated_aliases: alloc::collections::BTreeMap::new(),
         meta_env_cache: alloc::collections::BTreeMap::new(), instantiating: alloc::collections::BTreeSet::new(),
-        const_funcs: alloc::collections::BTreeMap::new(), cur_aliases: Vec::new(), meta_type_args: alloc::collections::BTreeMap::new(), meta_func_headers: alloc::collections::BTreeMap::new(), last_error: None, local_var_types: BTreeMap::new(), concepts: alloc::collections::BTreeMap::new(), global_aliases: alloc::collections::BTreeMap::new(), alias_templates: alloc::collections::BTreeMap::new(), tmpl_arg_paren: false, deduction_guides: Vec::new(), guide_map: alloc::collections::BTreeMap::new(), struct_field_types: alloc::collections::BTreeMap::new(), inst_field_classes: alloc::collections::BTreeMap::new(), cur_struct_fields: alloc::collections::BTreeSet::new(), cur_struct_locals: alloc::collections::BTreeSet::new(), consteval_funcs: alloc::collections::BTreeSet::new(), cur_consteval: false, deduced_vars: alloc::collections::BTreeMap::new() };
+        const_funcs: alloc::collections::BTreeMap::new(), cur_aliases: Vec::new(), meta_type_args: alloc::collections::BTreeMap::new(), meta_func_headers: alloc::collections::BTreeMap::new(), last_error: None, local_var_types: BTreeMap::new(), concepts: alloc::collections::BTreeMap::new(), global_aliases: alloc::collections::BTreeMap::new(), alias_templates: alloc::collections::BTreeMap::new(), tmpl_arg_paren: false, deduction_guides: Vec::new(), guide_map: alloc::collections::BTreeMap::new(), struct_field_types: alloc::collections::BTreeMap::new(), inst_field_classes: alloc::collections::BTreeMap::new(), cur_struct_fields: alloc::collections::BTreeSet::new(), cur_struct_locals: alloc::collections::BTreeSet::new(), consteval_funcs: alloc::collections::BTreeSet::new(), cur_consteval: false, deduced_vars: alloc::collections::BTreeMap::new(), cur_ptr_params: alloc::collections::BTreeSet::new(), local_arr_lens: alloc::collections::BTreeMap::new(), ptr_vars: alloc::collections::BTreeSet::new(), ptr_alias: alloc::collections::BTreeMap::new(), cur_ptr_kinds: alloc::collections::BTreeMap::new(), cur_ptr_order: Vec::new(), boxed_vars: alloc::collections::BTreeSet::new(), func_ptr_kinds: alloc::collections::BTreeMap::new(), func_ptr_order: alloc::collections::BTreeMap::new() };
     let mut ast = Ast::new().with_memory(MemoryModel::Arc); // C++ objects => ARC
     while !matches!(p.peek(), Tk::Eof) {
         // C++20 module declaration `export module name;` / `module name;` at top level (the
@@ -656,6 +659,20 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
             }
         }
     }
+    // Lower C/C++ pointer/reference locals and `new`/`delete` to the boxed-local model:
+    // every address-taken local becomes a 1-element box (`x[0]`), pointers/references to it are
+    // the box value, `*p` reads/writes `p[0]`. Runs before template instantiation so constexpr
+    // evaluation can also execute pointer code.
+    for f in ast.funcs.iter_mut() {
+        let pk = p.func_ptr_kinds.get(&f.name).cloned().unwrap_or_default();
+        lower_pointers_stmts(&mut f.body, &pk, &p.func_ptr_order);
+    }
+    for sd in ast.structs.iter_mut() {
+        for m in sd.methods.iter_mut() {
+            let pk = p.func_ptr_kinds.get(&m.name).cloned().unwrap_or_default();
+            lower_pointers_stmts(&mut m.body, &pk, &p.func_ptr_order);
+        }
+    }
     p.instantiate_meta_program(&mut ast)?;
     {
         let mut sf = alloc::collections::BTreeMap::new();
@@ -689,6 +706,515 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
         ast.struct_field_classes = sf;
     }
     Ok(ast)
+}
+
+// ---------------- C/C++ pointer / reference lowering ----------------
+
+/// Analyse a function body for pointer/reference locals:
+///   * `ptrs`  — pointer variables (`T* p`), each holding a box/list value;
+///   * `boxed` — scalars whose address is taken (`&x`, `T& r = x`) plus reference parameters:
+///     these become 1-element boxes and plain reads/writes go through `[0]`.
+fn ptr_collect(body: &[Stmt], params: &alloc::collections::BTreeMap<String, u8>, out_ptrs: &mut alloc::collections::BTreeSet<String>, out_boxed: &mut alloc::collections::BTreeSet<String>) {
+    for (n, k) in params {
+        if *k == 1 { out_ptrs.insert(n.clone()); }
+        if *k == 2 { out_boxed.insert(n.clone()); }
+    }
+    fn scan_e(e: &Expr, out_boxed: &mut alloc::collections::BTreeSet<String>) {
+        match e {
+            Expr::Call(n, a) => {
+                if n == "__addr_of" || n == "__ref_bind" || n == "__ptr_from" {
+                    let mut tgt = a.last();
+                    if let Some(Expr::Call(inner, ia)) = tgt {
+                        if inner == "__addr_of" || inner == "__ref_bind" { tgt = ia.last(); }
+                    }
+                    if let Some(Expr::Var(v)) = tgt { out_boxed.insert(v.clone()); }
+                }
+                for x in a { scan_e(x, out_boxed); }
+            }
+            Expr::Bin(_, a, b) => { scan_e(a, out_boxed); scan_e(b, out_boxed); }
+            Expr::Neg(a) | Expr::Not(a) => scan_e(a, out_boxed),
+            Expr::Method(r, _, a) => { scan_e(r, out_boxed); for x in a { scan_e(x, out_boxed); } }
+            Expr::Index(a, b) => { scan_e(a, out_boxed); scan_e(b, out_boxed); }
+            Expr::Field(a, _) => scan_e(a, out_boxed),
+            Expr::List(xs) => for x in xs { scan_e(x, out_boxed); },
+            Expr::Record(fs) => for (_, x) in fs { scan_e(x, out_boxed); },
+            Expr::Dict(kv) => for (k, v) in kv { scan_e(k, out_boxed); scan_e(v, out_boxed); },
+            Expr::Lambda(_, b) => scan_s(b, out_boxed),
+            Expr::NamedLambda(_, _, b) => scan_s(b, out_boxed),
+            _ => {}
+        }
+    }
+    fn scan_s(body: &[Stmt], out_boxed: &mut alloc::collections::BTreeSet<String>) {
+        for st in body {
+            match st {
+                Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => scan_e(e, out_boxed),
+                Stmt::IndexAssign(a, i, v) => { scan_e(a, out_boxed); scan_e(i, out_boxed); scan_e(v, out_boxed); }
+                Stmt::FieldAssign(a, _, v) => { scan_e(a, out_boxed); scan_e(v, out_boxed); }
+                Stmt::If(c, t, e) => { scan_e(c, out_boxed); scan_s(t, out_boxed); scan_s(e, out_boxed); }
+                Stmt::While(c, b) | Stmt::ForEach(_, c, b) => { scan_e(c, out_boxed); scan_s(b, out_boxed); }
+                Stmt::Block(b) => scan_s(b, out_boxed),
+                Stmt::Try(t, _, _, h, fin) => { scan_s(t, out_boxed); scan_s(h, out_boxed); scan_s(fin, out_boxed); }
+                Stmt::Labeled(_, inner) => scan_s(core::slice::from_ref(&**inner), out_boxed),
+                _ => {}
+            }
+        }
+    }
+    let empty = alloc::collections::BTreeMap::new();
+    for st in body {
+        match st {
+            Stmt::Let(n, _, e) => {
+                scan_e(e, out_boxed);
+                if matches!(e, Expr::Call(cn, _) if matches!(cn.as_str(), "__ptr_new" | "__ptr_from" | "__arr_new")) {
+                    out_ptrs.insert(n.clone());
+                }
+            }
+            Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => scan_e(e, out_boxed),
+            Stmt::IndexAssign(a, i, v) => { scan_e(a, out_boxed); scan_e(i, out_boxed); scan_e(v, out_boxed); }
+            Stmt::FieldAssign(a, _, v) => { scan_e(a, out_boxed); scan_e(v, out_boxed); }
+            Stmt::If(c, t, e) => { scan_e(c, out_boxed); ptr_collect(t, &empty, out_ptrs, out_boxed); ptr_collect(e, &empty, out_ptrs, out_boxed); }
+            Stmt::While(c, b) | Stmt::ForEach(_, c, b) => { scan_e(c, out_boxed); ptr_collect(b, &empty, out_ptrs, out_boxed); }
+            Stmt::Block(b) => ptr_collect(b, &empty, out_ptrs, out_boxed),
+            Stmt::Try(t, _, _, h, fin) => { ptr_collect(t, &empty, out_ptrs, out_boxed); ptr_collect(h, &empty, out_ptrs, out_boxed); ptr_collect(fin, &empty, out_ptrs, out_boxed); }
+            Stmt::Labeled(_, inner) => ptr_collect(core::slice::from_ref(&**inner), &empty, out_ptrs, out_boxed),
+            _ => {}
+        }
+    }
+}
+
+/// Rewrite pointer/reference constructs into the boxed-local model:
+///   * `T& r = x;` -> alias `r` for `x` (all uses substituted); `T* p = &x;` -> `let p = x`;
+///   * address-taken locals / reference params `x` -> 1-element box `[init]`, reads `x[0]`,
+///     writes `x[0] = v`;
+///   * `*p` -> `p[0]`, `*p = v` -> `p[0] = v`, `*(p + k)` -> `p[k]`, `p->f` -> `p[0].f`;
+///   * `new T(args)` -> `let __tmp = T(args); let p = [__tmp]`; `new int(v)` -> `p = [v]`;
+///     `new int[n]` -> `p = __arr_new(n)`; `p = &a[0]` -> `p = a`; `delete p` -> no-op.
+fn collect_ref_call_args(body: &[Stmt], order: &alloc::collections::BTreeMap<String, Vec<u8>>, boxed: &mut alloc::collections::BTreeSet<String>) {
+    fn scan_e(e: &Expr, order: &alloc::collections::BTreeMap<String, Vec<u8>>, boxed: &mut alloc::collections::BTreeSet<String>) {
+        match e {
+            Expr::Call(n, a) => {
+                if let Some(ks) = order.get(n) {
+                    for (i, k) in ks.iter().enumerate() {
+                        if *k == 2 {
+                            if let Some(Expr::Var(v)) = a.get(i) { boxed.insert(v.clone()); }
+                        }
+                    }
+                }
+                for x in a { scan_e(x, order, boxed); }
+            }
+            Expr::Bin(_, a, b) => { scan_e(a, order, boxed); scan_e(b, order, boxed); }
+            Expr::Neg(a) | Expr::Not(a) => scan_e(a, order, boxed),
+            Expr::Method(r, _, a) => { scan_e(r, order, boxed); for x in a { scan_e(x, order, boxed); } }
+            Expr::Index(a, b) => { scan_e(a, order, boxed); scan_e(b, order, boxed); }
+            Expr::Field(a, _) => scan_e(a, order, boxed),
+            Expr::List(xs) => for x in xs { scan_e(x, order, boxed); },
+            Expr::Record(fs) => for (_, x) in fs { scan_e(x, order, boxed); },
+            Expr::Dict(kv) => for (k, v) in kv { scan_e(k, order, boxed); scan_e(v, order, boxed); },
+            _ => {}
+        }
+    }
+    fn scan_s(body: &[Stmt], order: &alloc::collections::BTreeMap<String, Vec<u8>>, boxed: &mut alloc::collections::BTreeSet<String>) {
+        for st in body {
+            match st {
+                Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => scan_e(e, order, boxed),
+                Stmt::IndexAssign(a, i, v) => { scan_e(a, order, boxed); scan_e(i, order, boxed); scan_e(v, order, boxed); }
+                Stmt::FieldAssign(a, _, v) => { scan_e(a, order, boxed); scan_e(v, order, boxed); }
+                Stmt::If(c, t, e) => { scan_e(c, order, boxed); scan_s(t, order, boxed); scan_s(e, order, boxed); }
+                Stmt::While(c, b) | Stmt::ForEach(_, c, b) => { scan_e(c, order, boxed); scan_s(b, order, boxed); }
+                Stmt::Block(b) => scan_s(b, order, boxed),
+                Stmt::Try(t, _, _, h, fin) => { scan_s(t, order, boxed); scan_s(h, order, boxed); scan_s(fin, order, boxed); }
+                Stmt::Labeled(_, inner) => scan_s(core::slice::from_ref(&**inner), order, boxed),
+                _ => {}
+            }
+        }
+    }
+    scan_s(body, order, boxed);
+}
+
+fn mark_ref_call_args(body: &mut Vec<Stmt>, order: &alloc::collections::BTreeMap<String, Vec<u8>>) {
+    fn me(e: &mut Expr, order: &alloc::collections::BTreeMap<String, Vec<u8>>) {
+        match e {
+            Expr::Call(n, a) => {
+                for x in a.iter_mut() { me(x, order); }
+                if let Some(ks) = order.get(n) {
+                    for (i, k) in ks.iter().enumerate() {
+                        if *k == 2 {
+                            if let Some(slot) = a.get_mut(i) {
+                                let old = core::mem::replace(slot, Expr::Int(0));
+                                *slot = Expr::Call(String::from("__ref_arg"), alloc::vec![old]);
+                            }
+                        }
+                    }
+                }
+            }
+            Expr::Bin(_, a, b) => { me(a, order); me(b, order); }
+            Expr::Neg(a) | Expr::Not(a) => me(a, order),
+            Expr::Method(r, _, a) => { me(r, order); for x in a { me(x, order); } }
+            Expr::Index(a, b) => { me(a, order); me(b, order); }
+            Expr::Field(a, _) => me(a, order),
+            Expr::List(xs) => for x in xs { me(x, order); },
+            Expr::Record(fs) => for (_, x) in fs { me(x, order); },
+            Expr::Dict(kv) => for (k, v) in kv { me(k, order); me(v, order); },
+            _ => {}
+        }
+    }
+    fn ms(body: &mut Vec<Stmt>, order: &alloc::collections::BTreeMap<String, Vec<u8>>) {
+        for st in body {
+            match st {
+                Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => me(e, order),
+                Stmt::IndexAssign(a, i, v) => { me(a, order); me(i, order); me(v, order); }
+                Stmt::FieldAssign(a, _, v) => { me(a, order); me(v, order); }
+                Stmt::If(c, t, e) => { me(c, order); ms(t, order); ms(e, order); }
+                Stmt::While(c, b) | Stmt::ForEach(_, c, b) => { me(c, order); ms(b, order); }
+                Stmt::Block(b) => ms(b, order),
+                Stmt::Try(t, _, _, h, fin) => { ms(t, order); ms(h, order); ms(fin, order); }
+                Stmt::Labeled(_, inner) => { let mut one = alloc::vec![core::mem::replace(&mut **inner, Stmt::ExprStmt(Expr::Int(0)))]; ms(&mut one, order); if let Some(x) = one.pop() { **inner = x; } },
+                _ => {}
+            }
+        }
+    }
+    ms(body, order);
+}
+
+fn lower_pointers_stmts(body: &mut Vec<Stmt>, params: &alloc::collections::BTreeMap<String, u8>, all_kinds: &alloc::collections::BTreeMap<String, Vec<u8>>) {
+    let mut ptrs: alloc::collections::BTreeSet<String> = alloc::collections::BTreeSet::new();
+    let mut boxed: alloc::collections::BTreeSet<String> = alloc::collections::BTreeSet::new();
+    ptr_collect(body, params, &mut ptrs, &mut boxed);
+    // Callers passing a local to a reference parameter (`inc(v)`): the local must be boxed.
+    collect_ref_call_args(body, all_kinds, &mut boxed);
+    mark_ref_call_args(body, all_kinds);
+    let mut ref_alias: alloc::collections::BTreeMap<String, String> = alloc::collections::BTreeMap::new();
+    collect_ref_aliases(body, &mut ref_alias);
+    // Pointer-to-array aliases (`int* p = a;` / `int* p = &a[0];`): `p` is an alias for the array.
+    let arr_locals: alloc::collections::BTreeSet<String> = body.iter().filter_map(|st| {
+        if let Stmt::Let(n, _, e) = st {
+            match e {
+                Expr::List(_) => Some(n.clone()),
+                Expr::Call(cn, _) if cn == "__arr_new" => Some(n.clone()),
+                _ => None,
+            }
+        } else { None }
+    }).collect();
+    let mut arr_alias: alloc::collections::BTreeMap<String, String> = alloc::collections::BTreeMap::new();
+    for st in body.iter() {
+        if let Stmt::Let(n, _, Expr::Call(cn, a)) = st {
+            if cn == "__ptr_from" && a.len() >= 2 {
+                let mut tgt = &a[a.len() - 1];
+                if let Expr::Call(inner, ia) = tgt {
+                    if inner == "__addr_of" || inner == "__ref_bind" { if let Some(x) = ia.last() { tgt = x; } }
+                }
+                if let Expr::Index(base, idx) = tgt {
+                    if matches!(&**idx, Expr::Int(0)) { tgt = base; }
+                }
+                if let Expr::Var(v) = tgt {
+                    if arr_locals.contains(v) { arr_alias.insert(n.clone(), v.clone()); }
+                }
+            }
+        }
+    }
+    for (k, v) in &arr_alias { ref_alias.insert(k.clone(), v.clone()); }
+    if !ref_alias.is_empty() {
+        let mut nb: Vec<Stmt> = Vec::new();
+        for st in body.drain(..) {
+            if let Stmt::Let(n, _, Expr::Call(cn, _)) = &st {
+                if (cn == "__ref_bind" || cn == "__ptr_from") && ref_alias.contains_key(n) { continue; }
+            }
+            let mut st2 = st;
+            subst_alias_stmt(&mut st2, &ref_alias);
+            nb.push(st2);
+        }
+        *body = nb;
+    }
+    for a in &arr_locals { ptrs.insert(a.clone()); }
+    let mut out: Vec<Stmt> = Vec::new();
+    for st in body.drain(..) {
+        lower_stmt(st, &ptrs, &boxed, &mut out);
+    }
+    *body = out;
+}
+
+fn collect_ref_aliases(body: &[Stmt], out: &mut alloc::collections::BTreeMap<String, String>) {
+    for st in body {
+        if let Stmt::Let(n, _, Expr::Call(cn, a)) = st {
+            if cn == "__ref_bind" {
+                if let Some(arg) = a.last() {
+                    if let Expr::Var(target) = arg {
+                        out.insert(n.clone(), target.clone());
+                    } else if let Expr::Index(base, _) = arg {
+                        if let Expr::Var(target) = &**base { out.insert(n.clone(), target.clone()); }
+                    }
+                }
+            }
+        }
+        match st {
+            Stmt::If(_, t, e) => { collect_ref_aliases(t, out); collect_ref_aliases(e, out); }
+            Stmt::While(_, b) | Stmt::Block(b) => collect_ref_aliases(b, out),
+            _ => {}
+        }
+    }
+}
+fn subst_alias_stmt(st: &mut Stmt, map: &alloc::collections::BTreeMap<String, String>) {
+    match st {
+        Stmt::Assign(n, e) => { if let Some(t) = map.get(n) { *n = t.clone(); } subst_alias_expr(e, map); }
+        Stmt::Let(_, _, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => subst_alias_expr(e, map),
+        Stmt::IndexAssign(a, i, v) => { subst_alias_expr(a, map); subst_alias_expr(i, map); subst_alias_expr(v, map); }
+        Stmt::FieldAssign(a, _, v) => { subst_alias_expr(a, map); subst_alias_expr(v, map); }
+        Stmt::If(c, t, e) => { subst_alias_expr(c, map); for s in t { subst_alias_stmt(s, map); } for s in e { subst_alias_stmt(s, map); } }
+        Stmt::While(c, b) | Stmt::ForEach(_, c, b) => { subst_alias_expr(c, map); for s in b { subst_alias_stmt(s, map); } }
+        Stmt::Block(b) => for s in b { subst_alias_stmt(s, map); },
+        Stmt::Try(t, _, _, h, fin) => { for s in t { subst_alias_stmt(s, map); } for s in h { subst_alias_stmt(s, map); } for s in fin { subst_alias_stmt(s, map); } }
+        Stmt::Labeled(_, inner) => subst_alias_stmt(inner, map),
+        _ => {}
+    }
+}
+fn subst_alias_expr(e: &mut Expr, map: &alloc::collections::BTreeMap<String, String>) {
+    match e {
+        Expr::Var(n) => { if let Some(t) = map.get(n) { *n = t.clone(); } }
+        Expr::Bin(_, a, b) => { subst_alias_expr(a, map); subst_alias_expr(b, map); }
+        Expr::Neg(a) | Expr::Not(a) => subst_alias_expr(a, map),
+        Expr::Call(_, a) => for x in a { subst_alias_expr(x, map); },
+        Expr::Method(r, _, a) => { subst_alias_expr(r, map); for x in a { subst_alias_expr(x, map); } }
+        Expr::Index(a, b) => { subst_alias_expr(a, map); subst_alias_expr(b, map); }
+        Expr::Field(a, _) => subst_alias_expr(a, map),
+        Expr::List(xs) => for x in xs { subst_alias_expr(x, map); },
+        Expr::Record(fs) => for (_, x) in fs { subst_alias_expr(x, map); },
+        Expr::Dict(kv) => for (k, v) in kv { subst_alias_expr(k, map); subst_alias_expr(v, map); },
+        _ => {}
+    }
+}
+
+/// Address-of `&x` / `&a[0]` as a pointer value (box for boxed scalars, list for arrays).
+fn lower_addr_of(arg: &Expr, boxed: &alloc::collections::BTreeSet<String>) -> Expr {
+    match arg {
+        Expr::Call(n, a) if (n == "__addr_of" || n == "__ref_bind" || n == "__ptr_from") => {
+            // The last argument is the operand (pointer/ref declarations prepend a type string).
+            a.last().map(|x| lower_addr_of(x, boxed)).unwrap_or(Expr::Int(0))
+        }
+        Expr::Var(v) if boxed.contains(v) => Expr::Var(v.clone()),
+        Expr::Index(a, idx) if matches!(&**idx, Expr::Int(0)) => lower_addr_of(a, boxed),
+        Expr::Var(v) => Expr::Var(v.clone()),
+        other => lower_expr(other.clone(), &alloc::collections::BTreeSet::new(), boxed),
+    }
+}
+
+fn lower_stmt(st: Stmt, ptrs: &alloc::collections::BTreeSet<String>, boxed: &alloc::collections::BTreeSet<String>, out: &mut Vec<Stmt>) {
+    match st {
+        Stmt::Let(n, dt, e) => {
+            match &e {
+                Expr::Call(cn, a) if cn == "__ptr_new" => {
+                    // Heap scalar: `let p = [init]` (the box is the pointer value).
+                    let init = a.first().cloned().unwrap_or(Expr::Int(0));
+                    let init2 = lower_expr(init, ptrs, boxed);
+                    out.push(Stmt::Let(n, None, Expr::List(alloc::vec![init2])));
+                    return;
+                }
+                Expr::Call(cn, a) if cn == "__ptr_from" => {
+                    let (ty, target_expr) = if a.len() >= 2 { (a[0].clone(), Some(&a[1])) } else { (Expr::Str(String::from("int")), a.first()) };
+                    let target = target_expr.map(|x| lower_addr_of(x, boxed)).unwrap_or(Expr::Int(0));
+                    // Keep a marker carrying the declared element type so template deduction sees `T*`.
+                    out.push(Stmt::Let(n, None, Expr::Call(String::from("__ptr_alias"), alloc::vec![ty, target])));
+                    return;
+                }
+                Expr::Call(cn, _) if cn == "__ref_bind" => return,
+                Expr::Call(cn, a) if cn == "__arr_new" => {
+                    let n_expr = lower_expr(a.first().cloned().unwrap_or(Expr::Int(0)), ptrs, boxed);
+                    out.push(Stmt::Let(n, None, Expr::Call(String::from("__arr_new"), alloc::vec![n_expr])));
+                    return;
+                }
+                _ => {}
+            }
+            let e2 = lower_expr(e, ptrs, boxed);
+            if boxed.contains(&n) && !ptrs.contains(&n) {
+                out.push(Stmt::Let(n, dt, Expr::List(alloc::vec![e2])));
+            } else {
+                out.push(Stmt::Let(n, dt, e2));
+            }
+        }
+        Stmt::Assign(n, e) => {
+            let e2 = lower_expr(e, ptrs, boxed);
+            if boxed.contains(&n) && !ptrs.contains(&n) {
+                out.push(Stmt::IndexAssign(Expr::Var(n), Expr::Int(0), e2));
+            } else {
+                out.push(Stmt::Assign(n, e2));
+            }
+        }
+        Stmt::IndexAssign(a, i, v) => {
+            let a2 = lower_expr(a, ptrs, boxed);
+            let i2 = lower_expr(i, ptrs, boxed);
+            let v2 = lower_expr(v, ptrs, boxed);
+            out.push(Stmt::IndexAssign(a2, i2, v2));
+        }
+        Stmt::FieldAssign(a, f, v) => {
+            let a2 = lower_expr(a, ptrs, boxed);
+            let v2 = lower_expr(v, ptrs, boxed);
+            out.push(Stmt::FieldAssign(a2, f, v2));
+        }
+        Stmt::ExprStmt(e) => {
+            // `*p = v` (from the parser's __deref_set) -> `p[0] = v`; `delete p` -> no-op.
+            if let Expr::Call(cn, a) = &e {
+                if cn == "__deref_set" && a.len() == 2 {
+                    let is_ptr = match &a[0] {
+                        Expr::Var(v) => ptrs.contains(v) || boxed.contains(v),
+                        Expr::Call(c2, _) => matches!(c2.as_str(), "__addr_of" | "__ptr_from" | "__ptr_new" | "__ptr_alias" | "__ref_bind"),
+                        _ => false,
+                    };
+                    if is_ptr {
+                        let p = lower_ptr_value(a[0].clone(), ptrs, boxed);
+                        let v = lower_expr(a[1].clone(), ptrs, boxed);
+                        out.push(Stmt::IndexAssign(p, Expr::Int(0), v));
+                        return;
+                    }
+                    let p = lower_expr(a[0].clone(), ptrs, boxed);
+                    let v = lower_expr(a[1].clone(), ptrs, boxed);
+                    out.push(Stmt::ExprStmt(Expr::Call(String::from("__deref_set"), alloc::vec![p, v])));
+                    return;
+                }
+                if cn == "__arrow_set" && a.len() == 3 {
+                    let p = lower_ptr_value(a[0].clone(), ptrs, boxed);
+                    let f = if let Expr::Str(s) = &a[1] { s.clone() } else { String::new() };
+                    let v = lower_expr(a[2].clone(), ptrs, boxed);
+                    out.push(Stmt::FieldAssign(Expr::Index(Box::new(p), Box::new(Expr::Int(0))), f, v));
+                    return;
+                }
+                if cn == "__delete" { return; }
+            }
+            out.push(Stmt::ExprStmt(lower_expr(e, ptrs, boxed)));
+        }
+        Stmt::Return(e) => out.push(Stmt::Return(lower_expr(e, ptrs, boxed))),
+        Stmt::Throw(e) => out.push(Stmt::Throw(lower_expr(e, ptrs, boxed))),
+        Stmt::If(c, t, e) => {
+            let c2 = lower_expr(c, ptrs, boxed);
+            let mut t2 = Vec::new();
+            for s in t { lower_stmt(s, ptrs, boxed, &mut t2); }
+            let mut e2 = Vec::new();
+            for s in e { lower_stmt(s, ptrs, boxed, &mut e2); }
+            out.push(Stmt::If(c2, t2, e2));
+        }
+        Stmt::While(c, b) => {
+            let c2 = lower_expr(c, ptrs, boxed);
+            let mut b2 = Vec::new();
+            for s in b { lower_stmt(s, ptrs, boxed, &mut b2); }
+            out.push(Stmt::While(c2, b2));
+        }
+        Stmt::ForEach(v, c, b) => {
+            let c2 = lower_expr(c, ptrs, boxed);
+            let mut b2 = Vec::new();
+            for s in b { lower_stmt(s, ptrs, boxed, &mut b2); }
+            out.push(Stmt::ForEach(v, c2, b2));
+        }
+        Stmt::Block(b) => {
+            let mut b2 = Vec::new();
+            for s in b { lower_stmt(s, ptrs, boxed, &mut b2); }
+            out.push(Stmt::Block(b2));
+        }
+        Stmt::Try(t, cv, ct, h, fin) => {
+            let mut t2 = Vec::new(); for s in t { lower_stmt(s, ptrs, boxed, &mut t2); }
+            let mut h2 = Vec::new(); for s in h { lower_stmt(s, ptrs, boxed, &mut h2); }
+            let mut f2 = Vec::new(); for s in fin { lower_stmt(s, ptrs, boxed, &mut f2); }
+            out.push(Stmt::Try(t2, cv, ct, h2, f2));
+        }
+        Stmt::Labeled(_, inner) => lower_stmt(*inner, ptrs, boxed, out),
+        other => out.push(other),
+    }
+}
+
+/// Lower an expression used as a pointer value (no automatic `[0]` read of pointer vars).
+fn lower_ptr_value(e: Expr, ptrs: &alloc::collections::BTreeSet<String>, boxed: &alloc::collections::BTreeSet<String>) -> Expr {
+    match e {
+        Expr::Var(_) => e,
+        Expr::Call(n, a) if n == "__addr_of" || n == "__ptr_from" || n == "__ref_bind" => {
+            a.last().map(|x| lower_addr_of(x, boxed)).unwrap_or(Expr::Int(0))
+        }
+        Expr::Call(n, a) if n == "__ptr_alias" && a.len() == 2 => {
+            let ty = a[0].clone();
+            let target = lower_ptr_value(a.into_iter().nth(1).unwrap_or(Expr::Int(0)), ptrs, boxed);
+            Expr::Call(String::from("__ptr_alias"), alloc::vec![ty, target])
+        }
+        Expr::Call(n, a) if n == "__deref" && a.len() == 1 => {
+            // `&*p` -> p
+            lower_ptr_value(a[0].clone(), ptrs, boxed)
+        }
+        other => lower_expr(other, ptrs, boxed),
+    }
+}
+
+fn lower_expr(e: Expr, ptrs: &alloc::collections::BTreeSet<String>, boxed: &alloc::collections::BTreeSet<String>) -> Expr {
+    match e {
+        Expr::Var(n) => {
+            if boxed.contains(&n) && !ptrs.contains(&n) {
+                Expr::Index(Box::new(Expr::Var(n)), Box::new(Expr::Int(0)))
+            } else {
+                Expr::Var(n)
+            }
+        }
+        Expr::Bin(op, a, b) => Expr::Bin(op, Box::new(lower_expr(*a, ptrs, boxed)), Box::new(lower_expr(*b, ptrs, boxed))),
+        Expr::Neg(a) => Expr::Neg(Box::new(lower_expr(*a, ptrs, boxed))),
+        Expr::Not(a) => Expr::Not(Box::new(lower_expr(*a, ptrs, boxed))),
+        Expr::Call(n, a) => {
+            if n == "__addr_of" || n == "__ptr_from" || n == "__ref_bind" {
+                // Keep the address-of marker: template deduction in demos-core inspects it to
+                // infer `T*`; its operand is the boxed local itself (no `[0]` read).
+                let tgt = a.last().map(|x| lower_addr_of(x, boxed)).unwrap_or(Expr::Int(0));
+                return Expr::Call(String::from("__addr_of"), alloc::vec![tgt]);
+            }
+            if n == "__ptr_new" {
+                let init = lower_expr(a.into_iter().next().unwrap_or(Expr::Int(0)), ptrs, boxed);
+                return Expr::List(alloc::vec![init]);
+            }
+            if n == "__deref" && a.len() == 1 {
+                // Pointer dereference `*p` -> `p[0]`; `*(p + k)` -> `p[k]`. Non-pointer operands
+                // (e.g. C++ iterator/index values in `*it`) keep the identity `__deref`.
+                let is_ptr = match &a[0] {
+                    Expr::Var(v) => ptrs.contains(v) || boxed.contains(v),
+                    Expr::Call(cn, _) => matches!(cn.as_str(), "__addr_of" | "__ptr_from" | "__ptr_new" | "__ptr_alias" | "__ref_bind"),
+                    Expr::Bin(BinOp::Add, base, _) => matches!(&**base, Expr::Var(v) if ptrs.contains(v) || boxed.contains(v)),
+                    _ => false,
+                };
+                if is_ptr {
+                    if let Expr::Bin(BinOp::Add, base, idx) = a[0].clone() {
+                        let pv = lower_ptr_value(*base, ptrs, boxed);
+                        let iv = lower_expr(*idx, ptrs, boxed);
+                        return Expr::Index(Box::new(pv), Box::new(iv));
+                    }
+                    let pv = lower_ptr_value(a[0].clone(), ptrs, boxed);
+                    return Expr::Index(Box::new(pv), Box::new(Expr::Int(0)));
+                }
+                return Expr::Call(n, alloc::vec![lower_expr(a.into_iter().next().unwrap(), ptrs, boxed)]);
+            }
+            if n == "__arrow" && a.len() == 2 {
+                let pv = lower_ptr_value(a[0].clone(), ptrs, boxed);
+                let f = if let Expr::Str(s) = &a[1] { s.clone() } else { String::new() };
+                return Expr::Field(Box::new(Expr::Index(Box::new(pv), Box::new(Expr::Int(0)))), f);
+            }
+            if n == "__delete" { return Expr::Int(0); }
+            if n == "__ptr_alias" && a.len() == 2 {
+                let ty = a[0].clone();
+                let target = lower_ptr_value(a.into_iter().nth(1).unwrap(), ptrs, boxed);
+                return Expr::Call(String::from("__ptr_alias"), alloc::vec![ty, target]);
+            }
+            if n == "__ref_arg" && a.len() == 1 {
+                return lower_ptr_value(a.into_iter().next().unwrap(), ptrs, boxed);
+            }
+            let a2: Vec<Expr> = a.into_iter().map(|x| lower_expr(x, ptrs, boxed)).collect();
+            Expr::Call(n, a2)
+        }
+        Expr::Method(r, m, a) => Expr::Method(Box::new(lower_expr(*r, ptrs, boxed)), m, a.into_iter().map(|x| lower_expr(x, ptrs, boxed)).collect()),
+        Expr::Index(a, b) => Expr::Index(Box::new(lower_expr(*a, ptrs, boxed)), Box::new(lower_expr(*b, ptrs, boxed))),
+        Expr::Field(a, f) => Expr::Field(Box::new(lower_expr(*a, ptrs, boxed)), f),
+        Expr::List(xs) => Expr::List(xs.into_iter().map(|x| lower_expr(x, ptrs, boxed)).collect()),
+        Expr::Record(fs) => Expr::Record(fs.into_iter().map(|(k, x)| (k, lower_expr(x, ptrs, boxed))).collect()),
+        Expr::Dict(kv) => Expr::Dict(kv.into_iter().map(|(k, v)| (lower_expr(k, ptrs, boxed), lower_expr(v, ptrs, boxed))).collect()),
+        Expr::Lambda(ps, b) => {
+            let mut nb = Vec::new();
+            for s in b { lower_stmt(s, ptrs, boxed, &mut nb); }
+            Expr::Lambda(ps, nb)
+        }
+        Expr::NamedLambda(n, ps, b) => {
+            let mut nb = Vec::new();
+            for s in b { lower_stmt(s, ptrs, boxed, &mut nb); }
+            Expr::NamedLambda(n, ps, nb)
+        }
+        other => other,
+    }
 }
 
 // ---------------- tokenizer ----------------
@@ -842,6 +1368,10 @@ struct MetaHeader {
 #[derive(Clone)]
 struct MetaEnv {
     vals: alloc::collections::BTreeMap<String, i64>,
+    /// Const-eval heap arrays (`int a[N] = {...}` / `new int[n]`): name -> elements.
+    arrays: alloc::collections::BTreeMap<String, Vec<i64>>,
+    /// Const-eval pointer aliases (`int* p = &x` lowered to `let p = x`): alias -> array name.
+    aliases: alloc::collections::BTreeMap<String, String>,
     types: alloc::collections::BTreeMap<String, String>,
     bools: alloc::collections::BTreeSet<String>,
     /// Variadic parameter packs bound to expanded element variable names (`xs` -> xs_0, xs_1, ...).
@@ -853,7 +1383,7 @@ struct MetaEnv {
 }
 
 impl MetaEnv {
-    fn new() -> Self { MetaEnv { vals: alloc::collections::BTreeMap::new(), types: alloc::collections::BTreeMap::new(), bools: alloc::collections::BTreeSet::new(), packs: alloc::collections::BTreeMap::new(), type_packs: alloc::collections::BTreeMap::new(), tt: alloc::collections::BTreeMap::new() } }
+    fn new() -> Self { MetaEnv { vals: alloc::collections::BTreeMap::new(), arrays: alloc::collections::BTreeMap::new(), aliases: alloc::collections::BTreeMap::new(), types: alloc::collections::BTreeMap::new(), bools: alloc::collections::BTreeSet::new(), packs: alloc::collections::BTreeMap::new(), type_packs: alloc::collections::BTreeMap::new(), tt: alloc::collections::BTreeMap::new() } }
 }
 
 fn tokens_text(toks: &[Tk]) -> String {
@@ -1590,6 +2120,22 @@ struct P {
     /// Deduced-class variables (`Box b(5)`) -> (template base, template arg text) so static
     /// members accessed through an instance (`b.sz`) can be resolved.
     deduced_vars: alloc::collections::BTreeMap<String, (String, String)>,
+    /// Names of pointer/reference/array parameters in the function currently being parsed.
+    cur_ptr_params: alloc::collections::BTreeSet<String>,
+    /// Local array declarations: name -> size expression tokens (for `sizeof(a)`).
+    local_arr_lens: alloc::collections::BTreeMap<String, Vec<Tk>>,
+    /// Scalar locals boxed by the pointer lowering pass (`int x = [5]`): reads/writes go via [0].
+    boxed_vars: alloc::collections::BTreeSet<String>,
+    /// Per-function pointer-local analysis: pointer/reference variable names and aliased targets.
+    ptr_vars: alloc::collections::BTreeSet<String>,
+    ptr_alias: alloc::collections::BTreeMap<String, String>,
+    /// Parameter kinds of the function being parsed: 1 = pointer, 2 = reference.
+    cur_ptr_kinds: alloc::collections::BTreeMap<String, u8>,
+    cur_ptr_order: Vec<u8>,
+    /// All functions' pointer/reference parameter kinds: function name -> (param name -> kind).
+    func_ptr_kinds: alloc::collections::BTreeMap<String, alloc::collections::BTreeMap<String, u8>>,
+    /// Parameter kind order per function: function name -> [kind by position] (0/1/2).
+    func_ptr_order: alloc::collections::BTreeMap<String, Vec<u8>>,
 }
 
 #[derive(Clone)]
@@ -1632,7 +2178,13 @@ impl P {
         let ret = self.ty()?;
         let name = self.ident()?;
         if is_consteval { self.consteval_funcs.insert(name.clone()); }
+        let prev_pk = core::mem::take(&mut self.cur_ptr_kinds);
+        let prev_po = core::mem::take(&mut self.cur_ptr_order);
         let params = self.parse_params()?;
+        if !self.cur_ptr_kinds.is_empty() { self.func_ptr_kinds.insert(name.clone(), self.cur_ptr_kinds.clone()); }
+        if self.cur_ptr_order.iter().any(|k| *k > 0) { self.func_ptr_order.insert(name.clone(), self.cur_ptr_order.clone()); }
+        self.cur_ptr_kinds = prev_pk;
+        self.cur_ptr_order = prev_po;
         self.eat_op("{")?;
         let body = self.parse_block_body()?;
         let f = Func { name, tparams: Vec::new(), params, ret, body, is_static: false, is_export: false, defaults: Vec::new() };
@@ -1853,6 +2405,20 @@ impl P {
                 Ok(Expr::Call(String::from("__sizeof"), alloc::vec![Expr::Str(txt)]))
             }
             Tk::Id(w) => {
+                // A function call `f(...)` as a template argument (`A<sq(4)>`): parse the
+                // argument list and build the call expression for constant evaluation.
+                if self.at_op("(") {
+                    self.i += 1;
+                    let mut args = Vec::new();
+                    if !self.at_op(")") {
+                        loop {
+                            args.push(self.tmpl_arg_expr()?);
+                            if self.at_op(",") { self.i += 1; } else { break; }
+                        }
+                    }
+                    self.eat_op(")")?;
+                    return Ok(Expr::Call(w, args));
+                }
                 // Nested template-id used as a type argument (e.g. `Box<int>`), kept as text.
                 if self.at_op("<") {
                     let save = self.i;
@@ -1887,6 +2453,7 @@ impl P {
             // keep existing base params for specialization lookup
         }
         self.func_params.insert(fname.clone(), params.clone());
+        self.cur_ptr_kinds.clear();
         self.eat_op("{")?;
         let prev_in = core::mem::replace(&mut self.in_template, true);
         let prev_params = core::mem::replace(&mut self.decl_params, params.clone());
@@ -2238,14 +2805,20 @@ impl P {
             let t = self.ty()?;
             // C array parameter suffix: `int xs[]` (also `int xs[N]`) — a list reference.
             let mut t = t;
+            let mut is_arr = false;
             if self.at_op("[") {
                 self.i += 1;
                 while !self.at_op("]") && !matches!(self.peek(), Tk::Eof) { self.i += 1; }
                 if self.at_op("]") { self.i += 1; }
                 t = Ty::Unit;
+                is_arr = true;
             }
-            while self.at_op("*") || self.at_op("&") { self.i += 1; }
+            let mut ptr_kind = 0u8;
+            while self.at_op("*") || self.at_op("&") { if self.at_op("*") { ptr_kind = 1; } else { ptr_kind = 2; } self.i += 1; }
             let n = self.ident()?;
+            if ptr_kind > 0 || is_arr { self.cur_ptr_params.insert(n.clone()); }
+            if ptr_kind > 0 { self.cur_ptr_kinds.insert(n.clone(), ptr_kind); }
+            self.cur_ptr_order.push(ptr_kind);
             ps.push((n, t));
             if self.at_op(",") { self.i += 1; } else { break; }
         }
@@ -2615,6 +3188,14 @@ impl P {
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
+        // `delete p;` / `delete[] p;` — free a heap allocation (no-op in the managed model).
+        if self.at_kw("delete") {
+            self.i += 1;
+            if self.at_op("[") { self.i += 1; self.eat_op("]")?; }
+            let inner = self.unary()?;
+            self.eat_op(";")?;
+            return Ok(Stmt::ExprStmt(Expr::Call(String::from("__delete"), alloc::vec![inner])));
+        }
         if self.at_op(";") { self.i += 1; return Ok(Stmt::ExprStmt(Expr::Int(0))); }
         // `decltype(expr) name = init;` -> resolves to the expression's static type; in the demo
         // value model this is just a type alias for the value, so parse as an inferred local.
@@ -2758,7 +3339,12 @@ impl P {
             || self.at_kw("String") || self.at_kw("string") || self.at_kw("char") || self.at_kw("void") {
             let kw = match self.peek() { Tk::Id(k) => k.clone(), _ => String::new() };
             self.i += 1;
-            while self.at_op("*") || self.at_op("&") { self.i += 1; }
+            // Declarator kind: 1 = pointer (`int* p`), 2 = reference (`int& r`).
+            let mut decl_kind = 0;
+            while self.at_op("*") || self.at_op("&") {
+                if self.at_op("*") { decl_kind = 1; } else { decl_kind = 2; }
+                self.i += 1;
+            }
             // `int[] a` — array type suffix before the name.
             let mut arr_type = false;
             while self.at_op("[") {
@@ -2776,8 +3362,9 @@ impl P {
             // Array declaration: `int a[N];` or `int a[N] = [..];`
             if self.at_op("[") {
                 self.i += 1;
-                // skip the size expression up to `]`
+                let nstart = self.i;
                 while !self.at_op("]") && !matches!(self.peek(), Tk::Eof) { self.i += 1; }
+                let n_toks: Vec<Tk> = self.t[nstart..self.i].to_vec();
                 self.eat_op("]")?;
                 let e = if self.at_op("=") {
                     self.i += 1;
@@ -2786,8 +3373,13 @@ impl P {
                     e
                 } else {
                     self.eat_op(";")?;
-                    Expr::List(Vec::new())
+                    let n_expr = if n_toks.is_empty() { Expr::Int(0) } else {
+                        let mut ep = EP { t: n_toks.clone(), i: 0 };
+                        match ep.expr() { Ok(x) if matches!(ep.peek(), Tk::Eof) => x, _ => Expr::Int(0) }
+                    };
+                    Expr::Call(String::from("__arr_new"), alloc::vec![n_expr])
                 };
+                if !n_toks.is_empty() { self.local_arr_lens.insert(name.clone(), n_toks); }
                 return Ok(Stmt::Let(name, None, e));
             }
             self.eat_op("=")?;
@@ -2799,6 +3391,12 @@ impl P {
                 "String" | "string" => Some(Ty::Str),
                 _ => None,
             };
+            let e = match (decl_kind, &e) {
+                (1, _) => Expr::Call(String::from("__ptr_from"), alloc::vec![Expr::Str(kw.clone()), e]),
+                (2, _) => Expr::Call(String::from("__ref_bind"), alloc::vec![Expr::Str(kw.clone()), e]),
+                _ => e,
+            };
+            let dt = if decl_kind > 0 { None } else { dt };
             return Ok(Stmt::Let(name, dt, e));
         }
         // Value/class template declaration `Box<7> b(1);` / `Fact<5> f;` — compile-time
@@ -3264,6 +3862,17 @@ impl P {
                 Expr::Var(n) => Stmt::Assign(n, rhs),
                 Expr::Field(base, f) => Stmt::FieldAssign(*base, f, rhs),
                 Expr::Index(a, i) => Stmt::IndexAssign(*a, *i, rhs),
+                // `*p = rhs` — dereference assignment (rewritten to a boxed-local index write by
+                // the pointer lowering pass).
+                Expr::Call(n, mut a) if n == "__deref" && a.len() == 1 => {
+                    Stmt::ExprStmt(Expr::Call(String::from("__deref_set"), alloc::vec![a.remove(0), rhs]))
+                }
+                // `p->f = rhs` — pointer member assignment.
+                Expr::Call(n, mut a) if n == "__arrow" && a.len() == 2 => {
+                    let mut v = alloc::vec![a.remove(0), a.remove(0), rhs];
+                    v.truncate(3);
+                    Stmt::ExprStmt(Expr::Call(String::from("__arrow_set"), v))
+                }
                 _ => return Err("cimo: bad assignment target".to_string()),
             });
         }
@@ -3353,7 +3962,22 @@ impl P {
                 e = Expr::Call(String::from("__pack_expand"), alloc::vec![e]);
                 continue;
             }
-            if self.at_op(".") || self.at_op("->") {
+            if self.at_op("->") {
+                // Pointer member access `p->f` / `p->m(args)`.
+                self.i += 1;
+                let f = self.ident()?;
+                if self.at_op("(") {
+                    self.i += 1;
+                    let mut args = alloc::vec![e.clone()];
+                    if !self.at_op(")") {
+                        loop { args.push(self.expr()?); if self.at_op(",") { self.i += 1; } else { break; } }
+                    }
+                    self.eat_op(")")?;
+                    e = Expr::Call(f, args);
+                } else {
+                    e = Expr::Call(String::from("__arrow"), alloc::vec![e, Expr::Str(f)]);
+                }
+            } else if self.at_op(".") {
                 self.i += 1;
                 let f = self.ident()?;
                 if self.at_op("(") {
@@ -3420,7 +4044,7 @@ impl P {
                 meta_env_cache: alloc::collections::BTreeMap::new(), instantiating: alloc::collections::BTreeSet::new(),
                 const_funcs: alloc::collections::BTreeMap::new(), cur_aliases: Vec::new(), meta_type_args: alloc::collections::BTreeMap::new(),
                 meta_func_headers: alloc::collections::BTreeMap::new(), last_error: None, local_var_types: BTreeMap::new(),
-                concepts: alloc::collections::BTreeMap::new(), global_aliases: alloc::collections::BTreeMap::new(), alias_templates: alloc::collections::BTreeMap::new(), tmpl_arg_paren: false, deduction_guides: Vec::new(), guide_map: alloc::collections::BTreeMap::new(), struct_field_types: alloc::collections::BTreeMap::new(), inst_field_classes: alloc::collections::BTreeMap::new(), cur_struct_fields: alloc::collections::BTreeSet::new(), cur_struct_locals: alloc::collections::BTreeSet::new(), consteval_funcs: alloc::collections::BTreeSet::new(), cur_consteval: false, deduced_vars: alloc::collections::BTreeMap::new() };
+                concepts: alloc::collections::BTreeMap::new(), global_aliases: alloc::collections::BTreeMap::new(), alias_templates: alloc::collections::BTreeMap::new(), tmpl_arg_paren: false, deduction_guides: Vec::new(), guide_map: alloc::collections::BTreeMap::new(), struct_field_types: alloc::collections::BTreeMap::new(), inst_field_classes: alloc::collections::BTreeMap::new(), cur_struct_fields: alloc::collections::BTreeSet::new(), cur_struct_locals: alloc::collections::BTreeSet::new(), consteval_funcs: alloc::collections::BTreeSet::new(), cur_consteval: false, deduced_vars: alloc::collections::BTreeMap::new(), cur_ptr_params: alloc::collections::BTreeSet::new(), local_arr_lens: alloc::collections::BTreeMap::new(), ptr_vars: alloc::collections::BTreeSet::new(), ptr_alias: alloc::collections::BTreeMap::new(), cur_ptr_kinds: alloc::collections::BTreeMap::new(), cur_ptr_order: Vec::new(), boxed_vars: alloc::collections::BTreeSet::new(), func_ptr_kinds: alloc::collections::BTreeMap::new(), func_ptr_order: alloc::collections::BTreeMap::new() };
             sub.expr()
         };
         self.i = close + 1;
@@ -3492,16 +4116,50 @@ impl P {
                     }
                     let txt = tokens_text(&self.t[start..self.i]);
                     self.eat_op(")")?;
+                    // Local array declared with a size expression: fold now.
+                    if let Some(nt) = self.local_arr_lens.get(txt.trim()).cloned() {
+                        if !nt.is_empty() && self.decl_params.is_empty() {
+                            let mut ep = EP { t: nt, i: 0 };
+                            if let Ok(ne) = ep.expr() {
+                                if matches!(ep.peek(), Tk::Eof) {
+                                    if let Some(n) = self.eval_const_ast(&ne, &MetaEnv::new(), 0) {
+                                        return Ok(Expr::Int(n * 4));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     return Ok(Expr::Call(String::from("__sizeof"), alloc::vec![Expr::Str(txt)]));
                 }
                 let _ = w;
                 return Err("cimo: expected sizeof(".into());
+            }
+            Tk::Id(w) if w == "delete" => {
+                if self.at_op("[") { self.i += 1; self.eat_op("]")?; }
+                let inner = self.unary()?;
+                return Ok(Expr::Call(String::from("__delete"), alloc::vec![inner]));
             }
             Tk::Id(w) if w == "new" => {
                 // `new Type` / `new Type(args)` -> a record of that type. Template class
                 // `new Box<int>(args)` keeps its type arguments so monomorphization can pick the
                 // right specialization.
                 let mut tyname = self.ident()?;
+                // `new int(7)` / `new int` / `new int[n]` — scalar allocation / zeroed array.
+                if matches!(tyname.as_str(), "int" | "long" | "double" | "float" | "bool" | "char") {
+                    if self.at_op("[") {
+                        self.i += 1;
+                        let n = self.expr()?;
+                        self.eat_op("]")?;
+                        return Ok(Expr::Call(String::from("__arr_new"), alloc::vec![n]));
+                    }
+                    let mut init = Expr::Int(0);
+                    if self.at_op("(") {
+                        self.i += 1;
+                        if !self.at_op(")") { init = self.expr()?; }
+                        self.eat_op(")")?;
+                    }
+                    return Ok(Expr::Call(String::from("__ptr_new"), alloc::vec![init]));
+                }
                 // Value class-template construction `new Box<7>(...)`.
                 if self.at_op("<") && (self.class_params.get(&tyname).map(|ps| ps.iter().any(|t| t.kind != TPKind::Type)).unwrap_or(false)
                     || self.meta_classes.iter().any(|mc| mc.base == tyname && mc.params.iter().any(|t| t.kind != TPKind::Type))) {
@@ -4081,7 +4739,9 @@ impl P {
         let has_value_ops = t.iter().any(|tk| matches!(tk, Tk::Num(_) | Tk::Op("+") | Tk::Op("-") | Tk::Op("/") | Tk::Op("%") | Tk::Op("==") | Tk::Op("!=") | Tk::Op("<=") | Tk::Op(">=") | Tk::Op("&&") | Tk::Op("||") | Tk::Op("!") | Tk::Op("?")));
         let has_static = t.iter().any(|tk| matches!(tk, Tk::Op("::")));
         let has_sizeof = t.iter().any(|tk| matches!(tk, Tk::Id(w) if w == "sizeof"));
-        if has_value_ops || has_static || has_sizeof {
+        // A constexpr function call `f(4)` as a template argument: parse it as an expression too.
+        let has_call = t.windows(2).any(|w| matches!((&w[0], &w[1]), (Tk::Id(_), Tk::Op("("))));
+        if has_value_ops || has_static || has_sizeof || has_call {
             let mut ep = EP { t: t.to_vec(), i: 0 };
             if let Ok(e) = ep.expr() {
                 if matches!(ep.peek(), Tk::Eof) {
@@ -4127,6 +4787,11 @@ impl P {
         let subst = subst_type_text(txt, env);
         let compact: String = subst.chars().filter(|c| !c.is_whitespace()).collect();
         let plain = compact.strip_prefix("typename").unwrap_or(&compact);
+        // Local array variable declared with a size expression: evaluate the length now.
+        if let Some(nt) = self.local_arr_lens.get(plain).cloned() {
+            let n = if nt.is_empty() { 0 } else { self.eval_const_tokens(&nt, env, depth + 1).unwrap_or(0) };
+            return n * meta_sizeof_text("int");
+        }
         // Local array variable (`int a[N]`): `sizeof(a)` = N * sizeof(element type).
         if let Some(t) = self.local_var_types.get(plain).cloned() {
             if let Some(lb) = t.find('[') {
@@ -4619,6 +5284,17 @@ impl P {
             Expr::Call(n, args) if n == "__ternary" && args.len() == 3 => {
                 Some(if ev(self, &args[0], env)? != 0 { ev(self, &args[1], env)? } else { ev(self, &args[2], env)? })
             }
+            Expr::Index(a, i) => {
+                if let Expr::Var(name0) = &**a {
+                    let name = env.aliases.get(name0).unwrap_or(name0);
+                    let arr = env.arrays.get(name)?;
+                    let idx = ev(self, i, env)?;
+                    if idx < 0 { return None; }
+                    return arr.get(idx as usize).copied();
+                }
+                None
+            }
+            Expr::List(_) => None,
             Expr::Call(n, args) if n == "__sizeof" => {
                 if let Some(Expr::Str(t)) = args.first() { return Some(self.sizeof_text(t, env, depth + 1)); }
                 None
@@ -4739,8 +5415,43 @@ impl P {
         if depth > 1024 { return Err(()); }
         for st in body {
             match st {
+                Stmt::Let(n, _, Expr::List(xs)) => {
+                    let mut vals = Vec::new();
+                    for x in xs { vals.push(self.eval_const_ast(x, env, depth + 1).ok_or(())?); }
+                    env.arrays.insert(n.clone(), vals);
+                }
+                Stmt::Let(n, _, Expr::Call(cn, a)) if cn == "__arr_new" => {
+                    let len = self.eval_const_ast(a.first().ok_or(())?, env, depth + 1).ok_or(())?.max(0) as usize;
+                    env.arrays.insert(n.clone(), alloc::vec![0i64; len]);
+                }
+                Stmt::Let(n, _, Expr::Call(cn, a)) if cn == "__ptr_new" => {
+                    let v = self.eval_const_ast(a.first().ok_or(())?, env, depth + 1).ok_or(())?;
+                    env.vals.insert(n.clone(), v);
+                }
+                Stmt::Let(n, _, Expr::Var(src)) if env.arrays.contains_key(src) || env.aliases.contains_key(src) => {
+                    let canon = env.aliases.get(src).cloned().unwrap_or_else(|| src.clone());
+                    env.aliases.insert(n.clone(), canon);
+                }
                 Stmt::Let(n, _, e) => { let v = self.eval_const_ast(e, env, depth + 1).ok_or(())?; env.vals.insert(n.clone(), v); }
                 Stmt::Assign(n, e) => { let v = self.eval_const_ast(e, env, depth + 1).ok_or(())?; env.vals.insert(n.clone(), v); }
+                Stmt::IndexAssign(a, i, v) => {
+                    let idx = self.eval_const_ast(i, env, depth + 1).ok_or(())?;
+                    let val = self.eval_const_ast(v, env, depth + 1).ok_or(())?;
+                    if idx < 0 { return Err(()); }
+                    if let Expr::Var(name0) = a {
+                        let canon = env.aliases.get(name0).cloned().unwrap_or_else(|| name0.clone());
+                        let arr = env.arrays.get_mut(&canon).ok_or(())?;
+                        let u = idx as usize;
+                        if u >= arr.len() { arr.resize(u + 1, 0); }
+                        arr[u] = val;
+                    } else { return Err(()); }
+                }
+                Stmt::ExprStmt(Expr::Call(cn, a)) if cn == "__deref_set" && a.len() == 2 => {
+                    // pointer-to-scalar write lowered to a box: handled by lower_pointers already.
+                    let val = self.eval_const_ast(&a[1], env, depth + 1).ok_or(())?;
+                    let _ = val;
+                    return Err(());
+                }
                 Stmt::Return(e) => { let v = self.eval_const_ast(e, env, depth + 1).ok_or(())?; return Ok(Some(v)); }
                 Stmt::If(c, t, e) => {
                     let cv = self.eval_const_ast(c, env, depth + 1).ok_or(())?;
@@ -5084,14 +5795,35 @@ impl P {
             Expr::Str(_) => Some(String::from("string")),
             Expr::Bool(_) => Some(String::from("bool")),
             Expr::Var(v) => env.types.get(v).cloned().or_else(|| self.local_var_types.get(v).cloned()),
+            // Boxed-local read `x[0]` (address-taken scalar): its value has the scalar's type.
+            Expr::Index(a, i) if matches!(&**i, Expr::Int(0)) => {
+                if let Expr::Var(v) = &**a {
+                    if let Some(t) = self.local_var_types.get(v).cloned() {
+                        if let Some(lb) = t.find('[') { return Some(String::from(&t[..lb])); }
+                        return Some(t.trim_end_matches('*').to_string());
+                    }
+                }
+                None
+            }
             Expr::Call(n, args) => {
                 if let Some(cls) = n.strip_prefix("__new_") {
                     // `P p;` / `P p(1);` parsed as `__new_P`: the value's type is the class name.
                     return Some(cls.to_string());
                 }
-                if n == "__addr_of" {
+                if n == "__addr_of" || n == "__ptr_from" || n == "__ref_bind" {
                     let inner = self.deduce_expr_type(args.first()?, env).unwrap_or_else(|| String::from("int"));
                     return Some(alloc::format!("{}*", inner));
+                }
+                if n == "__ptr_new" || n == "__arr_new" {
+                    return Some(String::from("int*"));
+                }
+                if n == "__ptr_alias" {
+                    // Pointer variable lowered to the boxed local it aliases (`int* p = &v`):
+                    // the first argument carries the declared element type.
+                    if let Some(Expr::Str(t)) = args.first() {
+                        return Some(alloc::format!("{}*", t.trim_end_matches('*')));
+                    }
+                    return Some(String::from("int*"));
                 }
                 if n == "__deref" {
                     let inner = self.deduce_expr_type(args.first()?, env)?;
@@ -5149,8 +5881,9 @@ impl P {
                 }
                 // Local array initializer `int a[] = {xs...}`: record the element count so
                 // `sizeof(a)` folds to `N * sizeof(int)`.
-                let arr_len = if let Expr::List(xs) = &e { Some(xs.len()) } else { None };
+                let arr_len = if t.is_none() { if let Expr::List(xs) = &e { Some(xs.len()) } else { None } } else { None };
                 let er = self.rewrite_expr(e, env, depth)?;
+                let arr_len = if let Expr::List(xs) = &er { Some(xs.len()) } else { arr_len };
                 let ty2 = ty.or_else(|| self.deduce_expr_type(&er, env));
                 if let Some(ty) = ty2 { self.local_var_types.insert(n.clone(), ty); }
                 if let Some(len) = arr_len {
@@ -5363,6 +6096,12 @@ impl P {
                     let cnt = env.type_packs.get(txt).map(|v| v.len()).or_else(|| env.packs.get(txt).map(|v| v.len())).unwrap_or(0) as i64;
                     return Some(Expr::Int(cnt));
                 }
+            }
+            if n == "__ptr_alias" && args.len() == 2 {
+                // Lowered pointer alias: plain read of the boxed local, re-tagged as an
+                // address-of expression so template deduction sees `T*`.
+                let inner = self.rewrite_expr(args[1].clone(), env, depth)?;
+                return Some(Expr::Call(String::from("__addr_of"), alloc::vec![inner]));
             }
             // Parameter pack expansion in a call argument list: `f(xs...)` / `f(g(xs)...)`.
             if n != "__pack_expand" {
@@ -5669,6 +6408,7 @@ impl P {
         let mut new_funcs: Vec<Func> = Vec::new();
         for mut f in funcs {
             self.local_var_types.clear();
+            self.boxed_vars.clear();
             self.cur_consteval = self.consteval_funcs.contains(&f.name);
             let body = core::mem::take(&mut f.body);
             let rr = self.rewrite_stmts(body.clone(), &env, 0);
@@ -5763,3 +6503,4 @@ mod tests {
         }
     }
 }
+
