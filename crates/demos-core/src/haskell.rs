@@ -610,6 +610,7 @@ pub fn parse_dialect(src: &str, d: &'static MlDialect) -> Result<Ast, String> {
         annotations: Vec::new(),
         annotation_uses: Vec::new(),
         struct_field_classes: alloc::collections::BTreeMap::new(),
+        dart_typedefs: alloc::collections::BTreeMap::new(),
     })
 }
 

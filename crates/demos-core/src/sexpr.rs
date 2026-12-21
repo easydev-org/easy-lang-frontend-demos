@@ -404,5 +404,6 @@ pub fn parse(src: &str, print_name: &'static str, clojure: bool) -> Result<Ast, 
         annotations: Vec::new(),
         annotation_uses: Vec::new(),
         struct_field_classes: alloc::collections::BTreeMap::new(),
+        dart_typedefs: alloc::collections::BTreeMap::new(),
     })
 }

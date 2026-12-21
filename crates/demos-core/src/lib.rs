@@ -239,6 +239,7 @@ fn is_lib_class(n: &str) -> bool {
         | "Optional" | "HashSet" | "LinkedHashSet" | "TreeSet" | "ArrayDeque" | "Deque" | "BigInteger"
         | "TimeUnit" | "ThreadLocal" | "URI" | "URL" | "URLEncoder" | "URLDecoder" | "Timestamp"
         | "ServerSocket" | "Socket" | "InetSocketAddress" | "OutputStream" | "InputStream" | "HttpURLConnection"
+        | "DynamicLibrary"
         | "Integer" | "Long" | "Int32" | "Console" | "Double" | "Float" | "Short" | "Byte" | "System"
         | "int" | "long" | "double" | "float" | "bool" | "string" | "char" | "decimal"
         | "JSON" | "Object" | "Array" | "Number" | "Date" | "RegExp" | "Promise" | "Task" | "Thread")
@@ -322,10 +323,12 @@ pub struct Ast {
     /// Optional nested-struct field types: struct name -> field name -> class name (used by
     /// C++ template instantiation to resolve `outer.inner.member` chains).
     pub struct_field_classes: BTreeMap<String, BTreeMap<String, String>>,
+    /// Dart `typedef Name = Ret Function(Args...)` declarations: name -> (ret, params).
+    pub dart_typedefs: BTreeMap<String, (String, Vec<String>)>,
 }
 
 impl Default for Ast {
-    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono, externs: Vec::new(), static_init_classes: Vec::new(), extern_types: Vec::new(), extern_sigs: Vec::new(), host_jvm: false, host_clr: false, host_js: false, kotlin: false, dart: false, enums: Vec::new(), consts: Vec::new(), sealed_classes: Vec::new(), async_funcs: Vec::new(), annotations: Vec::new(), annotation_uses: Vec::new(), struct_field_classes: BTreeMap::new() } }
+    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono, externs: Vec::new(), static_init_classes: Vec::new(), extern_types: Vec::new(), extern_sigs: Vec::new(), host_jvm: false, host_clr: false, host_js: false, kotlin: false, dart: false, enums: Vec::new(), consts: Vec::new(), sealed_classes: Vec::new(), async_funcs: Vec::new(), annotations: Vec::new(), annotation_uses: Vec::new(), struct_field_classes: BTreeMap::new(), dart_typedefs: BTreeMap::new() } }
 }
 
 impl Ast {
@@ -466,6 +469,7 @@ struct Emitter {
     kotlin_atomic_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
     kt_state_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
     kt_shared_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
+    dart_typedefs: BTreeMap<String, (String, Vec<String>)>,
     kotlin_lazy_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
 }
 
@@ -562,6 +566,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         kotlin_atomic_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         kt_state_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         kt_shared_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
+        dart_typedefs: ast.dart_typedefs.clone(),
         kotlin_lazy_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         enums: ast.enums.clone(),
         rec_fields: core::cell::RefCell::new(BTreeMap::new()),
@@ -1867,7 +1872,7 @@ fn collect_used_expr(e: &Expr, used: &mut alloc::collections::BTreeSet<String>) 
 /// and must never be captured as lambda free variables.
 fn is_global_name(n: &str) -> bool {
     matches!(n, "Dispatchers" | "CoroutineStart" | "CoroutineName" | "coroutineContext" | "Thread" | "System" | "Math" | "String" | "Integer" | "Long" | "Object" | "AtomicInteger" | "AtomicBoolean" | "AtomicReference" | "AtomicLong" | "CoroutineStart"
-        | "utf8" | "base64" | "base64Url" | "ascii" | "json" | "HttpClient" | "HttpServer" | "InternetAddress" | "Platform" | "Directory" | "File" | "Process" | "RegExp" | "Uri" | "DateTime" | "Duration" | "Timer" | "Completer" | "StreamController" | "JsonEncoder" | "LineSplitter")
+        | "utf8" | "base64" | "base64Url" | "ascii" | "json" | "HttpClient" | "HttpServer" | "InternetAddress" | "Platform" | "Directory" | "File" | "Process" | "RegExp" | "Uri" | "DateTime" | "Duration" | "Timer" | "Completer" | "StreamController" | "JsonEncoder" | "LineSplitter" | "DynamicLibrary")
 }
 
 fn collect_used_expr_scoped(e: &Expr, used: &mut alloc::collections::BTreeSet<String>, enclosing: &alloc::collections::BTreeSet<String>) {
@@ -3211,6 +3216,7 @@ fn record_dart_type(em: &Emitter, var: &str, rhs: &Expr) {
             "ServerSocket.bind" => Some("ServerSocket"),
             "Socket.connect" => Some("Socket"),
             "HttpClient" => Some("HttpClient"),
+            "__dart_lookup_function" => Some("FfiFn"),
             "InternetAddress.loopbackIPv4" => Some("InternetAddress"),
             _ => None,
         },
@@ -10018,6 +10024,24 @@ fn emit_dart_call(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Expr]) ->
         b.obj_set(obj, "__closed", z);
         return Ok(Some(obj));
     }
+    if name == "DynamicLibrary.open" && args.len() == 1 {
+        let n = emit_expr(em, b, &args[0])?;
+        let lib = b.builtin(B::IoDlOpen, &[n], Ty::I64);
+        let z = b.const_i64(0);
+        let obj = b.new_obj(&["__is_dynlib", "__lib"]);
+        b.obj_set(obj, "__is_dynlib", z);
+        b.obj_set(obj, "__lib", lib);
+        return Ok(Some(obj));
+    }
+    if name == "DynamicLibrary.process" && args.is_empty() {
+        let empty = b.const_str("");
+        let lib = b.builtin(B::IoDlOpen, &[empty], Ty::I64);
+        let z = b.const_i64(0);
+        let obj = b.new_obj(&["__is_dynlib", "__lib"]);
+        b.obj_set(obj, "__is_dynlib", z);
+        b.obj_set(obj, "__lib", lib);
+        return Ok(Some(obj));
+    }
     if name == "Platform.pathSeparator" && args.is_empty() {
         return Ok(Some(b.builtin(B::IoPlatformSep, &[], Ty::Str)));
     }
@@ -10735,6 +10759,15 @@ fn kotlin_ctx_expr(e: &Expr) -> bool {
         Expr::Call(n, _) => matches!(n.as_str(), "CoroutineName" | "newSingleThreadContext" | "__kt_ctx_plus"),
         Expr::Bin(BinOp::Add, a, b) => kotlin_ctx_expr(a) || kotlin_ctx_expr(b),
         Expr::Var(v) => matches!(v.as_str(), "Dispatchers" | "CoroutineName"),
+        _ => false,
+    }
+}
+
+/// Is `e` a Dart double expression (literal, float var, or FFI function returning double)?
+fn expr_is_double_ffi(em: &Emitter, e: &Expr) -> bool {
+    match e {
+        Expr::Float(_) => true,
+        Expr::Var(v) => em.var_types.borrow().get(v).map(|t| t == "double" || t == "Double" || t == "f64").unwrap_or(false),
         _ => false,
     }
 }
@@ -12842,6 +12875,34 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 if k == 0 && recv_class.is_some() { continue; }
                 av.push(emit_expr(em, b, a)?);
             }
+            // Dart FFI: calling a local variable holding a looked-up native function before the
+            // generic `abs`/`max`/`min` builtins (the variable is an `[__is_ffi_fn, addr, ...]`
+            // object, not a number).
+            if em.dart && !em.fns.contains_key(&target) && em.dart_obj_vars.borrow().get(&target).map(|c| c == "FfiFn").unwrap_or(false) && b.load(&target).is_ok() {
+                let fv = b.load(&target).map_err(|e| alloc::format!("{}", e))?;
+                let addr = b.obj_get(fv, "__addr");
+                let nargs = av.len();
+                let r = if nargs == 1 {
+                    let arg_double = matches!(&args[0], Expr::Float(_)) || expr_is_double_ffi(em, &args[0]);
+                    if arg_double {
+                        let af = if matches!(&args[0], Expr::Float(_)) { av[0] } else { b.builtin(easy_lang_ir::B::ToDouble, &[av[0]], Ty::F64) };
+                        b.builtin(easy_lang_ir::B::IoFfiCallF64, &[addr, af], Ty::F64)
+                    } else {
+                        b.builtin(easy_lang_ir::B::IoFfiCallI64, &[addr, av[0]], Ty::I64)
+                    }
+                } else if nargs == 2 {
+                    let any_double = matches!(&args[0], Expr::Float(_)) || matches!(&args[1], Expr::Float(_))
+                        || expr_is_double_ffi(em, &args[0]) || expr_is_double_ffi(em, &args[1]);
+                    if any_double {
+                        let a0 = if matches!(&args[0], Expr::Float(_)) || expr_is_double_ffi(em, &args[0]) { av[0] } else { b.builtin(easy_lang_ir::B::ToDouble, &[av[0]], Ty::F64) };
+                        let a1 = if matches!(&args[1], Expr::Float(_)) || expr_is_double_ffi(em, &args[1]) { av[1] } else { b.builtin(easy_lang_ir::B::ToDouble, &[av[1]], Ty::F64) };
+                        b.builtin(easy_lang_ir::B::IoFfiCallF64x2, &[addr, a0, a1], Ty::F64)
+                    } else {
+                        b.builtin(easy_lang_ir::B::IoFfiCallI64x2, &[addr, av[0], av[1]], Ty::I64)
+                    }
+                } else { b.const_i64(0) };
+                return Ok(r);
+            }
             // Overloaded user function by arity (`f(a)` vs `f(a,b)`): pick the matching version
             // unless the name is shadowed by a variable/template instance.
             if !em.overloads.is_empty() && !em.fns.contains_key(&target) && !matches!(target.as_str(), "print") {
@@ -13554,6 +13615,30 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 return Ok(b.new_obj(&[]));
             }
             // `__apply(closure_expr, args…)` — immediate invocation of a lambda literal.
+            if target == "__dart_lookup_function" && args.len() >= 4 {
+                // lib.lookupFunction<NativeSig, DartSig>('symbol'): resolve a real host symbol
+                // and wrap it in an FFI closure object `[__is_ffi_fn, addr, ret_ty, params...]`.
+                let lib = emit_expr(em, b, &args[0])?;
+                let libh = b.obj_get(lib, "__lib");
+                let sym = emit_expr(em, b, &args[3])?;
+                let addr = b.builtin(easy_lang_ir::B::IoDlLookup, &[libh, sym], Ty::I64);
+                let (dart_ret, dart_params) = if let Expr::Str(dt) = &args[2] {
+                    em.dart_typedefs.get(dt).cloned().unwrap_or((String::from("int"), Vec::new()))
+                } else { (String::from("int"), Vec::new()) };
+                let rt = match dart_ret.as_str() { "double" => "f64", "int" => "i64", _ => "i64" };
+                let ptys: Vec<String> = dart_params.iter().map(|p| match p.as_str() { "double" => String::from("f64"), "int" => String::from("i64"), _ => String::from("i64") }).collect();
+                let z = b.const_i64(0);
+                let obj = b.new_obj(&["__is_ffi_fn", "__addr", "__ret", "__p0", "__p1"]);
+                b.obj_set(obj, "__is_ffi_fn", z);
+                b.obj_set(obj, "__addr", addr);
+                let rts = b.const_str(rt);
+                b.obj_set(obj, "__ret", rts);
+                let p0 = b.const_str(ptys.first().map(|x| x.as_str()).unwrap_or("i64"));
+                b.obj_set(obj, "__p0", p0);
+                let p1 = b.const_str(ptys.get(1).map(|x| x.as_str()).unwrap_or("i64"));
+                b.obj_set(obj, "__p1", p1);
+                return Ok(obj);
+            }
             if target == "__apply" && !args.is_empty() {
                 let fv = av[0];
                 let rest: Vec<u32> = av[1..].to_vec();
@@ -13615,6 +13700,50 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 b.recv_tag(av[0])
             } else if target == "receive_any" {
                 b.recv_any()
+            } else if em.dart && !em.fns.contains_key(&target) && !em.methods.contains_key(&target) && b.load(&target).is_ok() {
+                // Dart FFI function value call: `abs(-42)` where `abs` holds `[__is_ffi_fn, addr, ...]`.
+                let fv = b.load(&target).map_err(|e| alloc::format!("{}", e))?;
+                let is_ffi = b.obj_get(fv, "__addr");
+                let z = b.const_i64(0);
+                let is_ffi_fn = b.bin(BinOp::Ne, is_ffi, z);
+                // `__is_ffi_fn` is 0 for FFI closures, so test addr != 0 via a flag: call FFI
+                // when the variable's tracked class is "FfiFn".
+                let is_known_ffi = em.dart_obj_vars.borrow().get(&target).map(|c| c == "FfiFn").unwrap_or(false);
+                if is_known_ffi {
+                    let addr = b.obj_get(fv, "__addr");
+                    let nargs = av.len();
+                    // Determine whether the Dart typedef declares double parameters/return.
+                    let is_double_ty = |t: &str| t == "double";
+                    let _ = is_double_ty;
+                    let r = if nargs == 1 {
+                        let arg_double = matches!(&args[0], Expr::Float(_)) || expr_is_double_ffi(em, &args[0]);
+                        if arg_double {
+                            let af = if matches!(&args[0], Expr::Float(_)) { av[0] } else { b.builtin(easy_lang_ir::B::ToDouble, &[av[0]], Ty::F64) };
+                            b.builtin(easy_lang_ir::B::IoFfiCallF64, &[addr, af], Ty::F64)
+                        } else {
+                            b.builtin(easy_lang_ir::B::IoFfiCallI64, &[addr, av[0]], Ty::I64)
+                        }
+                    } else if nargs == 2 {
+                        let any_double = matches!(&args[0], Expr::Float(_)) || matches!(&args[1], Expr::Float(_))
+                            || expr_is_double_ffi(em, &args[0]) || expr_is_double_ffi(em, &args[1]);
+                        if any_double {
+                            let a0 = if matches!(&args[0], Expr::Float(_)) || expr_is_double_ffi(em, &args[0]) { av[0] } else { b.builtin(easy_lang_ir::B::ToDouble, &[av[0]], Ty::F64) };
+                            let a1 = if matches!(&args[1], Expr::Float(_)) || expr_is_double_ffi(em, &args[1]) { av[1] } else { b.builtin(easy_lang_ir::B::ToDouble, &[av[1]], Ty::F64) };
+                            b.builtin(easy_lang_ir::B::IoFfiCallF64x2, &[addr, a0, a1], Ty::F64)
+                        } else {
+                            b.builtin(easy_lang_ir::B::IoFfiCallI64x2, &[addr, av[0], av[1]], Ty::I64)
+                        }
+                    } else { b.const_i64(0) };
+                    return Ok(r);
+                }
+                // The callee is a LOCAL VARIABLE holding a closure value: indirect call.
+                if av.len() == 1 {
+                    b.call_ind(fv, av[0])
+                } else if av.len() == 2 {
+                    b.call_ind2(fv, av[0], av[1])
+                } else {
+                    b.apply(fv, &av)
+                }
             } else if !em.fns.contains_key(&target) && !em.methods.contains_key(&target) && b.load(&target).is_ok() {
                 // The callee is a LOCAL VARIABLE holding a closure value: indirect call.
                 let fv = b.load(&target).map_err(|e| alloc::format!("{}", e))?;

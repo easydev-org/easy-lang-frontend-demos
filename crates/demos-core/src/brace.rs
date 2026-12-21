@@ -366,7 +366,7 @@ fn tokenize_with(src: &str, interp: bool) -> Result<Vec<Tk>, String> {
 /// Parse `src` with the given surface `Syntax` into a `demos_core::Ast`.
 pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
     let toks = tokenize_with(src, syn.kotlin || syn.dart)?;
-    let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false, no_brace_lit: false, cur_fields: Vec::new(), cur_locals: Vec::new(), enums: Vec::new(), cur_class: String::new(), static_fields: Vec::new(), const_names: Vec::new(), cur_defaults: Vec::new(), mixins: alloc::collections::BTreeMap::new(), pending_mixins: Vec::new(), fn_names: alloc::collections::BTreeSet::new(), proto_methods: Vec::new(), pending_structs: Vec::new(), sealed_names: Vec::new(), sealed_whens: Vec::new(), declared_var_types: alloc::collections::BTreeMap::new(), async_names: Vec::new(), class_tparams: alloc::collections::BTreeMap::new(), cur_tparams: Vec::new(), ann_decls: Vec::new(), ann_uses: Vec::new(), pending_anns: Vec::new() };
+    let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false, no_brace_lit: false, cur_fields: Vec::new(), cur_locals: Vec::new(), enums: Vec::new(), cur_class: String::new(), static_fields: Vec::new(), const_names: Vec::new(), cur_defaults: Vec::new(), mixins: alloc::collections::BTreeMap::new(), pending_mixins: Vec::new(), fn_names: alloc::collections::BTreeSet::new(), proto_methods: Vec::new(), pending_structs: Vec::new(), sealed_names: Vec::new(), sealed_whens: Vec::new(), declared_var_types: alloc::collections::BTreeMap::new(), async_names: Vec::new(), dart_typedefs: alloc::collections::BTreeMap::new(), class_tparams: alloc::collections::BTreeMap::new(), cur_tparams: Vec::new(), ann_decls: Vec::new(), ann_uses: Vec::new(), pending_anns: Vec::new() };
     let mut ast = Ast::new().with_memory(syn.memory).with_types(syn.types).with_generics(syn.generics);
     ast.host_jvm = syn.host_jvm;
     ast.host_clr = syn.host_clr;
@@ -507,6 +507,49 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
             while !p.at_op(";") && !matches!(p.peek(), Tk::Eof) { p.i += 1; }
             if p.at_op(";") { p.i += 1; }
             if !sym.is_empty() { ast.externs.push((name, sym)); }
+            continue;
+        }
+        // Dart FFI typedef: `typedef AbsNative = Int32 Function(Int32);`
+        if p.syn.dart && p.at_kw("typedef") {
+            p.i += 1;
+            let name = p.ident()?;
+            if p.at_op("=") { p.i += 1; }
+            let mut ret = String::new();
+            while let Tk::Id(w) = p.peek().clone() {
+                ret.push_str(&w);
+                p.i += 1;
+                if p.at_op("<") {
+                    let mut depth = 0i32;
+                    while !matches!(p.peek(), Tk::Eof) {
+                        if p.at_op("<") { depth += 1; ret.push('<'); p.i += 1; }
+                        else if p.at_op(">") { depth -= 1; ret.push('>'); p.i += 1; if depth == 0 { break; } }
+                        else { if let Tk::Id(x) = p.peek().clone() { ret.push_str(&x); } p.i += 1; }
+                    }
+                }
+                break;
+            }
+            if p.at_kw("Function") { p.i += 1; }
+            let mut params: Vec<String> = Vec::new();
+            if p.at_op("(") {
+                p.i += 1;
+                let mut cur = String::new();
+                let mut depth = 0i32;
+                while !matches!(p.peek(), Tk::Eof) {
+                    if p.at_op("(") { depth += 1; p.i += 1; continue; }
+                    if p.at_op(")") { if depth == 0 { p.i += 1; break; } depth -= 1; p.i += 1; continue; }
+                    if p.at_op(",") && depth == 0 { params.push(cur.trim().to_string()); cur.clear(); p.i += 1; continue; }
+                    match p.peek().clone() {
+                        Tk::Id(w) => { cur.push_str(&w); }
+                        Tk::Op(o) => { cur.push_str(o); }
+                        _ => {}
+                    }
+                    p.i += 1;
+                }
+                if !cur.trim().is_empty() { params.push(cur.trim().to_string()); }
+            }
+            p.dart_typedefs.insert(name, (ret, params));
+            while !p.at_op(";") && !matches!(p.peek(), Tk::Eof) && !matches!(p.peek(), Tk::Id(w) if w == "typedef") { p.i += 1; }
+            if p.at_op(";") { p.i += 1; }
             continue;
         }
         // Go: `type X struct { f T; ... }`
@@ -691,6 +734,7 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
     ast.enums = p.enums.clone();
     ast.sealed_classes = p.sealed_names.clone();
     ast.async_funcs = p.async_names.clone();
+    ast.dart_typedefs = p.dart_typedefs.clone();
     ast.annotations = p.ann_decls.clone();
     ast.annotation_uses = p.ann_uses.clone();
     // Validate sealed `when` exhaustiveness (Kotlin: a `when` over a sealed type without an
@@ -772,7 +816,7 @@ fn expr_path(e: &Expr) -> alloc::string::String {
     }
 }
 
-struct P { t: Vec<Tk>, i: usize, syn: Syntax, in_method: bool, no_brace_lit: bool, cur_fields: Vec<String>, cur_locals: Vec<String>, enums: Vec<(String, Vec<String>)>, cur_class: String, static_fields: Vec<(String, String)>, const_names: Vec<String>, cur_defaults: Vec<Option<Expr>>, mixins: alloc::collections::BTreeMap<String, Vec<Func>>, pending_mixins: Vec<Func>, fn_names: alloc::collections::BTreeSet<String>, proto_methods: Vec<(String, String, Expr)>, pending_structs: Vec<StructDecl>, sealed_names: Vec<String>, sealed_whens: Vec<(String, Vec<String>)>, declared_var_types: alloc::collections::BTreeMap<String, String>, async_names: Vec<String>, class_tparams: alloc::collections::BTreeMap<String, Vec<String>>, cur_tparams: Vec<String>, ann_decls: Vec<crate::AnnDecl>, ann_uses: Vec<crate::AnnUse>, pending_anns: Vec<(String, Vec<(String, crate::AnnValue)>)> }
+struct P { t: Vec<Tk>, i: usize, syn: Syntax, in_method: bool, no_brace_lit: bool, cur_fields: Vec<String>, cur_locals: Vec<String>, enums: Vec<(String, Vec<String>)>, cur_class: String, static_fields: Vec<(String, String)>, const_names: Vec<String>, cur_defaults: Vec<Option<Expr>>, mixins: alloc::collections::BTreeMap<String, Vec<Func>>, pending_mixins: Vec<Func>, fn_names: alloc::collections::BTreeSet<String>, proto_methods: Vec<(String, String, Expr)>, pending_structs: Vec<StructDecl>, sealed_names: Vec<String>, sealed_whens: Vec<(String, Vec<String>)>, declared_var_types: alloc::collections::BTreeMap<String, String>, async_names: Vec<String>, dart_typedefs: alloc::collections::BTreeMap<String, (String, Vec<String>)>, class_tparams: alloc::collections::BTreeMap<String, Vec<String>>, cur_tparams: Vec<String>, ann_decls: Vec<crate::AnnDecl>, ann_uses: Vec<crate::AnnUse>, pending_anns: Vec<(String, Vec<(String, crate::AnnValue)>)> }
 
 impl P {
     /// Parse a sequence of `@Name` / `@Name(args...)` annotations at the current position
@@ -3918,6 +3962,8 @@ impl P {
                     continue;
                 }
                 // Dart generic method call `xs.fold<int>(init, f)`: skip the `<...>` type args.
+                // `lib.lookupFunction<NativeSig, DartSig>('sym')` keeps the type args for the FFI
+                // rewrite (`__dart_lookup_function`).
                 if self.syn.dart && !self.at_op("(") && self.at_op("<") {
                     let save_t = self.i;
                     let mut depth = 0i32;
@@ -3930,7 +3976,30 @@ impl P {
                         }
                         j += 1;
                     }
-                    if depth == 0 && matches!(self.t.get(j), Some(Tk::Op(o)) if *o == "(") { self.i = j; }
+                    if depth == 0 && matches!(self.t.get(j), Some(Tk::Op(o)) if *o == "(") {
+                        if f == "lookupFunction" {
+                            let mut targs: Vec<String> = Vec::new();
+                            let mut cur = String::new();
+                            for k in (self.i + 1)..(j - 1) {
+                                match &self.t[k] {
+                                    Tk::Op(",") => { targs.push(cur.trim().to_string()); cur.clear(); }
+                                    Tk::Id(w) => { if !cur.is_empty() { cur.push(' '); } cur.push_str(w); }
+                                    Tk::Op(o) => { cur.push_str(o); }
+                                    _ => {}
+                                }
+                            }
+                            if !cur.trim().is_empty() { targs.push(cur.trim().to_string()); }
+                            self.i = j + 1;
+                            let mut args = self.parse_call_args()?;
+                            let native = targs.first().cloned().unwrap_or_default();
+                            let dart = targs.get(1).cloned().unwrap_or_default();
+                            let mut all = alloc::vec![e, Expr::Str(native), Expr::Str(dart)];
+                            all.append(&mut args);
+                            e = Expr::Call(String::from("__dart_lookup_function"), all);
+                            continue;
+                        }
+                        self.i = j;
+                    }
                     else { self.i = save_t; }
                 }
                 if self.at_op("(") {
@@ -3959,7 +4028,7 @@ impl P {
                         let lam = self.primary()?;
                         args.push(lam);
                     }
-                    let is_lib = (self.syn.dart && (matches!(recv_path.as_str(), "DateTime" | "Uri" | "RegExp" | "List" | "Directory" | "Platform" | "File" | "FileMode" | "Process" | "Socket" | "ServerSocket" | "HttpClient" | "HttpServer" | "InternetAddress" | "Isolate" | "RawReceivePort")
+                    let is_lib = (self.syn.dart && (matches!(recv_path.as_str(), "DateTime" | "Uri" | "RegExp" | "List" | "Directory" | "Platform" | "File" | "FileMode" | "Process" | "Socket" | "ServerSocket" | "HttpClient" | "HttpServer" | "InternetAddress" | "Isolate" | "RawReceivePort" | "DynamicLibrary")
                             || recv_path.starts_with("Directory.") || recv_path.starts_with("Platform.") || recv_path.starts_with("File.")
                             || recv_path.starts_with("Process.") || recv_path.starts_with("Isolate."))) || matches!(recv_path.as_str(), "Math" | "System.Math" | "Integer" | "Long" | "Int32" | "Console" | "String"
                         | "Arrays" | "Collections" | "Objects" | "Character" | "Boolean" | "Double" | "Float" | "Short" | "Byte" | "System"
