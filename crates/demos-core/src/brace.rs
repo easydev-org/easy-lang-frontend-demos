@@ -2491,7 +2491,11 @@ impl P {
                     for q in (j + 1)..k {
                         match &self.t[q] {
                             Tk::Op(",") => inner.push(','),
-                            Tk::Id(w) => { if !inner.is_empty() && !inner.ends_with(',') && !inner.ends_with('<') { inner.push(' '); } inner.push_str(w); }
+                            Tk::Op("<") => inner.push('<'),
+                            Tk::Op(">") => inner.push('>'),
+                            Tk::Op("[") => inner.push('['),
+                            Tk::Op("]") => inner.push(']'),
+                            Tk::Id(w) => inner.push_str(w),
                             _ => {}
                         }
                     }
@@ -2534,10 +2538,14 @@ impl P {
                 let mut inner = String::new();
                 for q in (self.i + 2)..j {
                     match &self.t[q] {
-                        Tk::Op(",") => inner.push(','),
-                        Tk::Id(w) => { if !inner.is_empty() && !inner.ends_with(',') && !inner.ends_with('<') { inner.push(' '); } inner.push_str(w); }
-                        _ => {}
-                    }
+                            Tk::Op(",") => inner.push(','),
+                            Tk::Op("<") => inner.push('<'),
+                            Tk::Op(">") => inner.push('>'),
+                            Tk::Op("[") => inner.push('['),
+                            Tk::Op("]") => inner.push(']'),
+                            Tk::Id(w) => inner.push_str(w),
+                            _ => {}
+                        }
                 }
                 let full_ty = if self.syn.dart { Some(alloc::format!("{}<{}>", base_ty, inner)) } else { None };
                 self.i = j + 2; // past '>' and name

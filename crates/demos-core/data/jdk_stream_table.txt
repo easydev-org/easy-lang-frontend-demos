@@ -1,0 +1,1138 @@
+C java.lang.Object -> -
+M java.lang.Object 00 <init>() -> void
+M java.lang.Object 00 getClass() -> java.lang.Class<?>
+M java.lang.Object 00 hashCode() -> int
+M java.lang.Object 00 equals(java.lang.Object) -> boolean
+M java.lang.Object 00 clone() -> java.lang.Object
+M java.lang.Object 00 toString() -> java.lang.String
+M java.lang.Object 00 notify() -> void
+M java.lang.Object 00 notifyAll() -> void
+M java.lang.Object 00 wait() -> void
+M java.lang.Object 00 wait(long) -> void
+M java.lang.Object 00 wait0(long) -> void
+M java.lang.Object 00 wait(long, int) -> void
+M java.lang.Object 00 finalize() -> void
+C java.lang.String -> -
+I java.lang.String java.io.Serializable
+I java.lang.String java.lang.Comparable<java.lang.String>
+I java.lang.String java.lang.CharSequence
+I java.lang.String java.lang.constant.Constable
+I java.lang.String java.lang.constant.ConstantDesc
+F java.lang.String value byte[]
+F java.lang.String coder byte
+F java.lang.String hash int
+F java.lang.String hashIsZero boolean
+F java.lang.String serialVersionUID long
+F java.lang.String COMPACT_STRINGS boolean
+F java.lang.String serialPersistentFields java.io.ObjectStreamField[]
+F java.lang.String REPL char
+F java.lang.String CASE_INSENSITIVE_ORDER java.util.Comparator<java.lang.String>
+F java.lang.String LATIN1 byte
+F java.lang.String UTF16 byte
+M java.lang.String 00 <init>() -> void
+M java.lang.String 00 <init>(java.lang.String) -> void
+M java.lang.String 00 <init>(char[]) -> void
+M java.lang.String 00 <init>(char[], int, int) -> void
+M java.lang.String 10 rangeCheck(char[], int, int) -> java.lang.Void
+M java.lang.String 00 <init>(int[], int, int) -> void
+M java.lang.String 00 <init>(byte[], int, int, int) -> void
+M java.lang.String 00 <init>(byte[], int) -> void
+M java.lang.String 00 <init>(byte[], int, int, java.lang.String) -> void
+M java.lang.String 00 <init>(byte[], int, int, java.nio.charset.Charset) -> void
+M java.lang.String 00 <init>(java.nio.charset.Charset, byte[], int, int) -> void
+M java.lang.String 10 newStringUTF8NoRepl(byte[], int, int, boolean) -> java.lang.String
+M java.lang.String 10 newStringNoRepl(byte[], java.nio.charset.Charset) -> java.lang.String
+M java.lang.String 10 newStringNoRepl1(byte[], java.nio.charset.Charset) -> java.lang.String
+M java.lang.String 10 trimArray(byte[], int) -> byte[]
+M java.lang.String 10 scale(int, float) -> int
+M java.lang.String 10 lookupCharset(java.lang.String) -> java.nio.charset.Charset
+M java.lang.String 10 encode(java.nio.charset.Charset, byte, byte[]) -> byte[]
+M java.lang.String 10 encodeWithEncoder(java.nio.charset.Charset, byte, byte[], boolean) -> byte[]
+M java.lang.String 10 getBytesUTF8NoRepl(java.lang.String) -> byte[]
+M java.lang.String 10 isASCII(byte[]) -> boolean
+M java.lang.String 10 getBytesNoRepl(java.lang.String, java.nio.charset.Charset) -> byte[]
+M java.lang.String 10 getBytesNoRepl1(java.lang.String, java.nio.charset.Charset) -> byte[]
+M java.lang.String 10 encodeASCII(byte, byte[]) -> byte[]
+M java.lang.String 10 replaceNegatives(byte[], int) -> void
+M java.lang.String 10 encode8859_1(byte, byte[]) -> byte[]
+M java.lang.String 10 encode8859_1(byte, byte[], boolean) -> byte[]
+M java.lang.String 10 decodeASCII(byte[], int, char[], int, int) -> int
+M java.lang.String 10 isNotContinuation(int) -> boolean
+M java.lang.String 10 isMalformed3(int, int, int) -> boolean
+M java.lang.String 10 isMalformed3_2(int, int) -> boolean
+M java.lang.String 10 isMalformed4(int, int, int) -> boolean
+M java.lang.String 10 isMalformed4_2(int, int) -> boolean
+M java.lang.String 10 isMalformed4_3(int) -> boolean
+M java.lang.String 10 decode2(int, int) -> char
+M java.lang.String 10 decode3(int, int, int) -> char
+M java.lang.String 10 decode4(int, int, int, int) -> int
+M java.lang.String 10 decodeUTF8_UTF16(byte[], int, int, byte[], int, boolean) -> int
+M java.lang.String 10 decodeWithDecoder(java.nio.charset.CharsetDecoder, char[], byte[], int, int) -> int
+M java.lang.String 10 malformed3(byte[], int) -> int
+M java.lang.String 10 malformed4(byte[], int) -> int
+M java.lang.String 10 throwMalformed(int, int) -> void
+M java.lang.String 10 throwMalformed(byte[]) -> void
+M java.lang.String 10 throwUnmappable(int) -> void
+M java.lang.String 10 throwUnmappable(byte[]) -> void
+M java.lang.String 10 encodeUTF8(byte, byte[], boolean) -> byte[]
+M java.lang.String 10 encodeUTF8_UTF16(byte[], boolean) -> byte[]
+M java.lang.String 10 computeSizeUTF8_UTF16(byte[], boolean) -> long
+M java.lang.String 00 <init>(byte[], java.lang.String) -> void
+M java.lang.String 00 <init>(byte[], java.nio.charset.Charset) -> void
+M java.lang.String 00 <init>(byte[], int, int) -> void
+M java.lang.String 00 <init>(byte[]) -> void
+M java.lang.String 00 <init>(java.lang.StringBuffer) -> void
+M java.lang.String 00 <init>(java.lang.StringBuilder) -> void
+M java.lang.String 00 length() -> int
+M java.lang.String 00 isEmpty() -> boolean
+M java.lang.String 00 charAt(int) -> char
+M java.lang.String 00 codePointAt(int) -> int
+M java.lang.String 00 codePointBefore(int) -> int
+M java.lang.String 00 codePointCount(int, int) -> int
+M java.lang.String 00 offsetByCodePoints(int, int) -> int
+M java.lang.String 00 getChars(int, int, char[], int) -> void
+M java.lang.String 00 getBytes(int, int, byte[], int) -> void
+M java.lang.String 00 getBytes(java.lang.String) -> byte[]
+M java.lang.String 00 getBytes(java.nio.charset.Charset) -> byte[]
+M java.lang.String 00 getBytes() -> byte[]
+M java.lang.String 00 bytesCompatible(java.nio.charset.Charset) -> boolean
+M java.lang.String 00 copyToSegmentRaw(java.lang.foreign.MemorySegment, long) -> void
+M java.lang.String 00 equals(java.lang.Object) -> boolean
+M java.lang.String 00 contentEquals(java.lang.StringBuffer) -> boolean
+M java.lang.String 00 nonSyncContentEquals(java.lang.AbstractStringBuilder) -> boolean
+M java.lang.String 00 contentEquals(java.lang.CharSequence) -> boolean
+M java.lang.String 00 equalsIgnoreCase(java.lang.String) -> boolean
+M java.lang.String 00 compareTo(java.lang.String) -> int
+M java.lang.String 00 compareToIgnoreCase(java.lang.String) -> int
+M java.lang.String 00 regionMatches(int, java.lang.String, int, int) -> boolean
+M java.lang.String 00 regionMatches(boolean, int, java.lang.String, int, int) -> boolean
+M java.lang.String 00 startsWith(java.lang.String, int) -> boolean
+M java.lang.String 00 startsWith(java.lang.String) -> boolean
+M java.lang.String 00 endsWith(java.lang.String) -> boolean
+M java.lang.String 00 hashCode() -> int
+M java.lang.String 00 indexOf(int) -> int
+M java.lang.String 00 indexOf(int, int) -> int
+M java.lang.String 00 indexOf(int, int, int) -> int
+M java.lang.String 00 lastIndexOf(int) -> int
+M java.lang.String 00 lastIndexOf(int, int) -> int
+M java.lang.String 00 indexOf(java.lang.String) -> int
+M java.lang.String 00 indexOf(java.lang.String, int) -> int
+M java.lang.String 00 indexOf(java.lang.String, int, int) -> int
+M java.lang.String 10 indexOf(byte[], byte, int, java.lang.String, int) -> int
+M java.lang.String 00 lastIndexOf(java.lang.String) -> int
+M java.lang.String 00 lastIndexOf(java.lang.String, int) -> int
+M java.lang.String 10 lastIndexOf(byte[], byte, int, java.lang.String, int) -> int
+M java.lang.String 00 substring(int) -> java.lang.String
+M java.lang.String 00 substring(int, int) -> java.lang.String
+M java.lang.String 00 subSequence(int, int) -> java.lang.CharSequence
+M java.lang.String 00 concat(java.lang.String) -> java.lang.String
+M java.lang.String 00 replace(char, char) -> java.lang.String
+M java.lang.String 00 matches(java.lang.String) -> boolean
+M java.lang.String 00 contains(java.lang.CharSequence) -> boolean
+M java.lang.String 00 replaceFirst(java.lang.String, java.lang.String) -> java.lang.String
+M java.lang.String 00 replaceAll(java.lang.String, java.lang.String) -> java.lang.String
+M java.lang.String 00 replace(java.lang.CharSequence, java.lang.CharSequence) -> java.lang.String
+M java.lang.String 00 split(java.lang.String, int) -> java.lang.String[]
+M java.lang.String 00 splitWithDelimiters(java.lang.String, int) -> java.lang.String[]
+M java.lang.String 00 split(java.lang.String, int, boolean) -> java.lang.String[]
+M java.lang.String 00 split(char, int, boolean) -> java.lang.String[]
+M java.lang.String 00 split(java.lang.String) -> java.lang.String[]
+M java.lang.String 10 join(java.lang.CharSequence, java.lang.CharSequence[]) -> java.lang.String
+M java.lang.String 10 join(java.lang.String, java.lang.String, java.lang.String, java.lang.String[], int) -> java.lang.String
+M java.lang.String 10 join(java.lang.CharSequence, java.lang.Iterable<? extends java.lang.CharSequence>) -> java.lang.String
+M java.lang.String 00 toLowerCase(java.util.Locale) -> java.lang.String
+M java.lang.String 00 toLowerCase() -> java.lang.String
+M java.lang.String 00 toUpperCase(java.util.Locale) -> java.lang.String
+M java.lang.String 00 toUpperCase() -> java.lang.String
+M java.lang.String 00 trim() -> java.lang.String
+M java.lang.String 00 strip() -> java.lang.String
+M java.lang.String 00 stripLeading() -> java.lang.String
+M java.lang.String 00 stripTrailing() -> java.lang.String
+M java.lang.String 00 isBlank() -> boolean
+M java.lang.String 00 lines() -> java.util.stream.Stream<java.lang.String>
+M java.lang.String 00 indent(int) -> java.lang.String
+M java.lang.String 00 indexOfNonWhitespace() -> int
+M java.lang.String 00 lastIndexOfNonWhitespace() -> int
+M java.lang.String 00 stripIndent() -> java.lang.String
+M java.lang.String 10 outdent(java.util.List<java.lang.String>) -> int
+M java.lang.String 00 translateEscapes() -> java.lang.String
+M java.lang.String 00 transform<R>(java.util.function.Function<? super java.lang.String,? extends R>) -> R
+M java.lang.String 00 toString() -> java.lang.String
+M java.lang.String 00 chars() -> java.util.stream.IntStream
+M java.lang.String 00 codePoints() -> java.util.stream.IntStream
+M java.lang.String 00 toCharArray() -> char[]
+M java.lang.String 10 format(java.lang.String, java.lang.Object[]) -> java.lang.String
+M java.lang.String 10 format(java.util.Locale, java.lang.String, java.lang.Object[]) -> java.lang.String
+M java.lang.String 00 formatted(java.lang.Object[]) -> java.lang.String
+M java.lang.String 10 valueOf(java.lang.Object) -> java.lang.String
+M java.lang.String 10 valueOf(char[]) -> java.lang.String
+M java.lang.String 10 valueOf(char[], int, int) -> java.lang.String
+M java.lang.String 10 copyValueOf(char[], int, int) -> java.lang.String
+M java.lang.String 10 copyValueOf(char[]) -> java.lang.String
+M java.lang.String 10 valueOf(boolean) -> java.lang.String
+M java.lang.String 10 valueOf(char) -> java.lang.String
+M java.lang.String 10 valueOf(int) -> java.lang.String
+M java.lang.String 10 valueOf(long) -> java.lang.String
+M java.lang.String 10 valueOf(float) -> java.lang.String
+M java.lang.String 10 valueOf(double) -> java.lang.String
+M java.lang.String 00 intern() -> java.lang.String
+M java.lang.String 00 repeat(int) -> java.lang.String
+M java.lang.String 10 repeatCopyRest(byte[], int, int, int) -> void
+M java.lang.String 00 getBytes(byte[], int, byte) -> void
+M java.lang.String 00 getBytes(byte[], int, int, byte, int) -> void
+M java.lang.String 00 <init>(char[], int, int, java.lang.Void) -> void
+M java.lang.String 00 <init>(java.lang.AbstractStringBuilder, java.lang.Void) -> void
+M java.lang.String 00 <init>(byte[], byte) -> void
+M java.lang.String 00 coder() -> byte
+M java.lang.String 00 value() -> byte[]
+M java.lang.String 00 isLatin1() -> boolean
+M java.lang.String 10 checkIndex(int, int) -> void
+M java.lang.String 10 checkOffset(int, int) -> void
+M java.lang.String 10 checkBoundsOffCount(int, int, int) -> int
+M java.lang.String 10 checkBoundsBeginEnd(int, int, int) -> void
+M java.lang.String 10 valueOfCodePoint(int) -> java.lang.String
+M java.lang.String 00 describeConstable() -> java.util.Optional<java.lang.String>
+M java.lang.String 00 resolveConstantDesc(java.lang.invoke.MethodHandles$Lookup) -> java.lang.String
+M java.lang.String 00 compareTo(java.lang.Object) -> int
+M java.lang.String 00 resolveConstantDesc(java.lang.invoke.MethodHandles$Lookup) -> java.lang.Object
+M java.lang.String 10 lambda$stripIndent$0(int, java.lang.String) -> java.lang.String
+M java.lang.String 10 lambda$indent$2(int, java.lang.String) -> java.lang.String
+M java.lang.String 10 lambda$indent$1(java.lang.String) -> java.lang.String
+M java.lang.String 10 lambda$indent$0(java.lang.String, java.lang.String) -> java.lang.String
+M java.lang.String 10 <clinit>() -> void
+C java.lang.Integer -> java.lang.Number
+I java.lang.Integer java.lang.Comparable<java.lang.Integer>
+I java.lang.Integer java.lang.constant.Constable
+I java.lang.Integer java.lang.constant.ConstantDesc
+F java.lang.Integer MIN_VALUE int
+F java.lang.Integer MAX_VALUE int
+F java.lang.Integer TYPE java.lang.Class<java.lang.Integer>
+F java.lang.Integer digits byte[]
+F java.lang.Integer value int
+F java.lang.Integer SIZE int
+F java.lang.Integer BYTES int
+F java.lang.Integer serialVersionUID long
+M java.lang.Integer 10 toString(int, int) -> java.lang.String
+M java.lang.Integer 10 toStringUTF16(int, int) -> java.lang.String
+M java.lang.Integer 10 toUnsignedString(int, int) -> java.lang.String
+M java.lang.Integer 10 toHexString(int) -> java.lang.String
+M java.lang.Integer 10 toOctalString(int) -> java.lang.String
+M java.lang.Integer 10 toBinaryString(int) -> java.lang.String
+M java.lang.Integer 10 toUnsignedString0(int, int) -> java.lang.String
+M java.lang.Integer 10 formatUnsignedInt(int, int, byte[], int) -> void
+M java.lang.Integer 10 formatUnsignedIntUTF16(int, int, byte[], int) -> void
+M java.lang.Integer 10 toString(int) -> java.lang.String
+M java.lang.Integer 10 toUnsignedString(int) -> java.lang.String
+M java.lang.Integer 10 parseInt(java.lang.String, int) -> int
+M java.lang.Integer 10 parseInt(java.lang.CharSequence, int, int, int) -> int
+M java.lang.Integer 10 parseInt(java.lang.String) -> int
+M java.lang.Integer 10 parseUnsignedInt(java.lang.String, int) -> int
+M java.lang.Integer 10 parseUnsignedInt(java.lang.CharSequence, int, int, int) -> int
+M java.lang.Integer 10 parseUnsignedInt(java.lang.String) -> int
+M java.lang.Integer 10 valueOf(java.lang.String, int) -> java.lang.Integer
+M java.lang.Integer 10 valueOf(java.lang.String) -> java.lang.Integer
+M java.lang.Integer 10 valueOf(int) -> java.lang.Integer
+M java.lang.Integer 00 <init>(int) -> void
+M java.lang.Integer 00 <init>(java.lang.String) -> void
+M java.lang.Integer 00 byteValue() -> byte
+M java.lang.Integer 00 shortValue() -> short
+M java.lang.Integer 00 intValue() -> int
+M java.lang.Integer 00 longValue() -> long
+M java.lang.Integer 00 floatValue() -> float
+M java.lang.Integer 00 doubleValue() -> double
+M java.lang.Integer 00 toString() -> java.lang.String
+M java.lang.Integer 00 hashCode() -> int
+M java.lang.Integer 10 hashCode(int) -> int
+M java.lang.Integer 00 equals(java.lang.Object) -> boolean
+M java.lang.Integer 10 getInteger(java.lang.String) -> java.lang.Integer
+M java.lang.Integer 10 getInteger(java.lang.String, int) -> java.lang.Integer
+M java.lang.Integer 10 getInteger(java.lang.String, java.lang.Integer) -> java.lang.Integer
+M java.lang.Integer 10 decode(java.lang.String) -> java.lang.Integer
+M java.lang.Integer 00 compareTo(java.lang.Integer) -> int
+M java.lang.Integer 10 compare(int, int) -> int
+M java.lang.Integer 10 compareUnsigned(int, int) -> int
+M java.lang.Integer 10 toUnsignedLong(int) -> long
+M java.lang.Integer 10 divideUnsigned(int, int) -> int
+M java.lang.Integer 10 remainderUnsigned(int, int) -> int
+M java.lang.Integer 10 highestOneBit(int) -> int
+M java.lang.Integer 10 lowestOneBit(int) -> int
+M java.lang.Integer 10 numberOfLeadingZeros(int) -> int
+M java.lang.Integer 10 numberOfTrailingZeros(int) -> int
+M java.lang.Integer 10 bitCount(int) -> int
+M java.lang.Integer 10 rotateLeft(int, int) -> int
+M java.lang.Integer 10 rotateRight(int, int) -> int
+M java.lang.Integer 10 reverse(int) -> int
+M java.lang.Integer 10 compress(int, int) -> int
+M java.lang.Integer 10 expand(int, int) -> int
+M java.lang.Integer 10 parallelSuffix(int) -> int
+M java.lang.Integer 10 signum(int) -> int
+M java.lang.Integer 10 reverseBytes(int) -> int
+M java.lang.Integer 10 sum(int, int) -> int
+M java.lang.Integer 10 max(int, int) -> int
+M java.lang.Integer 10 min(int, int) -> int
+M java.lang.Integer 00 describeConstable() -> java.util.Optional<java.lang.Integer>
+M java.lang.Integer 00 resolveConstantDesc(java.lang.invoke.MethodHandles$Lookup) -> java.lang.Integer
+M java.lang.Integer 00 compareTo(java.lang.Object) -> int
+M java.lang.Integer 00 resolveConstantDesc(java.lang.invoke.MethodHandles$Lookup) -> java.lang.Object
+M java.lang.Integer 10 <clinit>() -> void
+C java.lang.Long -> java.lang.Number
+I java.lang.Long java.lang.Comparable<java.lang.Long>
+I java.lang.Long java.lang.constant.Constable
+I java.lang.Long java.lang.constant.ConstantDesc
+F java.lang.Long MIN_VALUE long
+F java.lang.Long MAX_VALUE long
+F java.lang.Long TYPE java.lang.Class<java.lang.Long>
+F java.lang.Long value long
+F java.lang.Long SIZE int
+F java.lang.Long BYTES int
+F java.lang.Long serialVersionUID long
+M java.lang.Long 10 toString(long, int) -> java.lang.String
+M java.lang.Long 10 toStringUTF16(long, int) -> java.lang.String
+M java.lang.Long 10 toUnsignedString(long, int) -> java.lang.String
+M java.lang.Long 10 toUnsignedBigInteger(long) -> java.math.BigInteger
+M java.lang.Long 10 toHexString(long) -> java.lang.String
+M java.lang.Long 10 toOctalString(long) -> java.lang.String
+M java.lang.Long 10 toBinaryString(long) -> java.lang.String
+M java.lang.Long 10 toUnsignedString0(long, int) -> java.lang.String
+M java.lang.Long 10 formatUnsignedLong0(long, int, byte[], int, int) -> void
+M java.lang.Long 10 formatUnsignedLong0UTF16(long, int, byte[], int, int) -> void
+M java.lang.Long 10 toString(long) -> java.lang.String
+M java.lang.Long 10 toUnsignedString(long) -> java.lang.String
+M java.lang.Long 10 parseLong(java.lang.String, int) -> long
+M java.lang.Long 10 parseLong(java.lang.CharSequence, int, int, int) -> long
+M java.lang.Long 10 parseLong(java.lang.String) -> long
+M java.lang.Long 10 parseUnsignedLong(java.lang.String, int) -> long
+M java.lang.Long 10 parseUnsignedLong(java.lang.CharSequence, int, int, int) -> long
+M java.lang.Long 10 parseUnsignedLong(java.lang.String) -> long
+M java.lang.Long 10 valueOf(java.lang.String, int) -> java.lang.Long
+M java.lang.Long 10 valueOf(java.lang.String) -> java.lang.Long
+M java.lang.Long 10 valueOf(long) -> java.lang.Long
+M java.lang.Long 10 decode(java.lang.String) -> java.lang.Long
+M java.lang.Long 00 <init>(long) -> void
+M java.lang.Long 00 <init>(java.lang.String) -> void
+M java.lang.Long 00 byteValue() -> byte
+M java.lang.Long 00 shortValue() -> short
+M java.lang.Long 00 intValue() -> int
+M java.lang.Long 00 longValue() -> long
+M java.lang.Long 00 floatValue() -> float
+M java.lang.Long 00 doubleValue() -> double
+M java.lang.Long 00 toString() -> java.lang.String
+M java.lang.Long 00 hashCode() -> int
+M java.lang.Long 10 hashCode(long) -> int
+M java.lang.Long 00 equals(java.lang.Object) -> boolean
+M java.lang.Long 10 getLong(java.lang.String) -> java.lang.Long
+M java.lang.Long 10 getLong(java.lang.String, long) -> java.lang.Long
+M java.lang.Long 10 getLong(java.lang.String, java.lang.Long) -> java.lang.Long
+M java.lang.Long 00 compareTo(java.lang.Long) -> int
+M java.lang.Long 10 compare(long, long) -> int
+M java.lang.Long 10 compareUnsigned(long, long) -> int
+M java.lang.Long 10 divideUnsigned(long, long) -> long
+M java.lang.Long 10 remainderUnsigned(long, long) -> long
+M java.lang.Long 10 highestOneBit(long) -> long
+M java.lang.Long 10 lowestOneBit(long) -> long
+M java.lang.Long 10 numberOfLeadingZeros(long) -> int
+M java.lang.Long 10 numberOfTrailingZeros(long) -> int
+M java.lang.Long 10 bitCount(long) -> int
+M java.lang.Long 10 rotateLeft(long, int) -> long
+M java.lang.Long 10 rotateRight(long, int) -> long
+M java.lang.Long 10 reverse(long) -> long
+M java.lang.Long 10 compress(long, long) -> long
+M java.lang.Long 10 expand(long, long) -> long
+M java.lang.Long 10 parallelSuffix(long) -> long
+M java.lang.Long 10 signum(long) -> int
+M java.lang.Long 10 reverseBytes(long) -> long
+M java.lang.Long 10 sum(long, long) -> long
+M java.lang.Long 10 max(long, long) -> long
+M java.lang.Long 10 min(long, long) -> long
+M java.lang.Long 00 describeConstable() -> java.util.Optional<java.lang.Long>
+M java.lang.Long 00 resolveConstantDesc(java.lang.invoke.MethodHandles$Lookup) -> java.lang.Long
+M java.lang.Long 00 compareTo(java.lang.Object) -> int
+M java.lang.Long 00 resolveConstantDesc(java.lang.invoke.MethodHandles$Lookup) -> java.lang.Object
+M java.lang.Long 10 <clinit>() -> void
+C java.lang.Double -> java.lang.Number
+I java.lang.Double java.lang.Comparable<java.lang.Double>
+I java.lang.Double java.lang.constant.Constable
+I java.lang.Double java.lang.constant.ConstantDesc
+F java.lang.Double POSITIVE_INFINITY double
+F java.lang.Double NEGATIVE_INFINITY double
+F java.lang.Double NaN double
+F java.lang.Double MAX_VALUE double
+F java.lang.Double MIN_NORMAL double
+F java.lang.Double MIN_VALUE double
+F java.lang.Double SIZE int
+F java.lang.Double PRECISION int
+F java.lang.Double MAX_EXPONENT int
+F java.lang.Double MIN_EXPONENT int
+F java.lang.Double BYTES int
+F java.lang.Double TYPE java.lang.Class<java.lang.Double>
+F java.lang.Double value double
+F java.lang.Double serialVersionUID long
+M java.lang.Double 10 toString(double) -> java.lang.String
+M java.lang.Double 10 toHexString(double) -> java.lang.String
+M java.lang.Double 10 valueOf(java.lang.String) -> java.lang.Double
+M java.lang.Double 10 valueOf(double) -> java.lang.Double
+M java.lang.Double 10 parseDouble(java.lang.String) -> double
+M java.lang.Double 10 isNaN(double) -> boolean
+M java.lang.Double 10 isInfinite(double) -> boolean
+M java.lang.Double 10 isFinite(double) -> boolean
+M java.lang.Double 00 <init>(double) -> void
+M java.lang.Double 00 <init>(java.lang.String) -> void
+M java.lang.Double 00 isNaN() -> boolean
+M java.lang.Double 00 isInfinite() -> boolean
+M java.lang.Double 00 toString() -> java.lang.String
+M java.lang.Double 00 byteValue() -> byte
+M java.lang.Double 00 shortValue() -> short
+M java.lang.Double 00 intValue() -> int
+M java.lang.Double 00 longValue() -> long
+M java.lang.Double 00 floatValue() -> float
+M java.lang.Double 00 doubleValue() -> double
+M java.lang.Double 00 hashCode() -> int
+M java.lang.Double 10 hashCode(double) -> int
+M java.lang.Double 00 equals(java.lang.Object) -> boolean
+M java.lang.Double 10 doubleToLongBits(double) -> long
+M java.lang.Double 10 doubleToRawLongBits(double) -> long
+M java.lang.Double 10 longBitsToDouble(long) -> double
+M java.lang.Double 00 compareTo(java.lang.Double) -> int
+M java.lang.Double 10 compare(double, double) -> int
+M java.lang.Double 10 sum(double, double) -> double
+M java.lang.Double 10 max(double, double) -> double
+M java.lang.Double 10 min(double, double) -> double
+M java.lang.Double 00 describeConstable() -> java.util.Optional<java.lang.Double>
+M java.lang.Double 00 resolveConstantDesc(java.lang.invoke.MethodHandles$Lookup) -> java.lang.Double
+M java.lang.Double 00 compareTo(java.lang.Object) -> int
+M java.lang.Double 00 resolveConstantDesc(java.lang.invoke.MethodHandles$Lookup) -> java.lang.Object
+M java.lang.Double 10 <clinit>() -> void
+C java.lang.Number -> -
+I java.lang.Number java.io.Serializable
+F java.lang.Number serialVersionUID long
+M java.lang.Number 00 <init>() -> void
+M java.lang.Number 01 intValue() -> int
+M java.lang.Number 01 longValue() -> long
+M java.lang.Number 01 floatValue() -> float
+M java.lang.Number 01 doubleValue() -> double
+M java.lang.Number 00 byteValue() -> byte
+M java.lang.Number 00 shortValue() -> short
+C java.lang.Comparable<T> -> -
+M java.lang.Comparable 01 compareTo(T) -> int
+C java.lang.Iterable<T> -> -
+M java.lang.Iterable 01 iterator() -> java.util.Iterator<T>
+M java.lang.Iterable 00 forEach(java.util.function.Consumer<? super T>) -> void
+M java.lang.Iterable 00 spliterator() -> java.util.Spliterator<T>
+C java.util.Collection<E> -> -
+I java.util.Collection java.lang.Iterable<E>
+M java.util.Collection 01 size() -> int
+M java.util.Collection 01 isEmpty() -> boolean
+M java.util.Collection 01 contains(java.lang.Object) -> boolean
+M java.util.Collection 01 iterator() -> java.util.Iterator<E>
+M java.util.Collection 01 toArray() -> java.lang.Object[]
+M java.util.Collection 01 toArray<T>(T[]) -> T[]
+M java.util.Collection 00 toArray<T>(java.util.function.IntFunction<T[]>) -> T[]
+M java.util.Collection 01 add(E) -> boolean
+M java.util.Collection 01 remove(java.lang.Object) -> boolean
+M java.util.Collection 01 containsAll(java.util.Collection<?>) -> boolean
+M java.util.Collection 01 addAll(java.util.Collection<? extends E>) -> boolean
+M java.util.Collection 01 removeAll(java.util.Collection<?>) -> boolean
+M java.util.Collection 00 removeIf(java.util.function.Predicate<? super E>) -> boolean
+M java.util.Collection 01 retainAll(java.util.Collection<?>) -> boolean
+M java.util.Collection 01 clear() -> void
+M java.util.Collection 01 equals(java.lang.Object) -> boolean
+M java.util.Collection 01 hashCode() -> int
+M java.util.Collection 00 spliterator() -> java.util.Spliterator<E>
+M java.util.Collection 00 stream() -> java.util.stream.Stream<E>
+M java.util.Collection 00 parallelStream() -> java.util.stream.Stream<E>
+C java.util.List<E> -> -
+I java.util.List java.util.SequencedCollection<E>
+M java.util.List 01 size() -> int
+M java.util.List 01 isEmpty() -> boolean
+M java.util.List 01 contains(java.lang.Object) -> boolean
+M java.util.List 01 iterator() -> java.util.Iterator<E>
+M java.util.List 01 toArray() -> java.lang.Object[]
+M java.util.List 01 toArray<T>(T[]) -> T[]
+M java.util.List 01 add(E) -> boolean
+M java.util.List 01 remove(java.lang.Object) -> boolean
+M java.util.List 01 containsAll(java.util.Collection<?>) -> boolean
+M java.util.List 01 addAll(java.util.Collection<? extends E>) -> boolean
+M java.util.List 01 addAll(int, java.util.Collection<? extends E>) -> boolean
+M java.util.List 01 removeAll(java.util.Collection<?>) -> boolean
+M java.util.List 01 retainAll(java.util.Collection<?>) -> boolean
+M java.util.List 00 replaceAll(java.util.function.UnaryOperator<E>) -> void
+M java.util.List 00 sort(java.util.Comparator<? super E>) -> void
+M java.util.List 01 clear() -> void
+M java.util.List 01 equals(java.lang.Object) -> boolean
+M java.util.List 01 hashCode() -> int
+M java.util.List 01 get(int) -> E
+M java.util.List 01 set(int, E) -> E
+M java.util.List 01 add(int, E) -> void
+M java.util.List 01 remove(int) -> E
+M java.util.List 01 indexOf(java.lang.Object) -> int
+M java.util.List 01 lastIndexOf(java.lang.Object) -> int
+M java.util.List 01 listIterator() -> java.util.ListIterator<E>
+M java.util.List 01 listIterator(int) -> java.util.ListIterator<E>
+M java.util.List 01 subList(int, int) -> java.util.List<E>
+M java.util.List 00 spliterator() -> java.util.Spliterator<E>
+M java.util.List 00 addFirst(E) -> void
+M java.util.List 00 addLast(E) -> void
+M java.util.List 00 getFirst() -> E
+M java.util.List 00 getLast() -> E
+M java.util.List 00 removeFirst() -> E
+M java.util.List 00 removeLast() -> E
+M java.util.List 00 reversed() -> java.util.List<E>
+M java.util.List 10 of<E>() -> java.util.List<E>
+M java.util.List 10 of<E>(E) -> java.util.List<E>
+M java.util.List 10 of<E>(E, E) -> java.util.List<E>
+M java.util.List 10 of<E>(E, E, E) -> java.util.List<E>
+M java.util.List 10 of<E>(E, E, E, E) -> java.util.List<E>
+M java.util.List 10 of<E>(E, E, E, E, E) -> java.util.List<E>
+M java.util.List 10 of<E>(E, E, E, E, E, E) -> java.util.List<E>
+M java.util.List 10 of<E>(E, E, E, E, E, E, E) -> java.util.List<E>
+M java.util.List 10 of<E>(E, E, E, E, E, E, E, E) -> java.util.List<E>
+M java.util.List 10 of<E>(E, E, E, E, E, E, E, E, E) -> java.util.List<E>
+M java.util.List 10 of<E>(E, E, E, E, E, E, E, E, E, E) -> java.util.List<E>
+M java.util.List 10 of<E>(E[]) -> java.util.List<E>
+M java.util.List 10 copyOf<E>(java.util.Collection<? extends E>) -> java.util.List<E>
+M java.util.List 00 reversed() -> java.util.SequencedCollection
+C java.util.ArrayList<E> -> java.util.AbstractList<E>
+I java.util.ArrayList java.util.List<E>
+I java.util.ArrayList java.util.RandomAccess
+I java.util.ArrayList java.lang.Cloneable
+I java.util.ArrayList java.io.Serializable
+F java.util.ArrayList serialVersionUID long
+F java.util.ArrayList DEFAULT_CAPACITY int
+F java.util.ArrayList EMPTY_ELEMENTDATA java.lang.Object[]
+F java.util.ArrayList DEFAULTCAPACITY_EMPTY_ELEMENTDATA java.lang.Object[]
+F java.util.ArrayList elementData java.lang.Object[]
+F java.util.ArrayList size int
+M java.util.ArrayList 00 <init>(int) -> void
+M java.util.ArrayList 00 <init>() -> void
+M java.util.ArrayList 00 <init>(java.util.Collection<? extends E>) -> void
+M java.util.ArrayList 00 trimToSize() -> void
+M java.util.ArrayList 00 ensureCapacity(int) -> void
+M java.util.ArrayList 00 grow(int) -> java.lang.Object[]
+M java.util.ArrayList 00 grow() -> java.lang.Object[]
+M java.util.ArrayList 00 size() -> int
+M java.util.ArrayList 00 isEmpty() -> boolean
+M java.util.ArrayList 00 contains(java.lang.Object) -> boolean
+M java.util.ArrayList 00 indexOf(java.lang.Object) -> int
+M java.util.ArrayList 00 indexOfRange(java.lang.Object, int, int) -> int
+M java.util.ArrayList 00 lastIndexOf(java.lang.Object) -> int
+M java.util.ArrayList 00 lastIndexOfRange(java.lang.Object, int, int) -> int
+M java.util.ArrayList 00 clone() -> java.lang.Object
+M java.util.ArrayList 00 toArray() -> java.lang.Object[]
+M java.util.ArrayList 00 toArray<T>(T[]) -> T[]
+M java.util.ArrayList 00 elementData(int) -> E
+M java.util.ArrayList 10 elementAt<E>(java.lang.Object[], int) -> E
+M java.util.ArrayList 00 get(int) -> E
+M java.util.ArrayList 00 getFirst() -> E
+M java.util.ArrayList 00 getLast() -> E
+M java.util.ArrayList 00 set(int, E) -> E
+M java.util.ArrayList 00 add(E, java.lang.Object[], int) -> void
+M java.util.ArrayList 00 add(E) -> boolean
+M java.util.ArrayList 00 add(int, E) -> void
+M java.util.ArrayList 00 addFirst(E) -> void
+M java.util.ArrayList 00 addLast(E) -> void
+M java.util.ArrayList 00 remove(int) -> E
+M java.util.ArrayList 00 removeFirst() -> E
+M java.util.ArrayList 00 removeLast() -> E
+M java.util.ArrayList 00 equals(java.lang.Object) -> boolean
+M java.util.ArrayList 00 equalsRange(java.util.List<?>, int, int) -> boolean
+M java.util.ArrayList 00 equalsArrayList(java.util.ArrayList<?>) -> boolean
+M java.util.ArrayList 00 checkForComodification(int) -> void
+M java.util.ArrayList 00 hashCode() -> int
+M java.util.ArrayList 00 hashCodeRange(int, int) -> int
+M java.util.ArrayList 00 remove(java.lang.Object) -> boolean
+M java.util.ArrayList 00 fastRemove(java.lang.Object[], int) -> void
+M java.util.ArrayList 00 clear() -> void
+M java.util.ArrayList 00 addAll(java.util.Collection<? extends E>) -> boolean
+M java.util.ArrayList 00 addAll(int, java.util.Collection<? extends E>) -> boolean
+M java.util.ArrayList 00 removeRange(int, int) -> void
+M java.util.ArrayList 00 shiftTailOverGap(java.lang.Object[], int, int) -> void
+M java.util.ArrayList 00 rangeCheckForAdd(int) -> void
+M java.util.ArrayList 00 outOfBoundsMsg(int) -> java.lang.String
+M java.util.ArrayList 10 outOfBoundsMsg(int, int) -> java.lang.String
+M java.util.ArrayList 00 removeAll(java.util.Collection<?>) -> boolean
+M java.util.ArrayList 00 retainAll(java.util.Collection<?>) -> boolean
+M java.util.ArrayList 00 batchRemove(java.util.Collection<?>, boolean, int, int) -> boolean
+M java.util.ArrayList 00 writeObject(java.io.ObjectOutputStream) -> void
+M java.util.ArrayList 00 readObject(java.io.ObjectInputStream) -> void
+M java.util.ArrayList 00 listIterator(int) -> java.util.ListIterator<E>
+M java.util.ArrayList 00 listIterator() -> java.util.ListIterator<E>
+M java.util.ArrayList 00 iterator() -> java.util.Iterator<E>
+M java.util.ArrayList 00 subList(int, int) -> java.util.List<E>
+M java.util.ArrayList 00 forEach(java.util.function.Consumer<? super E>) -> void
+M java.util.ArrayList 00 spliterator() -> java.util.Spliterator<E>
+M java.util.ArrayList 10 nBits(int) -> long[]
+M java.util.ArrayList 10 setBit(long[], int) -> void
+M java.util.ArrayList 10 isClear(long[], int) -> boolean
+M java.util.ArrayList 00 removeIf(java.util.function.Predicate<? super E>) -> boolean
+M java.util.ArrayList 00 removeIf(java.util.function.Predicate<? super E>, int, int) -> boolean
+M java.util.ArrayList 00 replaceAll(java.util.function.UnaryOperator<E>) -> void
+M java.util.ArrayList 00 replaceAllRange(java.util.function.UnaryOperator<E>, int, int) -> void
+M java.util.ArrayList 00 sort(java.util.Comparator<? super E>) -> void
+M java.util.ArrayList 00 sortRange(java.util.Comparator<? super E>, int, int) -> void
+M java.util.ArrayList 00 checkInvariants() -> void
+M java.util.ArrayList 10 <clinit>() -> void
+C java.util.Set<E> -> -
+I java.util.Set java.util.Collection<E>
+M java.util.Set 01 size() -> int
+M java.util.Set 01 isEmpty() -> boolean
+M java.util.Set 01 contains(java.lang.Object) -> boolean
+M java.util.Set 01 iterator() -> java.util.Iterator<E>
+M java.util.Set 01 toArray() -> java.lang.Object[]
+M java.util.Set 01 toArray<T>(T[]) -> T[]
+M java.util.Set 01 add(E) -> boolean
+M java.util.Set 01 remove(java.lang.Object) -> boolean
+M java.util.Set 01 containsAll(java.util.Collection<?>) -> boolean
+M java.util.Set 01 addAll(java.util.Collection<? extends E>) -> boolean
+M java.util.Set 01 retainAll(java.util.Collection<?>) -> boolean
+M java.util.Set 01 removeAll(java.util.Collection<?>) -> boolean
+M java.util.Set 01 clear() -> void
+M java.util.Set 01 equals(java.lang.Object) -> boolean
+M java.util.Set 01 hashCode() -> int
+M java.util.Set 00 spliterator() -> java.util.Spliterator<E>
+M java.util.Set 10 of<E>() -> java.util.Set<E>
+M java.util.Set 10 of<E>(E) -> java.util.Set<E>
+M java.util.Set 10 of<E>(E, E) -> java.util.Set<E>
+M java.util.Set 10 of<E>(E, E, E) -> java.util.Set<E>
+M java.util.Set 10 of<E>(E, E, E, E) -> java.util.Set<E>
+M java.util.Set 10 of<E>(E, E, E, E, E) -> java.util.Set<E>
+M java.util.Set 10 of<E>(E, E, E, E, E, E) -> java.util.Set<E>
+M java.util.Set 10 of<E>(E, E, E, E, E, E, E) -> java.util.Set<E>
+M java.util.Set 10 of<E>(E, E, E, E, E, E, E, E) -> java.util.Set<E>
+M java.util.Set 10 of<E>(E, E, E, E, E, E, E, E, E) -> java.util.Set<E>
+M java.util.Set 10 of<E>(E, E, E, E, E, E, E, E, E, E) -> java.util.Set<E>
+M java.util.Set 10 of<E>(E[]) -> java.util.Set<E>
+M java.util.Set 10 copyOf<E>(java.util.Collection<? extends E>) -> java.util.Set<E>
+C java.util.SequencedCollection<E> -> -
+I java.util.SequencedCollection java.util.Collection<E>
+M java.util.SequencedCollection 01 reversed() -> java.util.SequencedCollection<E>
+M java.util.SequencedCollection 00 addFirst(E) -> void
+M java.util.SequencedCollection 00 addLast(E) -> void
+M java.util.SequencedCollection 00 getFirst() -> E
+M java.util.SequencedCollection 00 getLast() -> E
+M java.util.SequencedCollection 00 removeFirst() -> E
+M java.util.SequencedCollection 00 removeLast() -> E
+C java.util.AbstractCollection<E> -> -
+I java.util.AbstractCollection java.util.Collection<E>
+M java.util.AbstractCollection 00 <init>() -> void
+M java.util.AbstractCollection 01 iterator() -> java.util.Iterator<E>
+M java.util.AbstractCollection 01 size() -> int
+M java.util.AbstractCollection 00 isEmpty() -> boolean
+M java.util.AbstractCollection 00 contains(java.lang.Object) -> boolean
+M java.util.AbstractCollection 00 toArray() -> java.lang.Object[]
+M java.util.AbstractCollection 00 toArray<T>(T[]) -> T[]
+M java.util.AbstractCollection 10 finishToArray<T>(T[], java.util.Iterator<?>) -> T[]
+M java.util.AbstractCollection 00 add(E) -> boolean
+M java.util.AbstractCollection 00 remove(java.lang.Object) -> boolean
+M java.util.AbstractCollection 00 containsAll(java.util.Collection<?>) -> boolean
+M java.util.AbstractCollection 00 addAll(java.util.Collection<? extends E>) -> boolean
+M java.util.AbstractCollection 00 removeAll(java.util.Collection<?>) -> boolean
+M java.util.AbstractCollection 00 retainAll(java.util.Collection<?>) -> boolean
+M java.util.AbstractCollection 00 clear() -> void
+M java.util.AbstractCollection 00 toString() -> java.lang.String
+C java.util.AbstractList<E> -> java.util.AbstractCollection<E>
+I java.util.AbstractList java.util.List<E>
+F java.util.AbstractList modCount int
+M java.util.AbstractList 00 <init>() -> void
+M java.util.AbstractList 00 add(E) -> boolean
+M java.util.AbstractList 01 get(int) -> E
+M java.util.AbstractList 00 set(int, E) -> E
+M java.util.AbstractList 00 add(int, E) -> void
+M java.util.AbstractList 00 remove(int) -> E
+M java.util.AbstractList 00 indexOf(java.lang.Object) -> int
+M java.util.AbstractList 00 lastIndexOf(java.lang.Object) -> int
+M java.util.AbstractList 00 clear() -> void
+M java.util.AbstractList 00 addAll(int, java.util.Collection<? extends E>) -> boolean
+M java.util.AbstractList 00 iterator() -> java.util.Iterator<E>
+M java.util.AbstractList 00 listIterator() -> java.util.ListIterator<E>
+M java.util.AbstractList 00 listIterator(int) -> java.util.ListIterator<E>
+M java.util.AbstractList 00 subList(int, int) -> java.util.List<E>
+M java.util.AbstractList 10 subListRangeCheck(int, int, int) -> void
+M java.util.AbstractList 00 equals(java.lang.Object) -> boolean
+M java.util.AbstractList 00 hashCode() -> int
+M java.util.AbstractList 00 removeRange(int, int) -> void
+M java.util.AbstractList 00 rangeCheckForAdd(int) -> void
+M java.util.AbstractList 00 outOfBoundsMsg(int) -> java.lang.String
+C java.util.AbstractSet<E> -> java.util.AbstractCollection<E>
+I java.util.AbstractSet java.util.Set<E>
+M java.util.AbstractSet 00 <init>() -> void
+M java.util.AbstractSet 00 equals(java.lang.Object) -> boolean
+M java.util.AbstractSet 00 hashCode() -> int
+M java.util.AbstractSet 00 removeAll(java.util.Collection<?>) -> boolean
+C java.util.AbstractMap<K,V> -> -
+I java.util.AbstractMap java.util.Map<K,V>
+F java.util.AbstractMap keySet java.util.Set<K>
+F java.util.AbstractMap values java.util.Collection<V>
+M java.util.AbstractMap 00 <init>() -> void
+M java.util.AbstractMap 00 size() -> int
+M java.util.AbstractMap 00 isEmpty() -> boolean
+M java.util.AbstractMap 00 containsValue(java.lang.Object) -> boolean
+M java.util.AbstractMap 00 containsKey(java.lang.Object) -> boolean
+M java.util.AbstractMap 00 get(java.lang.Object) -> V
+M java.util.AbstractMap 00 put(K, V) -> V
+M java.util.AbstractMap 00 remove(java.lang.Object) -> V
+M java.util.AbstractMap 00 putAll(java.util.Map<? extends K,? extends V>) -> void
+M java.util.AbstractMap 00 clear() -> void
+M java.util.AbstractMap 00 keySet() -> java.util.Set<K>
+M java.util.AbstractMap 00 values() -> java.util.Collection<V>
+M java.util.AbstractMap 01 entrySet() -> java.util.Set<java.util.Map$Entry<K,V>>
+M java.util.AbstractMap 00 equals(java.lang.Object) -> boolean
+M java.util.AbstractMap 00 hashCode() -> int
+M java.util.AbstractMap 00 toString() -> java.lang.String
+M java.util.AbstractMap 00 clone() -> java.lang.Object
+M java.util.AbstractMap 10 eq(java.lang.Object, java.lang.Object) -> boolean
+C java.util.Iterator<E> -> -
+M java.util.Iterator 01 hasNext() -> boolean
+M java.util.Iterator 01 next() -> E
+M java.util.Iterator 00 remove() -> void
+M java.util.Iterator 00 forEachRemaining(java.util.function.Consumer<? super E>) -> void
+C java.util.Map<K,V> -> -
+M java.util.Map 01 size() -> int
+M java.util.Map 01 isEmpty() -> boolean
+M java.util.Map 01 containsKey(java.lang.Object) -> boolean
+M java.util.Map 01 containsValue(java.lang.Object) -> boolean
+M java.util.Map 01 get(java.lang.Object) -> V
+M java.util.Map 01 put(K, V) -> V
+M java.util.Map 01 remove(java.lang.Object) -> V
+M java.util.Map 01 putAll(java.util.Map<? extends K,? extends V>) -> void
+M java.util.Map 01 clear() -> void
+M java.util.Map 01 keySet() -> java.util.Set<K>
+M java.util.Map 01 values() -> java.util.Collection<V>
+M java.util.Map 01 entrySet() -> java.util.Set<java.util.Map$Entry<K,V>>
+M java.util.Map 01 equals(java.lang.Object) -> boolean
+M java.util.Map 01 hashCode() -> int
+M java.util.Map 00 getOrDefault(java.lang.Object, V) -> V
+M java.util.Map 00 forEach(java.util.function.BiConsumer<? super K,? super V>) -> void
+M java.util.Map 00 replaceAll(java.util.function.BiFunction<? super K,? super V,? extends V>) -> void
+M java.util.Map 00 putIfAbsent(K, V) -> V
+M java.util.Map 00 remove(java.lang.Object, java.lang.Object) -> boolean
+M java.util.Map 00 replace(K, V, V) -> boolean
+M java.util.Map 00 replace(K, V) -> V
+M java.util.Map 00 computeIfAbsent(K, java.util.function.Function<? super K,? extends V>) -> V
+M java.util.Map 00 computeIfPresent(K, java.util.function.BiFunction<? super K,? super V,? extends V>) -> V
+M java.util.Map 00 compute(K, java.util.function.BiFunction<? super K,? super V,? extends V>) -> V
+M java.util.Map 00 merge(K, V, java.util.function.BiFunction<? super V,? super V,? extends V>) -> V
+M java.util.Map 10 of<K,V>() -> java.util.Map<K,V>
+M java.util.Map 10 of<K,V>(K, V) -> java.util.Map<K,V>
+M java.util.Map 10 of<K,V>(K, V, K, V) -> java.util.Map<K,V>
+M java.util.Map 10 of<K,V>(K, V, K, V, K, V) -> java.util.Map<K,V>
+M java.util.Map 10 of<K,V>(K, V, K, V, K, V, K, V) -> java.util.Map<K,V>
+M java.util.Map 10 of<K,V>(K, V, K, V, K, V, K, V, K, V) -> java.util.Map<K,V>
+M java.util.Map 10 of<K,V>(K, V, K, V, K, V, K, V, K, V, K, V) -> java.util.Map<K,V>
+M java.util.Map 10 of<K,V>(K, V, K, V, K, V, K, V, K, V, K, V, K, V) -> java.util.Map<K,V>
+M java.util.Map 10 of<K,V>(K, V, K, V, K, V, K, V, K, V, K, V, K, V, K, V) -> java.util.Map<K,V>
+M java.util.Map 10 of<K,V>(K, V, K, V, K, V, K, V, K, V, K, V, K, V, K, V, K, V) -> java.util.Map<K,V>
+M java.util.Map 10 of<K,V>(K, V, K, V, K, V, K, V, K, V, K, V, K, V, K, V, K, V, K, V) -> java.util.Map<K,V>
+M java.util.Map 10 ofEntries<K,V>(java.util.Map$Entry<? extends K,? extends V>[]) -> java.util.Map<K,V>
+M java.util.Map 10 entry<K,V>(K, V) -> java.util.Map$Entry<K,V>
+M java.util.Map 10 copyOf<K,V>(java.util.Map<? extends K,? extends V>) -> java.util.Map<K,V>
+C java.util.HashMap<K,V> -> java.util.AbstractMap<K,V>
+I java.util.HashMap java.util.Map<K,V>
+I java.util.HashMap java.lang.Cloneable
+I java.util.HashMap java.io.Serializable
+F java.util.HashMap serialVersionUID long
+F java.util.HashMap DEFAULT_INITIAL_CAPACITY int
+F java.util.HashMap MAXIMUM_CAPACITY int
+F java.util.HashMap DEFAULT_LOAD_FACTOR float
+F java.util.HashMap TREEIFY_THRESHOLD int
+F java.util.HashMap UNTREEIFY_THRESHOLD int
+F java.util.HashMap MIN_TREEIFY_CAPACITY int
+F java.util.HashMap table java.util.HashMap$Node<K,V>[]
+F java.util.HashMap entrySet java.util.Set<java.util.Map$Entry<K,V>>
+F java.util.HashMap size int
+F java.util.HashMap modCount int
+F java.util.HashMap threshold int
+F java.util.HashMap loadFactor float
+M java.util.HashMap 10 hash(java.lang.Object) -> int
+M java.util.HashMap 10 comparableClassFor(java.lang.Object) -> java.lang.Class<?>
+M java.util.HashMap 10 compareComparables(java.lang.Class<?>, java.lang.Object, java.lang.Object) -> int
+M java.util.HashMap 10 tableSizeFor(int) -> int
+M java.util.HashMap 00 <init>(int, float) -> void
+M java.util.HashMap 00 <init>(int) -> void
+M java.util.HashMap 00 <init>() -> void
+M java.util.HashMap 00 <init>(java.util.Map<? extends K,? extends V>) -> void
+M java.util.HashMap 00 putMapEntries(java.util.Map<? extends K,? extends V>, boolean) -> void
+M java.util.HashMap 00 size() -> int
+M java.util.HashMap 00 isEmpty() -> boolean
+M java.util.HashMap 00 get(java.lang.Object) -> V
+M java.util.HashMap 00 getNode(java.lang.Object) -> java.util.HashMap$Node<K,V>
+M java.util.HashMap 00 containsKey(java.lang.Object) -> boolean
+M java.util.HashMap 00 put(K, V) -> V
+M java.util.HashMap 00 putVal(int, K, V, boolean, boolean) -> V
+M java.util.HashMap 00 resize() -> java.util.HashMap$Node<K,V>[]
+M java.util.HashMap 00 treeifyBin(java.util.HashMap$Node<K,V>[], int) -> void
+M java.util.HashMap 00 putAll(java.util.Map<? extends K,? extends V>) -> void
+M java.util.HashMap 00 remove(java.lang.Object) -> V
+M java.util.HashMap 00 removeNode(int, java.lang.Object, java.lang.Object, boolean, boolean) -> java.util.HashMap$Node<K,V>
+M java.util.HashMap 00 clear() -> void
+M java.util.HashMap 00 containsValue(java.lang.Object) -> boolean
+M java.util.HashMap 00 keySet() -> java.util.Set<K>
+M java.util.HashMap 00 prepareArray<T>(T[]) -> T[]
+M java.util.HashMap 00 keysToArray<T>(T[]) -> T[]
+M java.util.HashMap 00 valuesToArray<T>(T[]) -> T[]
+M java.util.HashMap 00 values() -> java.util.Collection<V>
+M java.util.HashMap 00 entrySet() -> java.util.Set<java.util.Map$Entry<K,V>>
+M java.util.HashMap 00 getOrDefault(java.lang.Object, V) -> V
+M java.util.HashMap 00 putIfAbsent(K, V) -> V
+M java.util.HashMap 00 remove(java.lang.Object, java.lang.Object) -> boolean
+M java.util.HashMap 00 replace(K, V, V) -> boolean
+M java.util.HashMap 00 replace(K, V) -> V
+M java.util.HashMap 00 computeIfAbsent(K, java.util.function.Function<? super K,? extends V>) -> V
+M java.util.HashMap 00 computeIfPresent(K, java.util.function.BiFunction<? super K,? super V,? extends V>) -> V
+M java.util.HashMap 00 compute(K, java.util.function.BiFunction<? super K,? super V,? extends V>) -> V
+M java.util.HashMap 00 merge(K, V, java.util.function.BiFunction<? super V,? super V,? extends V>) -> V
+M java.util.HashMap 00 forEach(java.util.function.BiConsumer<? super K,? super V>) -> void
+M java.util.HashMap 00 replaceAll(java.util.function.BiFunction<? super K,? super V,? extends V>) -> void
+M java.util.HashMap 00 clone() -> java.lang.Object
+M java.util.HashMap 00 loadFactor() -> float
+M java.util.HashMap 00 capacity() -> int
+M java.util.HashMap 00 writeObject(java.io.ObjectOutputStream) -> void
+M java.util.HashMap 00 readObject(java.io.ObjectInputStream) -> void
+M java.util.HashMap 00 newNode(int, K, V, java.util.HashMap$Node<K,V>) -> java.util.HashMap$Node<K,V>
+M java.util.HashMap 00 replacementNode(java.util.HashMap$Node<K,V>, java.util.HashMap$Node<K,V>) -> java.util.HashMap$Node<K,V>
+M java.util.HashMap 00 newTreeNode(int, K, V, java.util.HashMap$Node<K,V>) -> java.util.HashMap$TreeNode<K,V>
+M java.util.HashMap 00 replacementTreeNode(java.util.HashMap$Node<K,V>, java.util.HashMap$Node<K,V>) -> java.util.HashMap$TreeNode<K,V>
+M java.util.HashMap 00 reinitialize() -> void
+M java.util.HashMap 00 afterNodeAccess(java.util.HashMap$Node<K,V>) -> void
+M java.util.HashMap 00 afterNodeInsertion(boolean) -> void
+M java.util.HashMap 00 afterNodeRemoval(java.util.HashMap$Node<K,V>) -> void
+M java.util.HashMap 00 internalWriteEntries(java.io.ObjectOutputStream) -> void
+M java.util.HashMap 10 calculateHashMapCapacity(int) -> int
+M java.util.HashMap 10 newHashMap<K,V>(int) -> java.util.HashMap<K,V>
+C java.util.Comparator<T> -> -
+M java.util.Comparator 01 compare(T, T) -> int
+M java.util.Comparator 01 equals(java.lang.Object) -> boolean
+M java.util.Comparator 00 reversed() -> java.util.Comparator<T>
+M java.util.Comparator 00 thenComparing(java.util.Comparator<? super T>) -> java.util.Comparator<T>
+M java.util.Comparator 00 thenComparing<U>(java.util.function.Function<? super T,? extends U>, java.util.Comparator<? super U>) -> java.util.Comparator<T>
+M java.util.Comparator 00 thenComparing<U>(java.util.function.Function<? super T,? extends U>) -> java.util.Comparator<T>
+M java.util.Comparator 00 thenComparingInt(java.util.function.ToIntFunction<? super T>) -> java.util.Comparator<T>
+M java.util.Comparator 00 thenComparingLong(java.util.function.ToLongFunction<? super T>) -> java.util.Comparator<T>
+M java.util.Comparator 00 thenComparingDouble(java.util.function.ToDoubleFunction<? super T>) -> java.util.Comparator<T>
+M java.util.Comparator 10 reverseOrder<T>() -> java.util.Comparator<T>
+M java.util.Comparator 10 naturalOrder<T>() -> java.util.Comparator<T>
+M java.util.Comparator 10 nullsFirst<T>(java.util.Comparator<? super T>) -> java.util.Comparator<T>
+M java.util.Comparator 10 nullsLast<T>(java.util.Comparator<? super T>) -> java.util.Comparator<T>
+M java.util.Comparator 10 comparing<T,U>(java.util.function.Function<? super T,? extends U>, java.util.Comparator<? super U>) -> java.util.Comparator<T>
+M java.util.Comparator 10 comparing<T,U>(java.util.function.Function<? super T,? extends U>) -> java.util.Comparator<T>
+M java.util.Comparator 10 comparingInt<T>(java.util.function.ToIntFunction<? super T>) -> java.util.Comparator<T>
+M java.util.Comparator 10 comparingLong<T>(java.util.function.ToLongFunction<? super T>) -> java.util.Comparator<T>
+M java.util.Comparator 10 comparingDouble<T>(java.util.function.ToDoubleFunction<? super T>) -> java.util.Comparator<T>
+M java.util.Comparator 10 $deserializeLambda$(java.lang.invoke.SerializedLambda) -> java.lang.Object
+M java.util.Comparator 10 lambda$comparingDouble$8dcf42ea$1(java.util.function.ToDoubleFunction, java.lang.Object, java.lang.Object) -> int
+M java.util.Comparator 10 lambda$comparingLong$6043328a$1(java.util.function.ToLongFunction, java.lang.Object, java.lang.Object) -> int
+M java.util.Comparator 10 lambda$comparingInt$7b0bb60$1(java.util.function.ToIntFunction, java.lang.Object, java.lang.Object) -> int
+M java.util.Comparator 10 lambda$comparing$77a9974f$1(java.util.function.Function, java.lang.Object, java.lang.Object) -> int
+M java.util.Comparator 10 lambda$comparing$ea9a8b3a$1(java.util.Comparator, java.util.function.Function, java.lang.Object, java.lang.Object) -> int
+M java.util.Comparator 00 lambda$thenComparing$36697e65$1(java.util.Comparator, java.lang.Object, java.lang.Object) -> int
+C java.util.stream.BaseStream<T,S> -> -
+I java.util.stream.BaseStream java.lang.AutoCloseable
+M java.util.stream.BaseStream 01 iterator() -> java.util.Iterator<T>
+M java.util.stream.BaseStream 01 spliterator() -> java.util.Spliterator<T>
+M java.util.stream.BaseStream 01 isParallel() -> boolean
+M java.util.stream.BaseStream 01 sequential() -> S
+M java.util.stream.BaseStream 01 parallel() -> S
+M java.util.stream.BaseStream 01 unordered() -> S
+M java.util.stream.BaseStream 01 onClose(java.lang.Runnable) -> S
+M java.util.stream.BaseStream 01 close() -> void
+C java.util.stream.Stream<T> -> -
+I java.util.stream.Stream java.util.stream.BaseStream<T,java.util.stream.Stream<T>>
+M java.util.stream.Stream 01 filter(java.util.function.Predicate<? super T>) -> java.util.stream.Stream<T>
+M java.util.stream.Stream 01 map<R>(java.util.function.Function<? super T,? extends R>) -> java.util.stream.Stream<R>
+M java.util.stream.Stream 01 mapToInt(java.util.function.ToIntFunction<? super T>) -> java.util.stream.IntStream
+M java.util.stream.Stream 01 mapToLong(java.util.function.ToLongFunction<? super T>) -> java.util.stream.LongStream
+M java.util.stream.Stream 01 mapToDouble(java.util.function.ToDoubleFunction<? super T>) -> java.util.stream.DoubleStream
+M java.util.stream.Stream 01 flatMap<R>(java.util.function.Function<? super T,? extends java.util.stream.Stream<? extends R>>) -> java.util.stream.Stream<R>
+M java.util.stream.Stream 01 flatMapToInt(java.util.function.Function<? super T,? extends java.util.stream.IntStream>) -> java.util.stream.IntStream
+M java.util.stream.Stream 01 flatMapToLong(java.util.function.Function<? super T,? extends java.util.stream.LongStream>) -> java.util.stream.LongStream
+M java.util.stream.Stream 01 flatMapToDouble(java.util.function.Function<? super T,? extends java.util.stream.DoubleStream>) -> java.util.stream.DoubleStream
+M java.util.stream.Stream 00 mapMulti<R>(java.util.function.BiConsumer<? super T,? super java.util.function.Consumer<R>>) -> java.util.stream.Stream<R>
+M java.util.stream.Stream 00 mapMultiToInt(java.util.function.BiConsumer<? super T,? super java.util.function.IntConsumer>) -> java.util.stream.IntStream
+M java.util.stream.Stream 00 mapMultiToLong(java.util.function.BiConsumer<? super T,? super java.util.function.LongConsumer>) -> java.util.stream.LongStream
+M java.util.stream.Stream 00 mapMultiToDouble(java.util.function.BiConsumer<? super T,? super java.util.function.DoubleConsumer>) -> java.util.stream.DoubleStream
+M java.util.stream.Stream 01 distinct() -> java.util.stream.Stream<T>
+M java.util.stream.Stream 01 sorted() -> java.util.stream.Stream<T>
+M java.util.stream.Stream 01 sorted(java.util.Comparator<? super T>) -> java.util.stream.Stream<T>
+M java.util.stream.Stream 01 peek(java.util.function.Consumer<? super T>) -> java.util.stream.Stream<T>
+M java.util.stream.Stream 01 limit(long) -> java.util.stream.Stream<T>
+M java.util.stream.Stream 01 skip(long) -> java.util.stream.Stream<T>
+M java.util.stream.Stream 00 takeWhile(java.util.function.Predicate<? super T>) -> java.util.stream.Stream<T>
+M java.util.stream.Stream 00 dropWhile(java.util.function.Predicate<? super T>) -> java.util.stream.Stream<T>
+M java.util.stream.Stream 01 forEach(java.util.function.Consumer<? super T>) -> void
+M java.util.stream.Stream 01 forEachOrdered(java.util.function.Consumer<? super T>) -> void
+M java.util.stream.Stream 01 toArray() -> java.lang.Object[]
+M java.util.stream.Stream 01 toArray<A>(java.util.function.IntFunction<A[]>) -> A[]
+M java.util.stream.Stream 01 reduce(T, java.util.function.BinaryOperator<T>) -> T
+M java.util.stream.Stream 01 reduce(java.util.function.BinaryOperator<T>) -> java.util.Optional<T>
+M java.util.stream.Stream 01 reduce<U>(U, java.util.function.BiFunction<U,? super T,U>, java.util.function.BinaryOperator<U>) -> U
+M java.util.stream.Stream 00 gather<R>(java.util.stream.Gatherer<? super T,?,R>) -> java.util.stream.Stream<R>
+M java.util.stream.Stream 01 collect<R>(java.util.function.Supplier<R>, java.util.function.BiConsumer<R,? super T>, java.util.function.BiConsumer<R,R>) -> R
+M java.util.stream.Stream 01 collect<R,A>(java.util.stream.Collector<? super T,A,R>) -> R
+M java.util.stream.Stream 00 toList() -> java.util.List<T>
+M java.util.stream.Stream 01 min(java.util.Comparator<? super T>) -> java.util.Optional<T>
+M java.util.stream.Stream 01 max(java.util.Comparator<? super T>) -> java.util.Optional<T>
+M java.util.stream.Stream 01 count() -> long
+M java.util.stream.Stream 01 anyMatch(java.util.function.Predicate<? super T>) -> boolean
+M java.util.stream.Stream 01 allMatch(java.util.function.Predicate<? super T>) -> boolean
+M java.util.stream.Stream 01 noneMatch(java.util.function.Predicate<? super T>) -> boolean
+M java.util.stream.Stream 01 findFirst() -> java.util.Optional<T>
+M java.util.stream.Stream 01 findAny() -> java.util.Optional<T>
+M java.util.stream.Stream 10 builder<T>() -> java.util.stream.Stream$Builder<T>
+M java.util.stream.Stream 10 empty<T>() -> java.util.stream.Stream<T>
+M java.util.stream.Stream 10 of<T>(T) -> java.util.stream.Stream<T>
+M java.util.stream.Stream 10 ofNullable<T>(T) -> java.util.stream.Stream<T>
+M java.util.stream.Stream 10 of<T>(T[]) -> java.util.stream.Stream<T>
+M java.util.stream.Stream 10 iterate<T>(T, java.util.function.UnaryOperator<T>) -> java.util.stream.Stream<T>
+M java.util.stream.Stream 10 iterate<T>(T, java.util.function.Predicate<? super T>, java.util.function.UnaryOperator<T>) -> java.util.stream.Stream<T>
+M java.util.stream.Stream 10 generate<T>(java.util.function.Supplier<? extends T>) -> java.util.stream.Stream<T>
+M java.util.stream.Stream 10 concat<T>(java.util.stream.Stream<? extends T>, java.util.stream.Stream<? extends T>) -> java.util.stream.Stream<T>
+M java.util.stream.Stream 10 lambda$mapMultiToDouble$0(java.util.function.BiConsumer, java.lang.Object) -> java.util.stream.DoubleStream
+M java.util.stream.Stream 10 lambda$mapMultiToLong$0(java.util.function.BiConsumer, java.lang.Object) -> java.util.stream.LongStream
+M java.util.stream.Stream 10 lambda$mapMultiToInt$0(java.util.function.BiConsumer, java.lang.Object) -> java.util.stream.IntStream
+M java.util.stream.Stream 10 lambda$mapMulti$0(java.util.function.BiConsumer, java.lang.Object) -> java.util.stream.Stream
+C java.util.stream.IntStream -> -
+I java.util.stream.IntStream java.util.stream.BaseStream<java.lang.Integer,java.util.stream.IntStream>
+M java.util.stream.IntStream 01 filter(java.util.function.IntPredicate) -> java.util.stream.IntStream
+M java.util.stream.IntStream 01 map(java.util.function.IntUnaryOperator) -> java.util.stream.IntStream
+M java.util.stream.IntStream 01 mapToObj<U>(java.util.function.IntFunction<? extends U>) -> java.util.stream.Stream<U>
+M java.util.stream.IntStream 01 mapToLong(java.util.function.IntToLongFunction) -> java.util.stream.LongStream
+M java.util.stream.IntStream 01 mapToDouble(java.util.function.IntToDoubleFunction) -> java.util.stream.DoubleStream
+M java.util.stream.IntStream 01 flatMap(java.util.function.IntFunction<? extends java.util.stream.IntStream>) -> java.util.stream.IntStream
+M java.util.stream.IntStream 00 mapMulti(java.util.stream.IntStream$IntMapMultiConsumer) -> java.util.stream.IntStream
+M java.util.stream.IntStream 01 distinct() -> java.util.stream.IntStream
+M java.util.stream.IntStream 01 sorted() -> java.util.stream.IntStream
+M java.util.stream.IntStream 01 peek(java.util.function.IntConsumer) -> java.util.stream.IntStream
+M java.util.stream.IntStream 01 limit(long) -> java.util.stream.IntStream
+M java.util.stream.IntStream 01 skip(long) -> java.util.stream.IntStream
+M java.util.stream.IntStream 00 takeWhile(java.util.function.IntPredicate) -> java.util.stream.IntStream
+M java.util.stream.IntStream 00 dropWhile(java.util.function.IntPredicate) -> java.util.stream.IntStream
+M java.util.stream.IntStream 01 forEach(java.util.function.IntConsumer) -> void
+M java.util.stream.IntStream 01 forEachOrdered(java.util.function.IntConsumer) -> void
+M java.util.stream.IntStream 01 toArray() -> int[]
+M java.util.stream.IntStream 01 reduce(int, java.util.function.IntBinaryOperator) -> int
+M java.util.stream.IntStream 01 reduce(java.util.function.IntBinaryOperator) -> java.util.OptionalInt
+M java.util.stream.IntStream 01 collect<R>(java.util.function.Supplier<R>, java.util.function.ObjIntConsumer<R>, java.util.function.BiConsumer<R,R>) -> R
+M java.util.stream.IntStream 01 sum() -> int
+M java.util.stream.IntStream 01 min() -> java.util.OptionalInt
+M java.util.stream.IntStream 01 max() -> java.util.OptionalInt
+M java.util.stream.IntStream 01 count() -> long
+M java.util.stream.IntStream 01 average() -> java.util.OptionalDouble
+M java.util.stream.IntStream 01 summaryStatistics() -> java.util.IntSummaryStatistics
+M java.util.stream.IntStream 01 anyMatch(java.util.function.IntPredicate) -> boolean
+M java.util.stream.IntStream 01 allMatch(java.util.function.IntPredicate) -> boolean
+M java.util.stream.IntStream 01 noneMatch(java.util.function.IntPredicate) -> boolean
+M java.util.stream.IntStream 01 findFirst() -> java.util.OptionalInt
+M java.util.stream.IntStream 01 findAny() -> java.util.OptionalInt
+M java.util.stream.IntStream 01 asLongStream() -> java.util.stream.LongStream
+M java.util.stream.IntStream 01 asDoubleStream() -> java.util.stream.DoubleStream
+M java.util.stream.IntStream 01 boxed() -> java.util.stream.Stream<java.lang.Integer>
+M java.util.stream.IntStream 01 sequential() -> java.util.stream.IntStream
+M java.util.stream.IntStream 01 parallel() -> java.util.stream.IntStream
+M java.util.stream.IntStream 01 iterator() -> java.util.PrimitiveIterator$OfInt
+M java.util.stream.IntStream 01 spliterator() -> java.util.Spliterator$OfInt
+M java.util.stream.IntStream 10 builder() -> java.util.stream.IntStream$Builder
+M java.util.stream.IntStream 10 empty() -> java.util.stream.IntStream
+M java.util.stream.IntStream 10 of(int) -> java.util.stream.IntStream
+M java.util.stream.IntStream 10 of(int[]) -> java.util.stream.IntStream
+M java.util.stream.IntStream 10 iterate(int, java.util.function.IntUnaryOperator) -> java.util.stream.IntStream
+M java.util.stream.IntStream 10 iterate(int, java.util.function.IntPredicate, java.util.function.IntUnaryOperator) -> java.util.stream.IntStream
+M java.util.stream.IntStream 10 generate(java.util.function.IntSupplier) -> java.util.stream.IntStream
+M java.util.stream.IntStream 10 range(int, int) -> java.util.stream.IntStream
+M java.util.stream.IntStream 10 rangeClosed(int, int) -> java.util.stream.IntStream
+M java.util.stream.IntStream 10 concat(java.util.stream.IntStream, java.util.stream.IntStream) -> java.util.stream.IntStream
+M java.util.stream.IntStream 00 parallel() -> java.util.stream.BaseStream
+M java.util.stream.IntStream 00 sequential() -> java.util.stream.BaseStream
+M java.util.stream.IntStream 00 spliterator() -> java.util.Spliterator
+M java.util.stream.IntStream 00 iterator() -> java.util.Iterator
+M java.util.stream.IntStream 10 lambda$mapMulti$0(java.util.stream.IntStream$IntMapMultiConsumer, int) -> java.util.stream.IntStream
+C java.util.stream.Collector<T,A,R> -> -
+M java.util.stream.Collector 01 supplier() -> java.util.function.Supplier<A>
+M java.util.stream.Collector 01 accumulator() -> java.util.function.BiConsumer<A,T>
+M java.util.stream.Collector 01 combiner() -> java.util.function.BinaryOperator<A>
+M java.util.stream.Collector 01 finisher() -> java.util.function.Function<A,R>
+M java.util.stream.Collector 01 characteristics() -> java.util.Set<java.util.stream.Collector$Characteristics>
+M java.util.stream.Collector 10 of<T,R>(java.util.function.Supplier<R>, java.util.function.BiConsumer<R,T>, java.util.function.BinaryOperator<R>, java.util.stream.Collector$Characteristics[]) -> java.util.stream.Collector<T,R,R>
+M java.util.stream.Collector 10 of<T,A,R>(java.util.function.Supplier<A>, java.util.function.BiConsumer<A,T>, java.util.function.BinaryOperator<A>, java.util.function.Function<A,R>, java.util.stream.Collector$Characteristics[]) -> java.util.stream.Collector<T,A,R>
+C java.util.stream.Collectors -> -
+F java.util.stream.Collectors CH_CONCURRENT_ID java.util.Set<java.util.stream.Collector$Characteristics>
+F java.util.stream.Collectors CH_CONCURRENT_NOID java.util.Set<java.util.stream.Collector$Characteristics>
+F java.util.stream.Collectors CH_ID java.util.Set<java.util.stream.Collector$Characteristics>
+F java.util.stream.Collectors CH_UNORDERED_ID java.util.Set<java.util.stream.Collector$Characteristics>
+F java.util.stream.Collectors CH_NOID java.util.Set<java.util.stream.Collector$Characteristics>
+F java.util.stream.Collectors CH_UNORDERED_NOID java.util.Set<java.util.stream.Collector$Characteristics>
+M java.util.stream.Collectors 00 <init>() -> void
+M java.util.stream.Collectors 10 duplicateKeyException(java.lang.Object, java.lang.Object, java.lang.Object) -> java.lang.IllegalStateException
+M java.util.stream.Collectors 10 uniqKeysMapMerger<K,V,M>() -> java.util.function.BinaryOperator<M>
+M java.util.stream.Collectors 10 uniqKeysMapAccumulator<T,K,V>(java.util.function.Function<? super T,? extends K>, java.util.function.Function<? super T,? extends V>) -> java.util.function.BiConsumer<java.util.Map<K,V>,T>
+M java.util.stream.Collectors 10 castingIdentity<I,R>() -> java.util.function.Function<I,R>
+M java.util.stream.Collectors 10 toCollection<T,C>(java.util.function.Supplier<C>) -> java.util.stream.Collector<T,?,C>
+M java.util.stream.Collectors 10 toList<T>() -> java.util.stream.Collector<T,?,java.util.List<T>>
+M java.util.stream.Collectors 10 toUnmodifiableList<T>() -> java.util.stream.Collector<T,?,java.util.List<T>>
+M java.util.stream.Collectors 10 toSet<T>() -> java.util.stream.Collector<T,?,java.util.Set<T>>
+M java.util.stream.Collectors 10 toUnmodifiableSet<T>() -> java.util.stream.Collector<T,?,java.util.Set<T>>
+M java.util.stream.Collectors 10 joining() -> java.util.stream.Collector<java.lang.CharSequence,?,java.lang.String>
+M java.util.stream.Collectors 10 joining(java.lang.CharSequence) -> java.util.stream.Collector<java.lang.CharSequence,?,java.lang.String>
+M java.util.stream.Collectors 10 joining(java.lang.CharSequence, java.lang.CharSequence, java.lang.CharSequence) -> java.util.stream.Collector<java.lang.CharSequence,?,java.lang.String>
+M java.util.stream.Collectors 10 mapMerger<K,V,M>(java.util.function.BinaryOperator<V>) -> java.util.function.BinaryOperator<M>
+M java.util.stream.Collectors 10 mapping<T,U,A,R>(java.util.function.Function<? super T,? extends U>, java.util.stream.Collector<? super U,A,R>) -> java.util.stream.Collector<T,?,R>
+M java.util.stream.Collectors 10 flatMapping<T,U,A,R>(java.util.function.Function<? super T,? extends java.util.stream.Stream<? extends U>>, java.util.stream.Collector<? super U,A,R>) -> java.util.stream.Collector<T,?,R>
+M java.util.stream.Collectors 10 filtering<T,A,R>(java.util.function.Predicate<? super T>, java.util.stream.Collector<? super T,A,R>) -> java.util.stream.Collector<T,?,R>
+M java.util.stream.Collectors 10 collectingAndThen<T,A,R,RR>(java.util.stream.Collector<T,A,R>, java.util.function.Function<R,RR>) -> java.util.stream.Collector<T,A,RR>
+M java.util.stream.Collectors 10 counting<T>() -> java.util.stream.Collector<T,?,java.lang.Long>
+M java.util.stream.Collectors 10 minBy<T>(java.util.Comparator<? super T>) -> java.util.stream.Collector<T,?,java.util.Optional<T>>
+M java.util.stream.Collectors 10 maxBy<T>(java.util.Comparator<? super T>) -> java.util.stream.Collector<T,?,java.util.Optional<T>>
+M java.util.stream.Collectors 10 summingInt<T>(java.util.function.ToIntFunction<? super T>) -> java.util.stream.Collector<T,?,java.lang.Integer>
+M java.util.stream.Collectors 10 summingLong<T>(java.util.function.ToLongFunction<? super T>) -> java.util.stream.Collector<T,?,java.lang.Long>
+M java.util.stream.Collectors 10 summingDouble<T>(java.util.function.ToDoubleFunction<? super T>) -> java.util.stream.Collector<T,?,java.lang.Double>
+M java.util.stream.Collectors 10 sumWithCompensation(double[], double) -> double[]
+M java.util.stream.Collectors 10 computeFinalSum(double[]) -> double
+M java.util.stream.Collectors 10 averagingInt<T>(java.util.function.ToIntFunction<? super T>) -> java.util.stream.Collector<T,?,java.lang.Double>
+M java.util.stream.Collectors 10 averagingLong<T>(java.util.function.ToLongFunction<? super T>) -> java.util.stream.Collector<T,?,java.lang.Double>
+M java.util.stream.Collectors 10 averagingDouble<T>(java.util.function.ToDoubleFunction<? super T>) -> java.util.stream.Collector<T,?,java.lang.Double>
+M java.util.stream.Collectors 10 reducing<T>(T, java.util.function.BinaryOperator<T>) -> java.util.stream.Collector<T,?,T>
+M java.util.stream.Collectors 10 boxSupplier<T>(T) -> java.util.function.Supplier<T[]>
+M java.util.stream.Collectors 10 reducing<T>(java.util.function.BinaryOperator<T>) -> java.util.stream.Collector<T,?,java.util.Optional<T>>
+M java.util.stream.Collectors 10 reducing<T,U>(U, java.util.function.Function<? super T,? extends U>, java.util.function.BinaryOperator<U>) -> java.util.stream.Collector<T,?,U>
+M java.util.stream.Collectors 10 groupingBy<T,K>(java.util.function.Function<? super T,? extends K>) -> java.util.stream.Collector<T,?,java.util.Map<K,java.util.List<T>>>
+M java.util.stream.Collectors 10 groupingBy<T,K,A,D>(java.util.function.Function<? super T,? extends K>, java.util.stream.Collector<? super T,A,D>) -> java.util.stream.Collector<T,?,java.util.Map<K,D>>
+M java.util.stream.Collectors 10 groupingBy<T,K,D,A,M>(java.util.function.Function<? super T,? extends K>, java.util.function.Supplier<M>, java.util.stream.Collector<? super T,A,D>) -> java.util.stream.Collector<T,?,M>
+M java.util.stream.Collectors 10 groupingByConcurrent<T,K>(java.util.function.Function<? super T,? extends K>) -> java.util.stream.Collector<T,?,java.util.concurrent.ConcurrentMap<K,java.util.List<T>>>
+M java.util.stream.Collectors 10 groupingByConcurrent<T,K,A,D>(java.util.function.Function<? super T,? extends K>, java.util.stream.Collector<? super T,A,D>) -> java.util.stream.Collector<T,?,java.util.concurrent.ConcurrentMap<K,D>>
+M java.util.stream.Collectors 10 groupingByConcurrent<T,K,A,D,M>(java.util.function.Function<? super T,? extends K>, java.util.function.Supplier<M>, java.util.stream.Collector<? super T,A,D>) -> java.util.stream.Collector<T,?,M>
+M java.util.stream.Collectors 10 partitioningBy<T>(java.util.function.Predicate<? super T>) -> java.util.stream.Collector<T,?,java.util.Map<java.lang.Boolean,java.util.List<T>>>
+M java.util.stream.Collectors 10 partitioningBy<T,D,A>(java.util.function.Predicate<? super T>, java.util.stream.Collector<? super T,A,D>) -> java.util.stream.Collector<T,?,java.util.Map<java.lang.Boolean,D>>
+M java.util.stream.Collectors 10 toMap<T,K,U>(java.util.function.Function<? super T,? extends K>, java.util.function.Function<? super T,? extends U>) -> java.util.stream.Collector<T,?,java.util.Map<K,U>>
+M java.util.stream.Collectors 10 toUnmodifiableMap<T,K,U>(java.util.function.Function<? super T,? extends K>, java.util.function.Function<? super T,? extends U>) -> java.util.stream.Collector<T,?,java.util.Map<K,U>>
+M java.util.stream.Collectors 10 toMap<T,K,U>(java.util.function.Function<? super T,? extends K>, java.util.function.Function<? super T,? extends U>, java.util.function.BinaryOperator<U>) -> java.util.stream.Collector<T,?,java.util.Map<K,U>>
+M java.util.stream.Collectors 10 toUnmodifiableMap<T,K,U>(java.util.function.Function<? super T,? extends K>, java.util.function.Function<? super T,? extends U>, java.util.function.BinaryOperator<U>) -> java.util.stream.Collector<T,?,java.util.Map<K,U>>
+M java.util.stream.Collectors 10 toMap<T,K,U,M>(java.util.function.Function<? super T,? extends K>, java.util.function.Function<? super T,? extends U>, java.util.function.BinaryOperator<U>, java.util.function.Supplier<M>) -> java.util.stream.Collector<T,?,M>
+M java.util.stream.Collectors 10 toConcurrentMap<T,K,U>(java.util.function.Function<? super T,? extends K>, java.util.function.Function<? super T,? extends U>) -> java.util.stream.Collector<T,?,java.util.concurrent.ConcurrentMap<K,U>>
+M java.util.stream.Collectors 10 toConcurrentMap<T,K,U>(java.util.function.Function<? super T,? extends K>, java.util.function.Function<? super T,? extends U>, java.util.function.BinaryOperator<U>) -> java.util.stream.Collector<T,?,java.util.concurrent.ConcurrentMap<K,U>>
+M java.util.stream.Collectors 10 toConcurrentMap<T,K,U,M>(java.util.function.Function<? super T,? extends K>, java.util.function.Function<? super T,? extends U>, java.util.function.BinaryOperator<U>, java.util.function.Supplier<M>) -> java.util.stream.Collector<T,?,M>
+M java.util.stream.Collectors 10 summarizingInt<T>(java.util.function.ToIntFunction<? super T>) -> java.util.stream.Collector<T,?,java.util.IntSummaryStatistics>
+M java.util.stream.Collectors 10 summarizingLong<T>(java.util.function.ToLongFunction<? super T>) -> java.util.stream.Collector<T,?,java.util.LongSummaryStatistics>
+M java.util.stream.Collectors 10 summarizingDouble<T>(java.util.function.ToDoubleFunction<? super T>) -> java.util.stream.Collector<T,?,java.util.DoubleSummaryStatistics>
+M java.util.stream.Collectors 10 teeing<T,R1,R2,R>(java.util.stream.Collector<? super T,?,R1>, java.util.stream.Collector<? super T,?,R2>, java.util.function.BiFunction<? super R1,? super R2,R>) -> java.util.stream.Collector<T,?,R>
+M java.util.stream.Collectors 10 teeing0<T,A1,A2,R1,R2,R>(java.util.stream.Collector<? super T,A1,R1>, java.util.stream.Collector<? super T,A2,R2>, java.util.function.BiFunction<? super R1,? super R2,R>) -> java.util.stream.Collector<T,?,R>
+M java.util.stream.Collectors 10 lambda$teeing0$0(java.util.function.Supplier, java.util.function.Supplier, java.util.function.BiConsumer, java.util.function.BiConsumer, java.util.function.BinaryOperator, java.util.function.BinaryOperator, java.util.function.Function, java.util.function.Function, java.util.function.BiFunction) -> java.util.stream.Collectors$1PairBox
+M java.util.stream.Collectors 10 lambda$summarizingDouble$1(java.util.DoubleSummaryStatistics, java.util.DoubleSummaryStatistics) -> java.util.DoubleSummaryStatistics
+M java.util.stream.Collectors 10 lambda$summarizingDouble$0(java.util.function.ToDoubleFunction, java.util.DoubleSummaryStatistics, java.lang.Object) -> void
+M java.util.stream.Collectors 10 lambda$summarizingLong$1(java.util.LongSummaryStatistics, java.util.LongSummaryStatistics) -> java.util.LongSummaryStatistics
+M java.util.stream.Collectors 10 lambda$summarizingLong$0(java.util.function.ToLongFunction, java.util.LongSummaryStatistics, java.lang.Object) -> void
+M java.util.stream.Collectors 10 lambda$summarizingInt$1(java.util.IntSummaryStatistics, java.util.IntSummaryStatistics) -> java.util.IntSummaryStatistics
+M java.util.stream.Collectors 10 lambda$summarizingInt$0(java.util.function.ToIntFunction, java.util.IntSummaryStatistics, java.lang.Object) -> void
+M java.util.stream.Collectors 10 lambda$toConcurrentMap$0(java.util.function.Function, java.util.function.Function, java.util.function.BinaryOperator, java.util.concurrent.ConcurrentMap, java.lang.Object) -> void
+M java.util.stream.Collectors 10 lambda$toMap$0(java.util.function.Function, java.util.function.Function, java.util.function.BinaryOperator, java.util.Map, java.lang.Object) -> void
+M java.util.stream.Collectors 10 lambda$toUnmodifiableMap$1(java.util.HashMap) -> java.util.Map
+M java.util.stream.Collectors 10 lambda$toUnmodifiableMap$0(java.util.Map) -> java.util.Map
+M java.util.stream.Collectors 10 lambda$partitioningBy$3(java.util.stream.Collector, java.util.stream.Collectors$Partition) -> java.util.Map
+M java.util.stream.Collectors 10 lambda$partitioningBy$2(java.util.stream.Collector) -> java.util.stream.Collectors$Partition
+M java.util.stream.Collectors 10 lambda$partitioningBy$1(java.util.function.BinaryOperator, java.util.stream.Collectors$Partition, java.util.stream.Collectors$Partition) -> java.util.stream.Collectors$Partition
+M java.util.stream.Collectors 10 lambda$partitioningBy$0(java.util.function.BiConsumer, java.util.function.Predicate, java.util.stream.Collectors$Partition, java.lang.Object) -> void
+M java.util.stream.Collectors 10 lambda$groupingByConcurrent$4(java.util.function.Function, java.util.concurrent.ConcurrentMap) -> java.util.concurrent.ConcurrentMap
+M java.util.stream.Collectors 10 lambda$groupingByConcurrent$5(java.util.function.Function, java.lang.Object, java.lang.Object) -> java.lang.Object
+M java.util.stream.Collectors 10 lambda$groupingByConcurrent$2(java.util.function.Function, java.util.function.Supplier, java.util.function.BiConsumer, java.util.concurrent.ConcurrentMap, java.lang.Object) -> void
+M java.util.stream.Collectors 10 lambda$groupingByConcurrent$3(java.util.function.Supplier, java.lang.Object) -> java.lang.Object
+M java.util.stream.Collectors 10 lambda$groupingByConcurrent$0(java.util.function.Function, java.util.function.Supplier, java.util.function.BiConsumer, java.util.concurrent.ConcurrentMap, java.lang.Object) -> void
+M java.util.stream.Collectors 10 lambda$groupingByConcurrent$1(java.util.function.Supplier, java.lang.Object) -> java.lang.Object
+M java.util.stream.Collectors 10 lambda$groupingBy$2(java.util.function.Function, java.util.Map) -> java.util.Map
+M java.util.stream.Collectors 10 lambda$groupingBy$3(java.util.function.Function, java.lang.Object, java.lang.Object) -> java.lang.Object
+M java.util.stream.Collectors 10 lambda$groupingBy$0(java.util.function.Function, java.util.function.Supplier, java.util.function.BiConsumer, java.util.Map, java.lang.Object) -> void
+M java.util.stream.Collectors 10 lambda$groupingBy$1(java.util.function.Supplier, java.lang.Object) -> java.lang.Object
+M java.util.stream.Collectors 10 lambda$reducing$8(java.lang.Object[]) -> java.lang.Object
+M java.util.stream.Collectors 10 lambda$reducing$7(java.util.function.BinaryOperator, java.lang.Object[], java.lang.Object[]) -> java.lang.Object[]
+M java.util.stream.Collectors 10 lambda$reducing$6(java.util.function.BinaryOperator, java.util.function.Function, java.lang.Object[], java.lang.Object) -> void
+M java.util.stream.Collectors 10 lambda$reducing$5(java.util.stream.Collectors$1OptionalBox) -> java.util.Optional
+M java.util.stream.Collectors 10 lambda$reducing$4(java.util.stream.Collectors$1OptionalBox, java.util.stream.Collectors$1OptionalBox) -> java.util.stream.Collectors$1OptionalBox
+M java.util.stream.Collectors 10 lambda$reducing$3(java.util.function.BinaryOperator) -> java.util.stream.Collectors$1OptionalBox
+M java.util.stream.Collectors 10 lambda$boxSupplier$0(java.lang.Object) -> java.lang.Object[]
+M java.util.stream.Collectors 10 lambda$reducing$2(java.lang.Object[]) -> java.lang.Object
+M java.util.stream.Collectors 10 lambda$reducing$1(java.util.function.BinaryOperator, java.lang.Object[], java.lang.Object[]) -> java.lang.Object[]
+M java.util.stream.Collectors 10 lambda$reducing$0(java.util.function.BinaryOperator, java.lang.Object[], java.lang.Object) -> void
+M java.util.stream.Collectors 10 lambda$averagingDouble$3(double[]) -> java.lang.Double
+M java.util.stream.Collectors 10 lambda$averagingDouble$2(double[], double[]) -> double[]
+M java.util.stream.Collectors 10 lambda$averagingDouble$1(java.util.function.ToDoubleFunction, double[], java.lang.Object) -> void
+M java.util.stream.Collectors 10 lambda$averagingDouble$0() -> double[]
+M java.util.stream.Collectors 10 lambda$averagingLong$3(long[]) -> java.lang.Double
+M java.util.stream.Collectors 10 lambda$averagingLong$2(long[], long[]) -> long[]
+M java.util.stream.Collectors 10 lambda$averagingLong$1(java.util.function.ToLongFunction, long[], java.lang.Object) -> void
+M java.util.stream.Collectors 10 lambda$averagingLong$0() -> long[]
+M java.util.stream.Collectors 10 lambda$averagingInt$3(long[]) -> java.lang.Double
+M java.util.stream.Collectors 10 lambda$averagingInt$2(long[], long[]) -> long[]
+M java.util.stream.Collectors 10 lambda$averagingInt$1(java.util.function.ToIntFunction, long[], java.lang.Object) -> void
+M java.util.stream.Collectors 10 lambda$averagingInt$0() -> long[]
+M java.util.stream.Collectors 10 lambda$summingDouble$3(double[]) -> java.lang.Double
+M java.util.stream.Collectors 10 lambda$summingDouble$2(double[], double[]) -> double[]
+M java.util.stream.Collectors 10 lambda$summingDouble$1(java.util.function.ToDoubleFunction, double[], java.lang.Object) -> void
+M java.util.stream.Collectors 10 lambda$summingDouble$0() -> double[]
+M java.util.stream.Collectors 10 lambda$summingLong$3(long[]) -> java.lang.Long
+M java.util.stream.Collectors 10 lambda$summingLong$2(long[], long[]) -> long[]
+M java.util.stream.Collectors 10 lambda$summingLong$1(java.util.function.ToLongFunction, long[], java.lang.Object) -> void
+M java.util.stream.Collectors 10 lambda$summingLong$0() -> long[]
+M java.util.stream.Collectors 10 lambda$summingInt$3(int[]) -> java.lang.Integer
+M java.util.stream.Collectors 10 lambda$summingInt$2(int[], int[]) -> int[]
+M java.util.stream.Collectors 10 lambda$summingInt$1(java.util.function.ToIntFunction, int[], java.lang.Object) -> void
+M java.util.stream.Collectors 10 lambda$summingInt$0() -> int[]
+M java.util.stream.Collectors 10 lambda$counting$0(java.lang.Object) -> long
+M java.util.stream.Collectors 10 lambda$filtering$0(java.util.function.Predicate, java.util.function.BiConsumer, java.lang.Object, java.lang.Object) -> void
+M java.util.stream.Collectors 10 lambda$flatMapping$0(java.util.function.Function, java.util.function.BiConsumer, java.lang.Object, java.lang.Object) -> void
+M java.util.stream.Collectors 10 lambda$flatMapping$1(java.util.function.BiConsumer, java.lang.Object, java.lang.Object) -> void
+M java.util.stream.Collectors 10 lambda$mapping$0(java.util.function.BiConsumer, java.util.function.Function, java.lang.Object, java.lang.Object) -> void
+M java.util.stream.Collectors 10 lambda$mapMerger$0(java.util.function.BinaryOperator, java.util.Map, java.util.Map) -> java.util.Map
+M java.util.stream.Collectors 10 lambda$joining$1(java.lang.CharSequence, java.lang.CharSequence, java.lang.CharSequence) -> java.util.StringJoiner
+M java.util.stream.Collectors 10 lambda$joining$0(java.lang.StringBuilder, java.lang.StringBuilder) -> java.lang.StringBuilder
+M java.util.stream.Collectors 10 lambda$toUnmodifiableSet$1(java.util.HashSet) -> java.util.Set
+M java.util.stream.Collectors 10 lambda$toUnmodifiableSet$0(java.util.HashSet, java.util.HashSet) -> java.util.HashSet
+M java.util.stream.Collectors 10 lambda$toSet$0(java.util.HashSet, java.util.HashSet) -> java.util.HashSet
+M java.util.stream.Collectors 10 lambda$toUnmodifiableList$1(java.util.ArrayList) -> java.util.List
+M java.util.stream.Collectors 10 lambda$toUnmodifiableList$0(java.util.ArrayList, java.util.ArrayList) -> java.util.ArrayList
+M java.util.stream.Collectors 10 lambda$toList$0(java.util.ArrayList, java.util.ArrayList) -> java.util.ArrayList
+M java.util.stream.Collectors 10 lambda$toCollection$0(java.util.Collection, java.util.Collection) -> java.util.Collection
+M java.util.stream.Collectors 10 lambda$castingIdentity$0(java.lang.Object) -> java.lang.Object
+M java.util.stream.Collectors 10 lambda$uniqKeysMapAccumulator$0(java.util.function.Function, java.util.function.Function, java.util.Map, java.lang.Object) -> void
+M java.util.stream.Collectors 10 lambda$uniqKeysMapMerger$0(java.util.Map, java.util.Map) -> java.util.Map
+M java.util.stream.Collectors 10 <clinit>() -> void
+C java.util.function.Function<T,R> -> -
+M java.util.function.Function 01 apply(T) -> R
+M java.util.function.Function 00 compose<V>(java.util.function.Function<? super V,? extends T>) -> java.util.function.Function<V,R>
+M java.util.function.Function 00 andThen<V>(java.util.function.Function<? super R,? extends V>) -> java.util.function.Function<T,V>
+M java.util.function.Function 10 identity<T>() -> java.util.function.Function<T,T>
+M java.util.function.Function 10 lambda$identity$0(java.lang.Object) -> java.lang.Object
+M java.util.function.Function 00 lambda$andThen$0(java.util.function.Function, java.lang.Object) -> java.lang.Object
+M java.util.function.Function 00 lambda$compose$0(java.util.function.Function, java.lang.Object) -> java.lang.Object
+C java.util.function.BiFunction<T,U,R> -> -
+M java.util.function.BiFunction 01 apply(T, U) -> R
+M java.util.function.BiFunction 00 andThen<V>(java.util.function.Function<? super R,? extends V>) -> java.util.function.BiFunction<T,U,V>
+M java.util.function.BiFunction 00 lambda$andThen$0(java.util.function.Function, java.lang.Object, java.lang.Object) -> java.lang.Object
+C java.util.function.Predicate<T> -> -
+M java.util.function.Predicate 01 test(T) -> boolean
+M java.util.function.Predicate 00 and(java.util.function.Predicate<? super T>) -> java.util.function.Predicate<T>
+M java.util.function.Predicate 00 negate() -> java.util.function.Predicate<T>
+M java.util.function.Predicate 00 or(java.util.function.Predicate<? super T>) -> java.util.function.Predicate<T>
+M java.util.function.Predicate 10 isEqual<T>(java.lang.Object) -> java.util.function.Predicate<T>
+M java.util.function.Predicate 10 not<T>(java.util.function.Predicate<? super T>) -> java.util.function.Predicate<T>
+M java.util.function.Predicate 10 lambda$isEqual$0(java.lang.Object, java.lang.Object) -> boolean
+M java.util.function.Predicate 00 lambda$or$0(java.util.function.Predicate, java.lang.Object) -> boolean
+M java.util.function.Predicate 00 lambda$negate$0(java.lang.Object) -> boolean
+M java.util.function.Predicate 00 lambda$and$0(java.util.function.Predicate, java.lang.Object) -> boolean
+C java.util.function.Consumer<T> -> -
+M java.util.function.Consumer 01 accept(T) -> void
+M java.util.function.Consumer 00 andThen(java.util.function.Consumer<? super T>) -> java.util.function.Consumer<T>
+M java.util.function.Consumer 00 lambda$andThen$0(java.util.function.Consumer, java.lang.Object) -> void
+C java.util.function.Supplier<T> -> -
+M java.util.function.Supplier 01 get() -> T
+C java.util.function.UnaryOperator<T> -> -
+I java.util.function.UnaryOperator java.util.function.Function<T,T>
+M java.util.function.UnaryOperator 10 identity<T>() -> java.util.function.UnaryOperator<T>
+M java.util.function.UnaryOperator 10 lambda$identity$0(java.lang.Object) -> java.lang.Object
+C java.util.function.BinaryOperator<T> -> -
+I java.util.function.BinaryOperator java.util.function.BiFunction<T,T,T>
+M java.util.function.BinaryOperator 10 minBy<T>(java.util.Comparator<? super T>) -> java.util.function.BinaryOperator<T>
+M java.util.function.BinaryOperator 10 maxBy<T>(java.util.Comparator<? super T>) -> java.util.function.BinaryOperator<T>
+M java.util.function.BinaryOperator 10 lambda$maxBy$0(java.util.Comparator, java.lang.Object, java.lang.Object) -> java.lang.Object
+M java.util.function.BinaryOperator 10 lambda$minBy$0(java.util.Comparator, java.lang.Object, java.lang.Object) -> java.lang.Object
+C java.util.function.ToIntFunction<T> -> -
+M java.util.function.ToIntFunction 01 applyAsInt(T) -> int
+C java.util.function.BiConsumer<T,U> -> -
+M java.util.function.BiConsumer 01 accept(T, U) -> void
+M java.util.function.BiConsumer 00 andThen(java.util.function.BiConsumer<? super T,? super U>) -> java.util.function.BiConsumer<T,U>
+M java.util.function.BiConsumer 00 lambda$andThen$0(java.util.function.BiConsumer, java.lang.Object, java.lang.Object) -> void

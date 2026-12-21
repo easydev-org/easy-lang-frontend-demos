@@ -24,6 +24,8 @@ pub mod erlang;
 pub mod haskell;
 pub mod ownership;
 pub mod typecheck;
+pub mod semantic;
+pub mod jdk_sig;
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;

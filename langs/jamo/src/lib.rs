@@ -41,6 +41,19 @@ const SYN: Syntax = Syntax {
 };
 
 struct Jamo;
+impl Jamo {
+    /// Semantic analysis for LSP/IDE: infer declaration/local/lambda types using the embedded
+    /// JDK generic signature table, returning a JSON document.
+    pub fn analyze(src: &str) -> alloc::string::String {
+        match brace::parse(src, &SYN) {
+            Ok(ast) => {
+                let a = demos_core::semantic::analyze_java_jdk(&ast);
+                demos_core::semantic::analysis_to_json(&a)
+            }
+            Err(e) => alloc::format!("{{\"error\":\"{}\"}}", e),
+        }
+    }
+}
 impl Plugin for Jamo {
     fn check(&self, src: &str) -> Result<(), &'static str> {
         brace::parse(src, &SYN).map(|_| ()).map_err(|_| "jamo: rejected")
@@ -53,3 +66,11 @@ impl Plugin for Jamo {
     fn targets(&self) -> u32 { easy_lang_sdk::TARGET_JVM }
 }
 easy_lang_plugin!(Jamo);
+
+/// Extra wasm export: semantic type analysis JSON (`analyze(src_len) -> out_len` at OUT_BASE).
+#[no_mangle]
+pub extern "C" fn easy_analyze(len: i32) -> i32 {
+    let src = easy_lang_sdk::abi::source(len.max(0) as usize);
+    let json = Jamo::analyze(src);
+    easy_lang_sdk::abi::emit(&json)
+}
