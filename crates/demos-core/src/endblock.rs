@@ -660,6 +660,7 @@ pub fn parse(src: &str, d: &'static Dialect) -> Result<Ast, String> {
         dart_typedefs: alloc::collections::BTreeMap::new(),
         declared_var_types: alloc::collections::BTreeMap::new(),
         iface_method_rets: alloc::collections::BTreeMap::new(),
+        dart_structs: alloc::collections::BTreeMap::new(),
     })
 }
 

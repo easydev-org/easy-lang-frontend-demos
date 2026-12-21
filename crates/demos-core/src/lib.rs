@@ -333,10 +333,13 @@ pub struct Ast {
     pub declared_var_types: BTreeMap<String, String>,
     /// Java interface-name -> (method -> declared return type name) for dynamic dispatch.
     pub iface_method_rets: BTreeMap<String, BTreeMap<String, String>>,
+    /// Dart FFI `Struct`/`Union` layouts: type name -> (is_union, [(field, kind)]).
+    /// Kinds: i8/u8/i16/u16/i32/u32/i64/u64/f32/f64.
+    pub dart_structs: BTreeMap<String, (bool, Vec<(String, String)>)>,
 }
 
 impl Default for Ast {
-    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono, externs: Vec::new(), static_init_classes: Vec::new(), extern_types: Vec::new(), extern_sigs: Vec::new(), host_jvm: false, host_clr: false, host_js: false, kotlin: false, dart: false, enums: Vec::new(), consts: Vec::new(), sealed_classes: Vec::new(), async_funcs: Vec::new(), annotations: Vec::new(), annotation_uses: Vec::new(), struct_field_classes: BTreeMap::new(), dart_typedefs: BTreeMap::new(), declared_var_types: BTreeMap::new(), iface_method_rets: BTreeMap::new() } }
+    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono, externs: Vec::new(), static_init_classes: Vec::new(), extern_types: Vec::new(), extern_sigs: Vec::new(), host_jvm: false, host_clr: false, host_js: false, kotlin: false, dart: false, enums: Vec::new(), consts: Vec::new(), sealed_classes: Vec::new(), async_funcs: Vec::new(), annotations: Vec::new(), annotation_uses: Vec::new(), struct_field_classes: BTreeMap::new(), dart_typedefs: BTreeMap::new(), declared_var_types: BTreeMap::new(), iface_method_rets: BTreeMap::new(), dart_structs: BTreeMap::new() } }
 }
 
 impl Ast {
@@ -493,6 +496,10 @@ struct Emitter {
     iface_method_rets: BTreeMap<String, BTreeMap<String, String>>,
     /// Java interface-name -> (method -> parameter count).
     iface_method_arities: BTreeMap<String, BTreeMap<String, usize>>,
+    /// Dart FFI Struct/Union layouts (type -> (is_union, [(field, kind)])).
+    dart_structs: BTreeMap<String, (bool, Vec<(String, String)>)>,
+    /// Dart FFI pointer variables typed by `cast<StructName>()`: variable -> struct name.
+    ffi_struct_vars: core::cell::RefCell<BTreeMap<String, String>>,
     /// Dart FFI function variables: variable -> "ptr"/"void"/"f64"/"i64" return class.
     ffi_fn_ret: core::cell::RefCell<BTreeMap<String, String>>,
     /// Dart FFI pointer values derived from `.asTypedList(n)` (byte view).
@@ -601,6 +608,8 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         var_type_names: ast.declared_var_types.clone(),
         iface_method_rets: ast.iface_method_rets.clone(),
         iface_method_arities: BTreeMap::new(),
+        dart_structs: ast.dart_structs.clone(),
+        ffi_struct_vars: core::cell::RefCell::new(BTreeMap::new()),
         ffi_fn_ret: core::cell::RefCell::new(BTreeMap::new()),
         ffi_typed_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         kotlin_lazy_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
@@ -3493,6 +3502,64 @@ fn dart_bigint_expr(em: &Emitter, e: &Expr) -> bool {
     }
 }
 
+/// Dart FFI struct/union layout: `(is_union, [(field, kind, offset)], total_size)`.
+fn dart_struct_layout(em: &Emitter, cls: &str) -> Option<(bool, Vec<(String, String, usize)>, usize)> {
+    let (is_union, fields) = em.dart_structs.get(cls)?;
+    let size_align = |kind: &str| -> (usize, usize) {
+        match kind {
+            "i8" | "u8" => (1, 1), "i16" | "u16" => (2, 2), "i32" | "u32" | "f32" => (4, 4),
+            "i64" | "u64" | "f64" => (8, 8), _ => (8, 8),
+        }
+    };
+    let mut out: Vec<(String, String, usize)> = Vec::new();
+    let mut max_align = 1usize;
+    if *is_union {
+        let mut max_size = 0usize;
+        for (n, k) in fields {
+            let (sz, al) = size_align(k);
+            max_align = max_align.max(al);
+            max_size = max_size.max(sz);
+            out.push((n.clone(), k.clone(), 0));
+        }
+        let total = ((max_size + max_align - 1) / max_align) * max_align;
+        Some((true, out, total))
+    } else {
+        let mut off = 0usize;
+        for (n, k) in fields {
+            let (sz, al) = size_align(k);
+            max_align = max_align.max(al);
+            off = ((off + al - 1) / al) * al;
+            out.push((n.clone(), k.clone(), off));
+            off += sz;
+        }
+        let total = ((off + max_align - 1) / max_align) * max_align;
+        Some((false, out, total))
+    }
+}
+
+/// Is `e` the `.ref` view of a typed FFI struct pointer? Returns `(ptr_expr, struct_name)`.
+fn dart_ffi_ref<'a>(e: &'a Expr, em: &Emitter) -> Option<(&'a Expr, String)> {
+    if let Expr::Field(inner, f) = e {
+        if f == "ref" {
+            let sn = match &**inner {
+                Expr::Var(v) => em.ffi_struct_vars.borrow().get(v).cloned(),
+                Expr::Call(n, a) if n == "__dart_ffi_cast" && a.len() >= 2 => match &a[1] { Expr::Str(t) => Some(t.clone()), _ => None },
+                _ => None,
+            };
+            if let Some(sn) = sn {
+                if em.dart_structs.contains_key(&sn) {
+                    return Some((inner, sn));
+                }
+            }
+        }
+    }
+    None
+}
+fn dart_ffi_field_offset(em: &Emitter, sn: &str, fname: &str) -> Option<(String, usize)> {
+    let (_u, fields, _sz) = dart_struct_layout(em, sn)?;
+    fields.into_iter().find(|(n, _, _)| n == fname).map(|(_, k, o)| (k, o))
+}
+
 /// Record the static Dart type of a variable (generic args / primitive type) for reified
 /// runtime checks and `runtimeType`.
 fn record_dart_type(em: &Emitter, var: &str, rhs: &Expr) {
@@ -3532,9 +3599,26 @@ fn record_dart_type(em: &Emitter, var: &str, rhs: &Expr) {
             }
         }
     }
+    // Dart FFI `p.cast<T>()` (parsed as `__dart_ffi_cast(p, "T")`): a struct pointer or plain ptr.
+    if let Expr::Call(n, a) = rhs {
+        if n == "__dart_ffi_cast" && a.len() >= 2 {
+            let ty = if let Expr::Str(t) = &a[1] { t.clone() } else { String::new() };
+            em.dart_obj_vars.borrow_mut().insert(String::from(var), String::from("FfiPtr"));
+            if em.dart_structs.contains_key(&ty) {
+                em.ffi_struct_vars.borrow_mut().insert(String::from(var), ty);
+            } else {
+                em.ffi_struct_vars.borrow_mut().remove(var);
+            }
+            return;
+        }
+    }
     // Pointer-derived values: `p.cast<T>()` keeps the pointer, `p.asTypedList(n)` is a typed view.
     if let Expr::Method(r, m, _) = rhs {
-        let base_ptr = if let Expr::Var(v) = &**r { em.dart_obj_vars.borrow().get(v).map(|c| c == "FfiPtr").unwrap_or(false) } else { false };
+        let base_ptr = match &**r {
+            Expr::Var(v) => em.dart_obj_vars.borrow().get(v).map(|c| c == "FfiPtr").unwrap_or(false),
+            Expr::Call(n, _) if em.dart && n == "__dart_ffi_cast" => true,
+            _ => false,
+        };
         if base_ptr {
             if m == "cast" {
                 em.dart_obj_vars.borrow_mut().insert(String::from(var), String::from("FfiPtr"));
@@ -7711,6 +7795,24 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
             if let Expr::Var(n) = a { b.define(n, updated); }
         }
         Stmt::FieldAssign(a, fname, v) => {
+            if em.dart {
+                if let Some((ptr_e, sn)) = dart_ffi_ref(&*a, em) {
+                    if let Some((kind, off)) = dart_ffi_field_offset(em, &sn, fname) {
+                        let ptr = emit_expr(em, b, ptr_e)?;
+                        let ov = b.const_i64(off as i64);
+                        let val = emit_expr(em, b, v)?;
+                        let w = match kind.as_str() { "f32" => 4i64, "f64" => 8, "i8" | "u8" => 1, "i16" | "u16" => 2, "i32" | "u32" => 4, _ => 8 };
+                        let wv = b.const_i64(w);
+                        if kind.starts_with('f') {
+                            let fv = if matches!(b.ty_of(val), Ty::F64) { val } else { b.builtin(easy_lang_ir::B::ToDouble, &[val], Ty::F64) };
+                            let _ = b.builtin(easy_lang_ir::B::IoMemWriteF, &[ptr, ov, fv, wv], Ty::Unit);
+                        } else {
+                            let _ = b.builtin(easy_lang_ir::B::IoMemWriteN, &[ptr, ov, val, wv], Ty::Unit);
+                        }
+                        return Ok(());
+                    }
+                }
+            }
             if em.dart && fname == "statusCode" && recv_cls_of(em, a).as_deref() == Some("HttpResponse") {
                 let rv = emit_expr(em, b, a)?;
                 let vv = emit_expr(em, b, v)?;
@@ -10995,6 +11097,7 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
     }
     let recv_cls: Option<String> = match recv {
         Expr::Var(v) => em.dart_obj_vars.borrow().get(v).cloned().or_else(|| recv_cls_of(em, recv)),
+        Expr::Call(n, _) if em.dart && n == "__dart_ffi_cast" => Some(String::from("FfiPtr")),
         Expr::Call(n, _) if n.starts_with("__new_") => Some(n["__new_".len()..].split('<').next().unwrap_or("").to_string()),
         Expr::Call(n, _) if n == "Completer" || n == "StreamController" || n == "Random" || n == "StringBuffer" || n == "RegExp" || n == "Uri.parse" || n == "DateTime.utc" || n == "Duration" || n == "File" || n == "Directory" || n == "Directory.systemTemp" || n == "Directory.systemTemp.createTempSync" || n == "Directory.systemTemp.createTemp" || n == "LineSplitter" || n == "JsonEncoder" || n == "JsonDecoder" => {
             Some(match n.as_str() {
@@ -11867,6 +11970,29 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     }
                     _ => {}
                 }
+            }
+            // Dart FFI `sizeOf<T>()` / `alignmentOf<T>()`.
+            if em.dart && (name == "__dart_sizeOf" || name == "__dart_alignmentOf") && args.len() == 1 {
+                if let Expr::Str(t) = &args[0] {
+                    if let Some((_u, fields, total)) = dart_struct_layout(em, t) {
+                        let mut max_align = 1usize;
+                        for (_, k, _) in &fields {
+                            let al = match k.as_str() { "i8" | "u8" => 1, "i16" | "u16" => 2, "i32" | "u32" | "f32" => 4, _ => 8 };
+                            max_align = max_align.max(al);
+                        }
+                        let v = if name == "__dart_sizeOf" { total as i64 } else { max_align as i64 };
+                        return Ok(b.const_i64(v));
+                    }
+                }
+                return Ok(b.const_i64(0));
+            }
+            // Dart FFI `p.cast<T>()` — identity on the pointer word (type recorded in record_dart_type).
+            // A cast target that is `Uint8`/`Int8`/`Void` keeps the pointer class for `.asTypedList`
+            // on the cast expression itself.
+            if em.dart && name == "__dart_ffi_cast" && args.len() >= 2 {
+                let pv = emit_expr(em, b, &args[0])?;
+                let _ = args;
+                return Ok(pv);
             }
             // Dart truncating integer division `a ~/ b`.
             if name == "__dart_int_div" && args.len() == 2 {
@@ -16097,6 +16223,37 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
         }
         Expr::Field(a, fname) => {
+            // Dart FFI struct pointer `.ref` view (identity on the pointer word).
+            if em.dart && fname == "ref" {
+                if let Expr::Var(v) = &**a {
+                    if em.ffi_struct_vars.borrow().contains_key(v) {
+                        return emit_expr(em, b, a);
+                    }
+                }
+            }
+            // Dart FFI struct field read: `p.ref.x` -> native memory load at the field offset.
+            if em.dart {
+                if let Some((ptr_e, sn)) = dart_ffi_ref(&**a, em) {
+                    if let Some((kind, off)) = dart_ffi_field_offset(em, &sn, fname) {
+                        let ptr = emit_expr(em, b, ptr_e)?;
+                        let ov = b.const_i64(off as i64);
+                        let ty = if kind.starts_with('f') { Ty::F64 } else { Ty::I64 };
+                        let w = match kind.as_str() { "f32" => 4i64, "f64" => 8, "i8" | "u8" => 1, "i16" | "u16" => 2, "i32" | "u32" => 4, _ => 8 };
+                        let wv = b.const_i64(w);
+                        if kind.starts_with('f') {
+                            return Ok(b.builtin(easy_lang_ir::B::IoMemReadF, &[ptr, ov, wv], Ty::F64));
+                        }
+                        let v = b.builtin(easy_lang_ir::B::IoMemReadN, &[ptr, ov, wv], Ty::I64);
+                        if kind == "u8" || kind == "u16" || kind == "u32" {
+                            // unsign-extend (IoMemReadN sign-extends narrow widths)
+                            let bits = match kind.as_str() { "u8" => 8u32, "u16" => 16, _ => 32 };
+                            let mask = b.const_i64(if bits == 32 { 0xffff_ffff } else { (1i64 << bits) - 1 });
+                            return Ok(b.bin(BinOp::BitAnd, v, mask));
+                        }
+                        return Ok(v);
+                    }
+                }
+            }
             // Dart `Platform.operatingSystem` / `Platform.isLinux` etc. and `Directory.systemTemp`
             // (property-style dart:io access without parentheses).
             if em.dart {

@@ -366,7 +366,7 @@ fn tokenize_with(src: &str, interp: bool) -> Result<Vec<Tk>, String> {
 /// Parse `src` with the given surface `Syntax` into a `demos_core::Ast`.
 pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
     let toks = tokenize_with(src, syn.kotlin || syn.dart)?;
-    let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false, no_brace_lit: false, cur_fields: Vec::new(), cur_locals: Vec::new(), enums: Vec::new(), cur_class: String::new(), static_fields: Vec::new(), const_names: Vec::new(), cur_defaults: Vec::new(), mixins: alloc::collections::BTreeMap::new(), pending_mixins: Vec::new(), fn_names: alloc::collections::BTreeSet::new(), proto_methods: Vec::new(), pending_structs: Vec::new(), sealed_names: Vec::new(), sealed_whens: Vec::new(), declared_var_types: alloc::collections::BTreeMap::new(), async_names: Vec::new(), dart_typedefs: alloc::collections::BTreeMap::new(), class_tparams: alloc::collections::BTreeMap::new(), cur_tparams: Vec::new(), ann_decls: Vec::new(), ann_uses: Vec::new(), pending_anns: Vec::new() };
+    let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false, no_brace_lit: false, cur_fields: Vec::new(), cur_locals: Vec::new(), enums: Vec::new(), cur_class: String::new(), static_fields: Vec::new(), const_names: Vec::new(), cur_defaults: Vec::new(), mixins: alloc::collections::BTreeMap::new(), pending_mixins: Vec::new(), fn_names: alloc::collections::BTreeSet::new(), proto_methods: Vec::new(), pending_structs: Vec::new(), sealed_names: Vec::new(), sealed_whens: Vec::new(), declared_var_types: alloc::collections::BTreeMap::new(), async_names: Vec::new(), dart_typedefs: alloc::collections::BTreeMap::new(), class_tparams: alloc::collections::BTreeMap::new(), cur_tparams: Vec::new(), ann_decls: Vec::new(), ann_uses: Vec::new(), pending_anns: Vec::new(), dart_struct_current: None, dart_struct_union: false, dart_struct_fields: Vec::new(), dart_structs: alloc::collections::BTreeMap::new() };
     let mut ast = Ast::new().with_memory(syn.memory).with_types(syn.types).with_generics(syn.generics);
     ast.host_jvm = syn.host_jvm;
     ast.host_clr = syn.host_clr;
@@ -733,6 +733,7 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
     }
     ast.enums = p.enums.clone();
     ast.declared_var_types = p.declared_var_types.clone();
+    ast.dart_structs = p.dart_structs.clone();
     ast.sealed_classes = p.sealed_names.clone();
     ast.async_funcs = p.async_names.clone();
     ast.dart_typedefs = p.dart_typedefs.clone();
@@ -817,7 +818,7 @@ fn expr_path(e: &Expr) -> alloc::string::String {
     }
 }
 
-struct P { t: Vec<Tk>, i: usize, syn: Syntax, in_method: bool, no_brace_lit: bool, cur_fields: Vec<String>, cur_locals: Vec<String>, enums: Vec<(String, Vec<String>)>, cur_class: String, static_fields: Vec<(String, String)>, const_names: Vec<String>, cur_defaults: Vec<Option<Expr>>, mixins: alloc::collections::BTreeMap<String, Vec<Func>>, pending_mixins: Vec<Func>, fn_names: alloc::collections::BTreeSet<String>, proto_methods: Vec<(String, String, Expr)>, pending_structs: Vec<StructDecl>, sealed_names: Vec<String>, sealed_whens: Vec<(String, Vec<String>)>, declared_var_types: alloc::collections::BTreeMap<String, String>, async_names: Vec<String>, dart_typedefs: alloc::collections::BTreeMap<String, (String, Vec<String>)>, class_tparams: alloc::collections::BTreeMap<String, Vec<String>>, cur_tparams: Vec<String>, ann_decls: Vec<crate::AnnDecl>, ann_uses: Vec<crate::AnnUse>, pending_anns: Vec<(String, Vec<(String, crate::AnnValue)>)> }
+struct P { t: Vec<Tk>, i: usize, syn: Syntax, in_method: bool, no_brace_lit: bool, cur_fields: Vec<String>, cur_locals: Vec<String>, enums: Vec<(String, Vec<String>)>, cur_class: String, static_fields: Vec<(String, String)>, const_names: Vec<String>, cur_defaults: Vec<Option<Expr>>, mixins: alloc::collections::BTreeMap<String, Vec<Func>>, pending_mixins: Vec<Func>, fn_names: alloc::collections::BTreeSet<String>, proto_methods: Vec<(String, String, Expr)>, pending_structs: Vec<StructDecl>, sealed_names: Vec<String>, sealed_whens: Vec<(String, Vec<String>)>, declared_var_types: alloc::collections::BTreeMap<String, String>, async_names: Vec<String>, dart_typedefs: alloc::collections::BTreeMap<String, (String, Vec<String>)>, class_tparams: alloc::collections::BTreeMap<String, Vec<String>>, cur_tparams: Vec<String>, ann_decls: Vec<crate::AnnDecl>, ann_uses: Vec<crate::AnnUse>, pending_anns: Vec<(String, Vec<(String, crate::AnnValue)>)>, dart_struct_current: Option<String>, dart_struct_union: bool, dart_struct_fields: Vec<(String, String)>, dart_structs: alloc::collections::BTreeMap<String, (bool, Vec<(String, String)>)> }
 
 impl P {
     /// Parse a sequence of `@Name` / `@Name(args...)` annotations at the current position
@@ -1517,9 +1518,14 @@ impl P {
         //   `extends A implements I1, I2` (Java/TS), `: A(), I1, I2` (Kotlin), `(A)` (Python/C++).
         let mut base: Option<String> = None;
         let mut ifaces: Vec<String> = Vec::new();
+        let mut dart_struct_base: Option<bool> = None;
         if self.at_kw("extends") {
             self.i += 1;
-            base = Some(self.ident()?);
+            let bname = self.ident()?;
+            if self.syn.dart && (bname == "Struct" || bname == "Union") {
+                dart_struct_base = Some(bname == "Union");
+            }
+            base = Some(bname);
             if self.at_op("(") { self.i += 1; if !self.at_op(")") { let _ = self.expr()?; } self.eat_op(")")?; }
         } else if self.at_kw("implements") {
             // No superclass, only interfaces.
@@ -1542,6 +1548,13 @@ impl P {
             return Ok(StructDecl { name, tparams, base, ifaces, fields: Vec::new(), methods: Vec::new() });
         }
         self.eat_op("{")?;
+        let prev_dsc = self.dart_struct_current.clone();
+        let prev_dsu = self.dart_struct_union;
+        let prev_dsf = core::mem::take(&mut self.dart_struct_fields);
+        if let Some(is_union) = dart_struct_base {
+            self.dart_struct_current = Some(name.clone());
+            self.dart_struct_union = is_union;
+        }
         let mut fields = Vec::new();
         let mut field_inits: Vec<(String, Expr)> = Vec::new();
         let mut methods = Vec::new();
@@ -1573,6 +1586,32 @@ impl P {
             }
             if self.at_op(";") { self.i += 1; continue; }
             if self.at_op("}") { break; }
+            // Dart FFI Struct/Union field: `@Int32() external int x;` (the annotation was already
+            // consumed into `member_anns` above).
+            if self.dart_struct_current.is_some() && self.at_kw("external") {
+                self.i += 1;
+                // type name (possibly `int` / `double` / `Pointer<...>`)
+                let tyn = self.ident().unwrap_or_default();
+                if self.at_op("<") {
+                    let mut depth = 0i32;
+                    while !matches!(self.peek(), Tk::Eof) {
+                        if self.at_op("<") { depth += 1; } else if self.at_op(">") { depth -= 1; if depth == 0 { self.i += 1; break; } }
+                        self.i += 1;
+                    }
+                }
+                // field name: may be a keyword token (`external int big;` parsed `big` as ident)
+                let fname = self.ident().unwrap_or_default();
+                if self.at_op(";") { self.i += 1; }
+                let kind = member_anns.iter().map(|(an, _)| match an.as_str() {
+                    "Int8" => "i8", "Uint8" => "u8", "Int16" => "i16", "Uint16" => "u16",
+                    "Int32" => "i32", "Uint32" => "u32", "Int64" => "i64", "Uint64" => "u64",
+                    "Float" => "f32", "Double" => "f64",
+                    _ => if tyn == "double" { "f64" } else { "i64" },
+                }).next().unwrap_or(if tyn == "double" { "f64" } else { "i64" }).to_string();
+                self.dart_struct_fields.push((fname.clone(), kind.clone()));
+                fields.push((fname.clone(), if kind.starts_with('f') { Ty::F64 } else { Ty::I64 }));
+                continue;
+            }
             // JS/TS class method `name(params) { ... }` (no `function` keyword; not Dart `P(this.x);`).
             if self.syn.memory == MemoryModel::Dynamic && !self.syn.dart && matches!(self.peek(), Tk::Id(_)) && matches!(self.peek_n(1), Tk::Op("(")) {
                 let mname = self.ident()?;
@@ -2015,6 +2054,16 @@ impl P {
         }
         // Generic field types (`T v;`): a field declared with a type parameter is a value slot.
         self.cur_class = prev_class;
+        if let Some(_) = dart_struct_base {
+            let layout = core::mem::take(&mut self.dart_struct_fields);
+            self.dart_structs.insert(name.clone(), (self.dart_struct_union, layout));
+            // FFI struct fields are accessed only through `.ref`; do not emit them as normal
+            // object fields (their memory lives in native buffers).
+            fields.retain(|(n, _)| n == "__native_ptr");
+            self.dart_struct_fields = prev_dsf;
+        }
+        self.dart_struct_current = prev_dsc;
+        self.dart_struct_union = prev_dsu;
         for f in self.pending_mixins.drain(..) {
             if !methods.iter().any(|x| x.name == f.name) { methods.push(f); }
         }
@@ -4004,6 +4053,24 @@ impl P {
                         j += 1;
                     }
                     if depth == 0 && matches!(self.t.get(j), Some(Tk::Op(o)) if *o == "(") {
+                        if f == "cast" {
+                            // Dart FFI `p.cast<T>()`: keep the target type name for the emitter.
+                            let mut targ = String::new();
+                            for k in (self.i + 1)..(j - 1) {
+                                match &self.t[k] {
+                                    Tk::Id(w) => targ.push_str(w),
+                                    Tk::Op(o) => targ.push_str(o),
+                                    _ => {}
+                                }
+                            }
+                            self.i = j;
+                            self.eat_op("(")?;
+                            let args = self.parse_call_args()?;
+                            let mut all = alloc::vec![e, Expr::Str(targ)];
+                            all.extend(args);
+                            e = Expr::Call(String::from("__dart_ffi_cast"), all);
+                            continue;
+                        }
                         if f == "lookupFunction" {
                             let mut targs: Vec<String> = Vec::new();
                             let mut cur = String::new();
@@ -4529,12 +4596,21 @@ impl P {
                 if self.at_op("<") {
                     let save = self.i;
                     let mut depth = 0i32;
+                    let mut targ = String::new();
                     while !matches!(self.peek(), Tk::Eof) {
                         if self.at_op("<") { depth += 1; }
                         else if self.at_op(">") { depth -= 1; if depth == 0 { self.i += 1; break; } }
+                        else if depth == 1 {
+                            if let Tk::Id(x) = self.peek().clone() { targ.push_str(&x); }
+                        }
                         self.i += 1;
                     }
                     if self.at_op("(") && self.at_op_after_parens() {
+                        // Dart FFI `sizeOf<T>()` / `alignmentOf<T>()`: capture the type argument.
+                        if self.syn.dart && matches!(w.as_str(), "sizeOf" | "alignmentOf") {
+                            self.eat_op("(")?; self.eat_op(")")?;
+                            return Ok(Expr::Call(alloc::format!("__dart_{}", w), alloc::vec![Expr::Str(targ)]));
+                        }
                         self.i += 1; // '('
                         self.i += 1; // ')'
                         // `Ty<...>()` — empty generic construction
