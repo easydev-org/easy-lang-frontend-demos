@@ -10,7 +10,8 @@
 //! seeded `Random` matching the Dart VM PRNG), `dart:convert` (`jsonEncode`/`jsonDecode`,
 //! `utf8.encode`/`decode`, `base64.encode`/`decode`), `dart:collection` (`Queue`, `HashSet`,
 //! `List.unmodifiable`), `Duration`, `DateTime.utc`, `StringBuffer`, `Uri.parse`, `RegExp`, and
-//! `dart:async` (`Timer`, `StreamController`, `Completer`), `dart:io` (`File`/`Directory`
+//! `dart:async` (`Timer`, `StreamController`, `Completer`), `BigInt` arbitrary-precision integers
+//! (`BigInt.parse`/`from`, arithmetic, `toRadixString`, `pow`/`gcd`, comparisons), `dart:io` (`File`/`Directory`
 //! read/write/append/copy/delete/list via real host filesystem intrinsics, `Platform`), and the
 //! advanced `dart:convert` codecs (`base64Url`, `ascii`, `LineSplitter`, `JsonEncoder.withIndent`,
 //! JSON `null`) plus a backtracking `RegExp` engine (capture/named groups, lookaround,

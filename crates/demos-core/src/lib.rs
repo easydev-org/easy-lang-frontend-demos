@@ -245,7 +245,7 @@ fn is_lib_class(n: &str) -> bool {
         | "Integer" | "Long" | "Int32" | "Console" | "Double" | "Float" | "Short" | "Byte" | "System"
         | "int" | "long" | "double" | "float" | "bool" | "string" | "char" | "decimal"
         | "JSON" | "Object" | "Array" | "Number" | "Date" | "RegExp" | "Promise" | "Task" | "Thread"
-        | "Locale" | "Currency")
+        | "Locale" | "Currency" | "BigInt")
 }
 
 /// A constant value of an annotation member (`@Info("hi")`, `@Info(n = 3)`): literal form only
@@ -1917,7 +1917,7 @@ fn collect_used_expr(e: &Expr, used: &mut alloc::collections::BTreeSet<String>) 
 /// and must never be captured as lambda free variables.
 fn is_global_name(n: &str) -> bool {
     matches!(n, "Dispatchers" | "CoroutineStart" | "CoroutineName" | "coroutineContext" | "Thread" | "System" | "Math" | "String" | "Integer" | "Long" | "Object" | "AtomicInteger" | "AtomicBoolean" | "AtomicReference" | "AtomicLong" | "CoroutineStart"
-        | "utf8" | "base64" | "base64Url" | "ascii" | "json" | "HttpClient" | "HttpServer" | "InternetAddress" | "Platform" | "Directory" | "File" | "Process" | "RegExp" | "Uri" | "DateTime" | "Duration" | "Timer" | "Completer" | "StreamController" | "JsonEncoder" | "LineSplitter" | "DynamicLibrary" | "Isolate" | "ReceivePort" | "SendPort")
+        | "utf8" | "base64" | "base64Url" | "ascii" | "json" | "HttpClient" | "HttpServer" | "InternetAddress" | "Platform" | "Directory" | "File" | "Process" | "RegExp" | "Uri" | "DateTime" | "Duration" | "Timer" | "Completer" | "StreamController" | "JsonEncoder" | "LineSplitter" | "DynamicLibrary" | "Isolate" | "ReceivePort" | "SendPort" | "BigInt")
 }
 
 fn collect_used_expr_scoped(e: &Expr, used: &mut alloc::collections::BTreeSet<String>, enclosing: &alloc::collections::BTreeSet<String>) {
@@ -3215,6 +3215,34 @@ fn emit_user_method(
 
 /// Track the concrete class of a variable bound to a `new X` / `X(...)` construction, so later
 /// `v.m()` calls dispatch on the real class.
+/// Does `e` denote a Dart `BigInt` expression (variable holding one, constructor call, or an
+/// arithmetic/comparison result of BigInt operands)?
+fn dart_bigint_expr(em: &Emitter, e: &Expr) -> bool {
+    if !em.dart { return false; }
+    match e {
+        Expr::Var(v) => em.dart_obj_vars.borrow().get(v).map(|c| c == "BigInt").unwrap_or(false),
+        Expr::Field(r, f) => matches!(&**r, Expr::Var(v) if v == "BigInt") && matches!(f.as_str(), "zero" | "one" | "two"),
+        Expr::Method(r, m, _) => {
+            if let Expr::Var(v) = &**r {
+                if v == "BigInt" && matches!(m.as_str(), "parse" | "from" | "zero" | "one" | "two") { return true; }
+            }
+            if matches!(m.as_str(), "abs" | "negate" | "gcd" | "pow" | "remainder") {
+                return dart_bigint_expr(em, r);
+            }
+            false
+        }
+        Expr::Bin(op, a, b) => {
+            matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod)
+                && (dart_bigint_expr(em, a) || dart_bigint_expr(em, b))
+        }
+        Expr::Call(n, a) if n == "__dart_int_div" && a.len() == 2 => {
+            dart_bigint_expr(em, &a[0]) || dart_bigint_expr(em, &a[1])
+        }
+        Expr::Neg(x) => dart_bigint_expr(em, x),
+        _ => false,
+    }
+}
+
 /// Record the static Dart type of a variable (generic args / primitive type) for reified
 /// runtime checks and `runtimeType`.
 fn record_dart_type(em: &Emitter, var: &str, rhs: &Expr) {
@@ -3268,6 +3296,11 @@ fn record_dart_type(em: &Emitter, var: &str, rhs: &Expr) {
                 return;
             }
         }
+    }
+    if dart_bigint_expr(em, rhs) {
+        em.dart_obj_vars.borrow_mut().insert(String::from(var), String::from("BigInt"));
+        em.var_prim.borrow_mut().insert(String::from(var), String::from("BigInt"));
+        return;
     }
     let lib_cls = match rhs {
         Expr::Call(n, _) => match n.as_str() {
@@ -3335,24 +3368,34 @@ fn recv_cls_of(em: &Emitter, e: &Expr) -> Option<String> {
         Expr::Var(v) => em.dart_obj_vars.borrow().get(v).cloned(),
         Expr::Call(n, _) if n == "HttpClient" => Some(String::from("HttpClient")),
         Expr::Call(n, _) if n == "HttpServer.bind" => Some(String::from("HttpServer")),
-        Expr::Method(r, m, _) => match m.as_str() {
-            "getUrl" | "postUrl" | "openUrl" | "open" | "get" | "post" => Some(String::from("HttpClientRequest")),
-            "close" => {
-                // `req.close()` is a response when the receiver is an HttpClientRequest.
-                match recv_cls_of(em, r).as_deref() {
-                    Some("HttpClientRequest") => Some(String::from("HttpClientResponse")),
-                    _ => None,
-                }
+        Expr::Method(r, m, _) => {
+            if let Expr::Var(v) = &**r {
+                if v == "BigInt" && matches!(m.as_str(), "parse" | "from") { return Some(String::from("BigInt")); }
             }
-            "listen" => recv_cls_of(em, r),
-            "transform" => Some(String::from("HttpClientResponse")),
-            _ => None,
-        },
+            if matches!(m.as_str(), "abs" | "negate" | "gcd" | "pow" | "remainder") && dart_bigint_expr(em, r) {
+                return Some(String::from("BigInt"));
+            }
+            match m.as_str() {
+                "getUrl" | "postUrl" | "openUrl" | "open" | "get" | "post" => Some(String::from("HttpClientRequest")),
+                "close" => {
+                    // `req.close()` is a response when the receiver is an HttpClientRequest.
+                    match recv_cls_of(em, r).as_deref() {
+                        Some("HttpClientRequest") => Some(String::from("HttpClientResponse")),
+                        _ => None,
+                    }
+                }
+                "listen" => recv_cls_of(em, r),
+                "transform" => Some(String::from("HttpClientResponse")),
+                _ => None,
+            }
+        }
         Expr::Field(r, f) => match f.as_str() {
             "response" => Some(String::from("HttpResponse")),
             "uri" => Some(String::from("Uri")),
             _ => recv_cls_of(em, r),
         },
+        Expr::Bin(..) | Expr::Neg(_) => if dart_bigint_expr(em, e) { Some(String::from("BigInt")) } else { None },
+        Expr::Call(n, _) if n == "__dart_int_div" => if dart_bigint_expr(em, e) { Some(String::from("BigInt")) } else { None },
         _ => None,
     }
 }
@@ -10038,6 +10081,26 @@ fn dart_json_literal(e: &Expr) -> Option<String> {
 /// Returns None when the call is not a Dart library call.
 fn emit_dart_call(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Expr]) -> Result<Option<u32>, String> {
     use easy_lang_ir::{B, BinOp as BO, CollOp};
+    // ---- BigInt (arbitrary precision) ----
+    if name == "BigInt.parse" && (args.len() == 1 || args.len() == 2) {
+        let sv = emit_expr(em, b, &args[0])?;
+        let radix = match args.get(1) {
+            Some(Expr::Call(n2, a2)) if n2 == "__named" && a2.len() == 2 => {
+                if let Expr::Str(k) = &a2[0] { if k == "radix" { emit_expr(em, b, &a2[1])? } else { b.const_i64(10) } } else { b.const_i64(10) }
+            }
+            Some(e) => emit_expr(em, b, e)?,
+            None => b.const_i64(10),
+        };
+        return Ok(Some(b.builtin(easy_lang_ir::B::IoBigIntFrom, &[sv, radix], Ty::I64)));
+    }
+    if name == "BigInt.from" && args.len() == 1 {
+        let v = emit_expr(em, b, &args[0])?;
+        return Ok(Some(b.builtin(easy_lang_ir::B::IoBigIntFrom, &[v], Ty::I64)));
+    }
+    if matches!(name, "BigInt.zero" | "BigInt.one" | "BigInt.two") && args.is_empty() {
+        let v = b.const_i64(if name == "BigInt.zero" { 0 } else if name == "BigInt.one" { 1 } else { 2 });
+        return Ok(Some(b.builtin(easy_lang_ir::B::IoBigIntFrom, &[v], Ty::I64)));
+    }
     // ---- dart:math ----
     if name == "pi" && args.is_empty() {
         return Ok(Some(b.const_f64(3.141592653589793)));
@@ -10614,6 +10677,43 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
         None => return Ok(None),
     };
     match cls.as_str() {
+        "BigInt" => {
+            let rv = emit_expr(em, b, recv)?;
+            match mname {
+                "toString" if margs.is_empty() => {
+                    let c = b.const_i64(10);
+                    return Ok(Some(b.builtin(easy_lang_ir::B::IoBigIntToStr, &[rv, c], Ty::Str)));
+                }
+                "toRadixString" if margs.len() == 1 => {
+                    let r = emit_expr(em, b, &margs[0])?;
+                    return Ok(Some(b.builtin(easy_lang_ir::B::IoBigIntToStr, &[rv, r], Ty::Str)));
+                }
+                "abs" if margs.is_empty() => { let c = b.const_i64(1); return Ok(Some(b.builtin(easy_lang_ir::B::IoBigIntUnary, &[rv, c], Ty::I64))); }
+                "negate" if margs.is_empty() => { let c = b.const_i64(0); return Ok(Some(b.builtin(easy_lang_ir::B::IoBigIntUnary, &[rv, c], Ty::I64))); }
+                "toInt" if margs.is_empty() => { let c = b.const_i64(2); return Ok(Some(b.builtin(easy_lang_ir::B::IoBigIntUnary, &[rv, c], Ty::I64))); }
+                "toDouble" if margs.is_empty() => { let c = b.const_i64(6); return Ok(Some(b.builtin(easy_lang_ir::B::IoBigIntUnary, &[rv, c], Ty::F64))); }
+                "compareTo" if margs.len() == 1 => {
+                    let o = emit_expr(em, b, &margs[0])?;
+                    return Ok(Some(b.builtin(easy_lang_ir::B::IoBigIntCmp, &[rv, o], Ty::I64)));
+                }
+                "remainder" if margs.len() == 1 => {
+                    let o = emit_expr(em, b, &margs[0])?;
+                    let c = b.const_i64(4);
+                    return Ok(Some(b.builtin(easy_lang_ir::B::IoBigIntOp, &[rv, c, o], Ty::I64)));
+                }
+                "gcd" if margs.len() == 1 => {
+                    let o = emit_expr(em, b, &margs[0])?;
+                    let c = b.const_i64(6);
+                    return Ok(Some(b.builtin(easy_lang_ir::B::IoBigIntOp, &[rv, c, o], Ty::I64)));
+                }
+                "pow" if margs.len() == 1 => {
+                    let o = emit_expr(em, b, &margs[0])?;
+                    let c = b.const_i64(5);
+                    return Ok(Some(b.builtin(easy_lang_ir::B::IoBigIntOp, &[rv, c, o], Ty::I64)));
+                }
+                _ => return Ok(None),
+            }
+        }
         "Duration" => {
             // Duration object is a list `[inMicroseconds]`.
             if margs.is_empty() && matches!(mname, "inDays" | "inHours" | "inMinutes" | "inSeconds" | "inMilliseconds" | "inMicroseconds") {
@@ -11237,6 +11337,37 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
         }
         Expr::Bin(op, l, r) => {
+            // Dart BigInt operators: map to the arbitrary-precision builtins.
+            if em.dart && dart_bigint_expr(em, l) && dart_bigint_expr(em, r) {
+                let lv = emit_expr(em, b, l)?;
+                let rv = emit_expr(em, b, r)?;
+                let cmp = match op {
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => {
+                        Some(b.builtin(easy_lang_ir::B::IoBigIntCmp, &[lv, rv], Ty::I64))
+                    }
+                    _ => None,
+                };
+                if let Some(c) = cmp {
+                    let z = b.const_i64(0);
+                    return Ok(match op {
+                        BinOp::Eq => b.bin(BinOp::Eq, c, z),
+                        BinOp::Ne => b.bin(BinOp::Ne, c, z),
+                        BinOp::Lt => { let m1 = b.const_i64(-1); b.bin(BinOp::Eq, c, m1) }
+                        BinOp::Gt => { let one = b.const_i64(1); b.bin(BinOp::Eq, c, one) }
+                        BinOp::Le => { let one = b.const_i64(1); b.bin(BinOp::Le, c, one) }
+                        _ => { let m1 = b.const_i64(-1); b.bin(BinOp::Ge, c, m1) }
+                    });
+                }
+                let code = match op {
+                    BinOp::Add => 0, BinOp::Sub => 1, BinOp::Mul => 2,
+                    BinOp::Div | BinOp::ModU => 3,
+                    // Dart BigInt `%` is floored modulo (result takes the divisor's sign).
+                    BinOp::Mod => 7,
+                    _ => return Err(alloc::format!("demo: unsupported BigInt operator {:?}", op)),
+                };
+                let opv = b.const_i64(code);
+                return Ok(b.builtin(easy_lang_ir::B::IoBigIntOp, &[lv, opv, rv], Ty::I64));
+            }
             // Delegate/event combine `E += handler` (C#): with a single handler, the new delegate
             // is the handler itself.
             if *op == BinOp::Add && matches!(r.as_ref(), Expr::Lambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_)) {
@@ -11276,7 +11407,14 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 res
             }
         }
-        Expr::Neg(x) => { let v = emit_expr(em, b, x)?; b.neg(v) }
+        Expr::Neg(x) => {
+            if em.dart && dart_bigint_expr(em, x) {
+                let v = emit_expr(em, b, x)?;
+                let o = b.const_i64(0);
+                return Ok(b.builtin(easy_lang_ir::B::IoBigIntUnary, &[v, o], Ty::I64));
+            }
+            let v = emit_expr(em, b, x)?; b.neg(v)
+        }
         Expr::Not(x) => { let v = emit_expr(em, b, x)?; b.not(v) }
         Expr::FnRef(name) => match em.fns.get(name) {
             Some(&fi) => b.make_closure(fi, &[]),
@@ -11388,7 +11526,18 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if name == "__dart_int_div" && args.len() == 2 {
                 let a = emit_expr(em, b, &args[0])?;
                 let bb = emit_expr(em, b, &args[1])?;
+                if em.dart && (dart_bigint_expr(em, &args[0]) || dart_bigint_expr(em, &args[1])) {
+                    let t = b.const_i64(3);
+                    return Ok(b.builtin(easy_lang_ir::B::IoBigIntOp, &[a, t, bb], Ty::I64));
+                }
                 return Ok(b.bin(BinOp::Div, a, bb));
+            }
+            if name == "__dart_bigint_mod" && args.len() == 2 {
+                // Dart BigInt `%` is floored modulo (result takes the divisor's sign).
+                let a = emit_expr(em, b, &args[0])?;
+                let bb = emit_expr(em, b, &args[1])?;
+                let t = b.const_i64(7);
+                return Ok(b.builtin(easy_lang_ir::B::IoBigIntOp, &[a, t, bb], Ty::I64));
             }
             // Dart `dart:` libraries: `dart:math`, `dart:convert`, `dart:collection`, time/date/
             // duration/string-buffer/uri/regexp, async Timer/StreamController/Completer, plus
@@ -12281,6 +12430,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // `str(x)` — stringify a value (template-string interpolation).
             if name == "str" && args.len() == 1 {
                 let v = emit_expr(em, b, &args[0])?;
+                if em.dart && dart_bigint_expr(em, &args[0]) {
+                    let ten = b.const_i64(10);
+                    return Ok(b.builtin(easy_lang_ir::B::IoBigIntToStr, &[v, ten], Ty::Str));
+                }
                 return Ok(b.builtin(easy_lang_ir::B::Str, &[v], Ty::Str));
             }
             // `len(x)` / `x.length()` / `x.size()` — length of a string/list (CollOp::Len).
@@ -14122,6 +14275,14 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     }
                     if em.dart {
                         if let Some(arg_e2) = args.get(k) {
+                            if dart_bigint_expr(em, arg_e2) {
+                                let ten = b.const_i64(10);
+                                v = b.builtin(easy_lang_ir::B::IoBigIntToStr, &[v, ten], Ty::Str);
+                            }
+                        }
+                    }
+                    if em.dart {
+                        if let Some(arg_e2) = args.get(k) {
                             let nullable = match arg_e2 {
                                 Expr::Method(_, m, _) if matches!(m.as_str(), "group" | "namedGroup" | "firstMatch" | "matchAsPrefix" | "stringMatch") => true,
                                 Expr::Call(n, _) if matches!(n.as_str(), "matchAsPrefix" | "firstMatch" | "jsonDecode") => true,
@@ -15318,7 +15479,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         let op = match mname.as_str() { "floor" => easy_lang_ir::B::NumFloor, "ceil" => easy_lang_ir::B::NumCeil, _ => easy_lang_ir::B::NumRound };
                         return Ok(b.builtin(op, &[rv], Ty::I64));
                     }
-                    "toDouble" if margs.is_empty() => {
+                    "toDouble" if margs.is_empty() && !dart_bigint_expr(em, recv) => {
                         let rv = emit_expr(em, b, recv)?;
                         return Ok(b.builtin(easy_lang_ir::B::ToDouble, &[rv], Ty::F64));
                     }
@@ -15792,6 +15953,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     }
                 }
                 if fname == "runtimeType" {
+                    // Dart `BigInt` is implemented by `_BigIntImpl`.
+                    if dart_bigint_expr(em, a) {
+                        return Ok(b.const_str("_BigIntImpl"));
+                    }
                     // Dart reified `runtimeType`: a string `Box<int>` / `List<int>` / `int`.
                     // Generic instances read their hidden type-argument slot (`__types`); containers
                     // use their recorded static type; primitives use their static type.
@@ -15948,6 +16113,16 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if fname == "Result" {
                 return emit_expr(em, b, a);
             }
+            // Dart `BigInt.zero` / `.one` / `.two` static constants (receiver is the type name).
+            if em.dart {
+                if let Expr::Var(v) = &**a {
+                    if v == "BigInt" && matches!(fname.as_str(), "zero" | "one" | "two") {
+                        let n = if fname == "zero" { 0 } else if fname == "one" { 1 } else { 2 };
+                        let cv = b.const_i64(n);
+                        return Ok(b.builtin(easy_lang_ir::B::IoBigIntFrom, &[cv], Ty::I64));
+                    }
+                }
+            }
             let av = emit_expr(em, b, a)?;
             // Dart `Completer.future` (promise box is the completer itself).
             if em.dart && fname == "future" {
@@ -16036,6 +16211,38 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         let base = emit_expr(em, b, a)?;
                         return Ok(b.obj_get(base, "__running"));
                     }
+                }
+            }
+            // Dart BigInt properties (arbitrary-precision receiver).
+            if em.dart && dart_bigint_expr(em, a) {
+                let rv = emit_expr(em, b, a)?;
+                match fname.as_str() {
+                    "isEven" => {
+                        let c = b.const_i64(4);
+                        return Ok(b.builtin(easy_lang_ir::B::IoBigIntUnary, &[rv, c], Ty::Bool));
+                    }
+                    "isOdd" => {
+                        let c = b.const_i64(4);
+                        let ev = b.builtin(easy_lang_ir::B::IoBigIntUnary, &[rv, c], Ty::Bool);
+                        return Ok(b.not(ev));
+                    }
+                    "sign" => {
+                        let c = b.const_i64(3);
+                        return Ok(b.builtin(easy_lang_ir::B::IoBigIntUnary, &[rv, c], Ty::I64));
+                    }
+                    "bitLength" => {
+                        let c = b.const_i64(5);
+                        return Ok(b.builtin(easy_lang_ir::B::IoBigIntUnary, &[rv, c], Ty::I64));
+                    }
+                    "isNegative" => {
+                        let c = b.const_i64(3);
+                        let sg = b.builtin(easy_lang_ir::B::IoBigIntUnary, &[rv, c], Ty::I64);
+                        let z = b.const_i64(0);
+                        return Ok(b.bin(BinOp::Lt, sg, z));
+                    }
+                    "isValid" => return Ok(b.const_bool(true)),
+                    "hashCode" => return Ok(rv),
+                    _ => {}
                 }
             }
             // Dart `int.isEven` / `isOdd` properties.
