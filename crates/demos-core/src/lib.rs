@@ -473,6 +473,10 @@ struct Emitter {
     kt_state_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
     kt_shared_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
     dart_typedefs: BTreeMap<String, (String, Vec<String>)>,
+    /// Dart FFI function variables: variable -> "ptr"/"void"/"f64"/"i64" return class.
+    ffi_fn_ret: core::cell::RefCell<BTreeMap<String, String>>,
+    /// Dart FFI pointer values derived from `.asTypedList(n)` (byte view).
+    ffi_typed_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
     kotlin_lazy_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
 }
 
@@ -570,6 +574,8 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         kt_state_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         kt_shared_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         dart_typedefs: ast.dart_typedefs.clone(),
+        ffi_fn_ret: core::cell::RefCell::new(BTreeMap::new()),
+        ffi_typed_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         kotlin_lazy_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         enums: ast.enums.clone(),
         rec_fields: core::cell::RefCell::new(BTreeMap::new()),
@@ -3193,6 +3199,42 @@ fn record_dart_type(em: &Emitter, var: &str, rhs: &Expr) {
     }
     // dart: library receiver objects (StreamController/Completer/Random/Duration/DateTime/Uri/
     // RegExp/StringBuffer) — tracked by class name for method dispatch.
+    // Dart FFI: `var f = lib.lookupFunction<NativeSig, DartSig>('sym')` — record the Dart return
+    // class of the looked-up function so calls choose the right native ABI.
+    if let Expr::Call(n, a) = rhs {
+        if n == "__dart_lookup_function" && a.len() >= 4 {
+            let dart_ret = if let Expr::Str(dt) = &a[2] {
+                em.dart_typedefs.get(dt).map(|(r, _)| r.clone()).unwrap_or_else(|| String::from("int"))
+            } else { String::from("int") };
+            let rc = if dart_ret.starts_with("Pointer") { "ptr" }
+                else if dart_ret == "void" { "void" }
+                else if dart_ret == "double" { "f64" }
+                else { "i64" };
+            em.ffi_fn_ret.borrow_mut().insert(String::from(var), String::from(rc));
+        }
+        // `var p = malloc(16)` / `var abc = f(x)` where `f` is an FFI function returning Pointer.
+        if em.dart_obj_vars.borrow().get(n).map(|c| c == "FfiFn").unwrap_or(false) {
+            if em.ffi_fn_ret.borrow().get(n).map(|r| r == "ptr").unwrap_or(false) {
+                em.dart_obj_vars.borrow_mut().insert(String::from(var), String::from("FfiPtr"));
+                return;
+            }
+        }
+    }
+    // Pointer-derived values: `p.cast<T>()` keeps the pointer, `p.asTypedList(n)` is a typed view.
+    if let Expr::Method(r, m, _) = rhs {
+        let base_ptr = if let Expr::Var(v) = &**r { em.dart_obj_vars.borrow().get(v).map(|c| c == "FfiPtr").unwrap_or(false) } else { false };
+        if base_ptr {
+            if m == "cast" {
+                em.dart_obj_vars.borrow_mut().insert(String::from(var), String::from("FfiPtr"));
+                return;
+            }
+            if m == "asTypedList" {
+                em.dart_obj_vars.borrow_mut().insert(String::from(var), String::from("FfiTyped"));
+                em.ffi_typed_vars.borrow_mut().insert(String::from(var));
+                return;
+            }
+        }
+    }
     let lib_cls = match rhs {
         Expr::Call(n, _) => match n.as_str() {
             "MutableStateFlow" | "__new_MutableStateFlow" | "StateFlow" | "__new_StateFlow" => Some("KtStateFlow"),
@@ -7108,6 +7150,20 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
             let v = emit_expr(em, b, e)?; b.ret(v);
         }
         Stmt::IndexAssign(a, i, v) => {
+            // Dart FFI pointer/typed-list byte write: store at native address `ptr + idx`.
+            if em.dart {
+                if let Expr::Var(vn) = &*a {
+                    let is_ptr = em.ffi_typed_vars.borrow().contains(vn)
+                        || em.dart_obj_vars.borrow().get(vn).map(|c| c == "FfiPtr" || c == "FfiTyped").unwrap_or(false);
+                    if is_ptr {
+                        let ptr = emit_expr(em, b, a)?;
+                        let idx = emit_expr(em, b, i)?;
+                        let val = emit_expr(em, b, v)?;
+                        let _ = b.builtin(easy_lang_ir::B::IoMemWrite, &[ptr, idx, val], Ty::Unit);
+                        return Ok(());
+                    }
+                }
+            }
             // C# Dictionary / HashMap indexer assignment `d[k] = v` -> hosted set_Item/put.
             if em.host_clr || em.host_jvm {
                 if let Expr::Var(vn) = a {
@@ -10743,6 +10799,52 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
             }
             return Ok(None);
         }
+        "FfiPtr" => {
+            if mname == "cast" && margs.is_empty() {
+                let rv = emit_expr(em, b, recv)?;
+                return Ok(Some(rv));
+            }
+            if mname == "asTypedList" && margs.len() == 1 {
+                // Materialize a Dart FFI typed-list view as a snapshot list of native bytes.
+                let rv = emit_expr(em, b, recv)?;
+                let n = emit_expr(em, b, &margs[0])?;
+                let out = b.coll_op(CollOp::NewList, &[]);
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                let pn = alloc::format!("__ffi_tl_p_{}", b.block_count());
+                let nn = alloc::format!("__ffi_tl_n_{}", b.block_count());
+                b.define(&pn, rv);
+                b.define(&nn, n);
+                b.define("__ffi_tl_i", zero);
+                b.define("__ffi_tl_out", out);
+                let pnc = pn.clone(); let nnc = nn.clone();
+                b.while_loop(
+                    |bb| {
+                        let i = bb.load("__ffi_tl_i").map_err(|e| alloc::format!("{}", e))?;
+                        let nv = bb.load(&nnc).map_err(|e| alloc::format!("{}", e))?;
+                        Ok(bb.bin(BinOp::Lt, i, nv))
+                    },
+                    |bb| {
+                        let i = bb.load("__ffi_tl_i").map_err(|e| alloc::format!("{}", e))?;
+                        let pv = bb.load(&pnc).map_err(|e| alloc::format!("{}", e))?;
+                        let byte = bb.builtin(easy_lang_ir::B::IoMemRead, &[pv, i], Ty::I64);
+                        let cur = bb.load("__ffi_tl_out").map_err(|e| alloc::format!("{}", e))?;
+                        let o2 = bb.builtin(easy_lang_ir::B::Append, &[cur, byte], Ty::Unit);
+                        bb.define("__ffi_tl_out", o2);
+                        let i2 = bb.bin(BinOp::Add, i, one);
+                        bb.define("__ffi_tl_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return Ok(Some(b.load("__ffi_tl_out").map_err(|e| alloc::format!("{}", e))?));
+            }
+            if mname == "elementAt" && margs.len() == 1 {
+                let rv = emit_expr(em, b, recv)?;
+                let idx = emit_expr(em, b, &margs[0])?;
+                return Ok(Some(b.builtin(easy_lang_ir::B::IoMemRead, &[rv, idx], Ty::I64)));
+            }
+            return Ok(None);
+        }
         "ReceivePort" => {
             if mname == "close" && margs.is_empty() {
                 let rv = emit_expr(em, b, recv)?;
@@ -13081,6 +13183,14 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let fv = b.load(&target).map_err(|e| alloc::format!("{}", e))?;
                 let addr = b.obj_get(fv, "__addr");
                 let nargs = av.len();
+                let fret = em.ffi_fn_ret.borrow().get(&target).cloned().unwrap_or_else(|| String::from("i64"));
+                if nargs == 1 && fret == "ptr" {
+                    return Ok(b.builtin(easy_lang_ir::B::IoFfiCallPtr1, &[addr, av[0]], Ty::I64));
+                }
+                if nargs == 1 && fret == "void" {
+                    let _ = b.builtin(easy_lang_ir::B::IoFfiCallVoid1, &[addr, av[0]], Ty::Unit);
+                    return Ok(b.const_i64(0));
+                }
                 let r = if nargs == 1 {
                     let arg_double = matches!(&args[0], Expr::Float(_)) || expr_is_double_ffi(em, &args[0]);
                     if arg_double {
@@ -13899,7 +14009,8 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                             let nullable = match arg_e2 {
                                 Expr::Method(_, m, _) if matches!(m.as_str(), "group" | "namedGroup" | "firstMatch" | "matchAsPrefix" | "stringMatch") => true,
                                 Expr::Call(n, _) if matches!(n.as_str(), "matchAsPrefix" | "firstMatch" | "jsonDecode") => true,
-                                Expr::Index(_, _) => true,
+                                // FFI typed-list indexing yields an integer byte, never null.
+                                Expr::Index(a2, _) if !matches!(&**a2, Expr::Var(vn) if em.dart_obj_vars.borrow().get(vn).map(|c| c == "FfiPtr" || c == "FfiTyped").unwrap_or(false) || em.ffi_typed_vars.borrow().contains(vn)) => true,
                                 _ => false,
                             };
                             if nullable { v = b.builtin(easy_lang_ir::B::DartNullStr, &[v], Ty::Str); }
@@ -13929,6 +14040,14 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 if is_known_ffi {
                     let addr = b.obj_get(fv, "__addr");
                     let nargs = av.len();
+                    let fret = em.ffi_fn_ret.borrow().get(&target).cloned().unwrap_or_else(|| String::from("i64"));
+                    if nargs == 1 && fret == "ptr" {
+                        return Ok(b.builtin(easy_lang_ir::B::IoFfiCallPtr1, &[addr, av[0]], Ty::I64));
+                    }
+                    if nargs == 1 && fret == "void" {
+                        let _ = b.builtin(easy_lang_ir::B::IoFfiCallVoid1, &[addr, av[0]], Ty::Unit);
+                        return Ok(b.const_i64(0));
+                    }
                     // Determine whether the Dart typedef declares double parameters/return.
                     let is_double_ty = |t: &str| t == "double";
                     let _ = is_double_ty;
@@ -15233,6 +15352,18 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             return Err(alloc::format!("demo: unknown method `{}`", mname));
         }
         Expr::Index(a, i) => {
+            // Dart FFI pointer / typed-list indexing: read the native byte at `ptr + idx`.
+            if em.dart {
+                if let Expr::Var(v) = &**a {
+                    let is_ptr = em.ffi_typed_vars.borrow().contains(v)
+                        || em.dart_obj_vars.borrow().get(v).map(|c| c == "FfiPtr" || c == "FfiTyped").unwrap_or(false);
+                    if is_ptr {
+                        let av = emit_expr(em, b, a)?;
+                        let iv = emit_expr(em, b, i)?;
+                        return Ok(b.builtin(easy_lang_ir::B::IoMemRead, &[av, iv], Ty::I64));
+                    }
+                }
+            }
             if em.kotlin {
                 if let Some(cls) = receiver_class_of(em, a) {
                     if let Some(owner) = resolve_method_owner(em, &cls, "get") {
@@ -15380,6 +15511,15 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // Dart `InternetAddress.loopbackIPv4` constant.
             if em.dart && fname == "loopbackIPv4" && matches!(&**a, Expr::Var(v) if v == "InternetAddress") {
                 return Ok(b.const_str("127.0.0.1"));
+            }
+            // Dart FFI pointer `.address` (numeric address of the pointer).
+            if em.dart && fname == "address" {
+                let is_ptr = match &**a {
+                    Expr::Var(v) => em.dart_obj_vars.borrow().get(v).map(|c| c == "FfiPtr" || c == "FfiTyped").unwrap_or(false)
+                        || em.ffi_typed_vars.borrow().contains(v),
+                    _ => false,
+                };
+                if is_ptr { return emit_expr(em, b, a); }
             }
             // Dart `utf8.decoder` (a StreamTransformer) as a value marker.
             if em.dart && fname == "decoder" && matches!(&**a, Expr::Var(v) if v == "utf8") {

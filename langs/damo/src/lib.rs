@@ -17,7 +17,8 @@
 //! backreferences, word boundaries, flags, replace/split, `unicode: true` `\p{...}` property
 //! escapes), and `dart:io` process/environment/HTTP support (`Process.runSync`,
 //! `Platform.environment`, loopback `HttpServer`/`HttpClient`, raw `ServerSocket`/`Socket`),
-//! `dart:ffi` (`DynamicLibrary.open`/`lookupFunction` with real host symbols), and `dart:isolate`
+//! `dart:ffi` (`DynamicLibrary.open`/`lookupFunction` with real host symbols, native pointer
+//! memory via `malloc`/`cast`/typed byte access), and `dart:isolate`
 //! (`ReceivePort`/`SendPort`, `Isolate.spawn` worker functions and closures).
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
