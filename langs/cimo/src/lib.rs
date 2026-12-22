@@ -27,7 +27,10 @@
 //!     declarations (`export module`/`module`/`import`/`export { ... }`/`export namespace`);
 //!     pointer/reference semantics (`&x`, `*p`, `int& r = x`, `new`/`delete`, pointer arithmetic,
 //!     `->`, pointer/reference parameters) and constexpr evaluation of local arrays/pointer writes;
-//!     concept conjunction/disjunction, leading/trailing `requires` clauses and constraint subsumption;\n//!     heap structs (`new T()`), linked native structures (`Node* next`), `new int[n]`/`new T[n]`,\n//!     pointer arithmetic (`p + k`, `*(q - 1)`, writes through `*q`) in both runtime and `constexpr`\n//!     evaluation (`static_assert`), and `consteval` constant contexts.
+//!     concept conjunction/disjunction, leading/trailing `requires` clauses and constraint subsumption;\n//!     heap structs (`new T()`), linked native structures (`Node* next`), `new int[n]`/`new T[n]`,\n//!     pointer arithmetic (`p + k`, `*(q - 1)`, writes through `*q`) in both runtime and `constexpr`\n//!     evaluation (`static_assert`), and `consteval` constant contexts; single-TU
+//!     separate-compilation constructs: function/template prototypes merged with definitions,
+//!     `export module`/`export` declarations, out-of-line member definitions (`int Box::get()`),
+//!     header-unit `import "..."` lines, and ambiguous unrelated-constraint rejection.
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
 
@@ -213,7 +216,7 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
     let toks = tokenize(&cleaned)?;
     let mut p = P { t: toks, i: 0, cur_fields: Vec::new(), cur_locals: Vec::new(), enums: Vec::new(),
         class_params: alloc::collections::BTreeMap::new(), func_params: alloc::collections::BTreeMap::new(),
-        meta_classes: Vec::new(), meta_funcs: Vec::new(), meta_func_specs: Vec::new(), meta_consts: alloc::collections::BTreeMap::new(),
+        meta_classes: Vec::new(), proto_funcs: alloc::collections::BTreeMap::new(), out_of_line_methods: Vec::new(), meta_funcs: Vec::new(), meta_func_specs: Vec::new(), meta_consts: alloc::collections::BTreeMap::new(),
         meta_cache: alloc::collections::BTreeMap::new(), generated_structs: Vec::new(), generated_funcs: Vec::new(),
         concrete_funcs: alloc::collections::BTreeSet::new(), decl_params: Vec::new(), cur_consts: Vec::new(),
         last_was_meta: false, in_template: false, inst_depth: 0, last_pattern: None, known_templates: Vec::new(), last_func_spec: None,
@@ -572,7 +575,14 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
                     // Type-only function template: record parameters for the mono pipeline.
                     p.type_only_templates.insert(f.name.clone());
                     p.func_params.insert(f.name.clone(), tps.iter().map(|n| TParam { name: n.clone(), kind: TPKind::Type, pack: false, concept: None, default: None, dtype: None }).collect());
-                    ast.funcs.push(f);
+                    // Prototype/definition merging for function templates.
+                    let key = alloc::format!("{}#{}", f.name, f.params.len());
+                    if let Some(&idx) = p.proto_funcs.get(&key) {
+                        if !f.body.is_empty() { ast.funcs[idx] = f; }
+                    } else {
+                        if f.body.is_empty() { p.proto_funcs.insert(key, ast.funcs.len()); }
+                        ast.funcs.push(f);
+                    }
                 }
             }
             continue;
@@ -641,7 +651,37 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
             while p.at_kw("export") { exp = true; p.i += 1; }
             let mut f = p.parse_func()?;
             f.is_export = exp;
-            ast.funcs.push(f);
+            // Out-of-line member definition `int Box::get() { ... }`: recorded for post-parse
+            // merging into the struct declaration (not a free function).
+            if let Some((cls, m)) = f.name.rsplit_once("::") {
+                let cls = cls.to_string();
+                let mname = m.to_string();
+                let mut mf = f.clone();
+                mf.name = mname;
+                p.out_of_line_methods.push((cls, mf));
+                continue;
+            }
+            // Prototype/definition merging: a definition replaces an earlier prototype with the
+            // same name and parameter count (C++ allows `int f(int);` followed by `int f(int) {..}`).
+            let key = alloc::format!("{}#{}", f.name, f.params.len());
+            if let Some(&idx) = p.proto_funcs.get(&key) {
+                if !f.body.is_empty() { ast.funcs[idx] = f; }
+            } else {
+                if f.body.is_empty() { p.proto_funcs.insert(key, ast.funcs.len()); }
+                ast.funcs.push(f);
+            }
+        }
+    }
+    // Apply out-of-line member definitions (`int Box::get() { ... }`) to the struct declarations.
+    for (cls, mf) in p.out_of_line_methods.drain(..) {
+        if let Some(sd) = ast.structs.iter_mut().find(|sd| sd.name == cls) {
+            if let Some(m) = sd.methods.iter_mut().find(|m| m.name == mf.name && m.params.len() == mf.params.len()) {
+                m.body = mf.body.clone();
+                m.params = mf.params.clone();
+                m.ret = mf.ret;
+            } else {
+                sd.methods.push(mf);
+            }
         }
     }
     // Nested struct default construction: `struct Outer { Inner c; }` -> `Outer()` default-
@@ -1651,6 +1691,8 @@ fn pat_match(pat: &Pat, arg: &TArg, env: &mut MetaEnv) -> bool {
     }
 }
 
+fn tparam_names(params: Vec<TParam>) -> Vec<String> { params.into_iter().map(|p| p.name).collect() }
+
 fn pat_specificity(p: &Pat) -> usize {
     match p { Pat::ExactVal(_) | Pat::ExactType(_) => 2, Pat::PtrType(_) => 1, Pat::ExprPat(_) => 1, _ => 0 }
 }
@@ -2235,6 +2277,11 @@ struct P {
     class_params: alloc::collections::BTreeMap<String, Vec<TParam>>,
     func_params: alloc::collections::BTreeMap<String, Vec<TParam>>,
     meta_classes: Vec<MetaClass>,
+    /// Prototype declarations (`int f(int);`) seen so far: name -> function index.
+    proto_funcs: alloc::collections::BTreeMap<String, usize>,
+    /// Out-of-line member definitions `int Box::get() { ... }` (class, method) applied to
+    /// `ast.structs` after the top-level loop.
+    out_of_line_methods: Vec<(String, Func)>,
     meta_funcs: Vec<MetaFunc>,
     meta_func_specs: Vec<(String, Vec<Pat>, Func, MetaHeader)>,
     meta_consts: alloc::collections::BTreeMap<String, Vec<(String, Vec<Tk>)>>,
@@ -2349,7 +2396,20 @@ impl P {
             self.i += 1;
         }
         let ret = self.ty()?;
-        let name = self.ident()?;
+        let mut name = self.ident()?;
+        // Out-of-line member definition `int Box::get() { ... }` (optionally qualified
+        // `ns::Class::m`): keep the last component as the method name and qualify with the class.
+        while self.at_op("::") {
+            self.i += 1;
+            let seg = self.ident()?;
+            name = alloc::format!("{}::{}", name, seg);
+        }
+        let mut out_of_line_cls: Option<String> = None;
+        let mut out_of_line_full = name.clone();
+        if let Some((cls, m)) = name.rsplit_once("::") {
+            out_of_line_cls = Some(cls.to_string());
+            name = m.to_string();
+        }
         if is_consteval { self.consteval_funcs.insert(name.clone()); }
         let prev_pk = core::mem::take(&mut self.cur_ptr_kinds);
         let prev_po = core::mem::take(&mut self.cur_ptr_order);
@@ -2358,8 +2418,29 @@ impl P {
         if self.cur_ptr_order.iter().any(|k| *k > 0) { self.func_ptr_order.insert(name.clone(), self.cur_ptr_order.clone()); }
         self.cur_ptr_kinds = prev_pk;
         self.cur_ptr_order = prev_po;
+        // Prototype declaration `int add(int a, int b);` — no body (the definition may follow or
+        // live in another translation unit).
+        if self.at_op(";") {
+            self.i += 1;
+            return Ok(Func { name, tparams: Vec::new(), params, ret, body: Vec::new(), is_static: false, is_export: false, defaults: Vec::new() });
+        }
         self.eat_op("{")?;
+        let prev_cf = core::mem::take(&mut self.cur_fields);
+        if let Some(cls) = &out_of_line_cls {
+            self.cur_fields = self.meta_classes.iter().find(|mc| &mc.base == cls)
+                .map(|mc| mc.sd.fields.iter().map(|(n, _)| n.clone()).collect())
+                .unwrap_or_default();
+        }
         let body = self.parse_block_body()?;
+        self.cur_fields = prev_cf;
+        // Out-of-line member definitions are recorded on the class as its method body (merged
+        // with any in-class declaration) so `b.get()` dispatches to it. The returned Func keeps
+        // its `Class::method` name so the top-level loop routes it to `out_of_line_methods`
+        // instead of emitting it as a free function.
+        if out_of_line_cls.is_some() {
+            // The top-level loop routes `Class::method` to `out_of_line_methods` (with the body).
+            return Ok(Func { name: out_of_line_full, tparams: Vec::new(), params, ret, body, is_static: false, is_export: false, defaults: Vec::new() });
+        }
         let f = Func { name, tparams: Vec::new(), params, ret, body, is_static: false, is_export: false, defaults: Vec::new() };
         self.const_funcs.insert(f.name.clone(), f.clone());
         Ok(f)
@@ -2994,6 +3075,17 @@ impl P {
             self.eat_op(">")?;
         }
         let params_ast = self.parse_params()?;
+        // Template declaration without a body (`template<typename T> T id(T x);`): the
+        // definition may follow later in the same source or another translation unit.
+        if self.at_op(";") {
+            self.i += 1;
+            let f = Func { name, tparams: tparam_names(params.clone()), params: params_ast, ret, body: Vec::new(), is_static: false, is_export: false, defaults: Vec::new() };
+            if !params.is_empty() {
+                self.func_params.insert(f.name.clone(), params.clone());
+                self.meta_func_headers.insert(f.name.clone(), MetaHeader { ret: Vec::new(), ret_ptr: false, params: Vec::new(), param_packs: Vec::new(), requires: Vec::new() });
+            }
+            return Ok(f);
+        }
         self.eat_op("{")?;
         let prev_in = core::mem::replace(&mut self.in_template, is_meta);
         let prev_params = core::mem::replace(&mut self.decl_params, params.clone());
@@ -4301,7 +4393,7 @@ impl P {
             if toks.is_empty() { return Err("cimo: empty fold operand".into()); }
             let mut sub = P { t: toks.to_vec(), i: 0, cur_fields: Vec::new(), cur_locals: Vec::new(), enums: Vec::new(),
                 class_params: alloc::collections::BTreeMap::new(), func_params: alloc::collections::BTreeMap::new(),
-                meta_classes: Vec::new(), meta_funcs: Vec::new(), meta_func_specs: Vec::new(), meta_consts: alloc::collections::BTreeMap::new(),
+                meta_classes: Vec::new(), proto_funcs: alloc::collections::BTreeMap::new(), out_of_line_methods: Vec::new(), meta_funcs: Vec::new(), meta_func_specs: Vec::new(), meta_consts: alloc::collections::BTreeMap::new(),
                 meta_cache: alloc::collections::BTreeMap::new(), generated_structs: Vec::new(), generated_funcs: Vec::new(),
                 concrete_funcs: alloc::collections::BTreeSet::new(), decl_params: Vec::new(), cur_consts: Vec::new(),
                 last_was_meta: false, in_template: false, inst_depth: 0, last_pattern: None, known_templates: Vec::new(), last_func_spec: None,
@@ -6348,6 +6440,19 @@ impl P {
                 _ => b.score.cmp(&a.score),
             }
         });
+        // C++20 partial-ordering tie-break: two candidates with *unrelated* constraints (neither
+        // atomic set subsumes the other) and identical pattern specificity are ambiguous — reject
+        // the call instead of silently picking the first (matches g++ "ambiguous" diagnostics).
+        if cands.len() >= 2 {
+            let a = &cands[0];
+            let b = &cands[1];
+            let a_sub_b = b.atoms.iter().all(|x| a.atoms.contains(x));
+            let b_sub_a = a.atoms.iter().all(|x| b.atoms.contains(x));
+            if !a_sub_b && !b_sub_a && a.score == b.score {
+                self.last_error = Some(alloc::format!("ambiguous call to `{}`: unrelated constraints", base));
+                return None;
+            }
+        }
         // targs needed for mangling in deduced mode: reconstruct from the winning env
         for mut cand in cands {
             // resolve return type (SFINAE check)
