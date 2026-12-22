@@ -127,6 +127,35 @@ pub fn qualify(name: &str) -> String {
         "ToIntFunction" => "java.util.function.ToIntFunction",
         "UnaryOperator" => "java.util.function.UnaryOperator",
         "BinaryOperator" => "java.util.function.BinaryOperator",
+        "Runnable" => "java.lang.Runnable",
+        "Thread" => "java.lang.Thread",
+        "Executors" => "java.util.concurrent.Executors",
+        "ExecutorService" => "java.util.concurrent.ExecutorService",
+        "Executor" => "java.util.concurrent.Executor",
+        "Future" => "java.util.concurrent.Future",
+        "Callable" => "java.util.concurrent.Callable",
+        "TimeUnit" => "java.util.concurrent.TimeUnit",
+        "AtomicInteger" => "java.util.concurrent.atomic.AtomicInteger",
+        "AtomicLong" => "java.util.concurrent.atomic.AtomicLong",
+        "AtomicBoolean" => "java.util.concurrent.atomic.AtomicBoolean",
+        "AtomicReference" => "java.util.concurrent.atomic.AtomicReference",
+        "CountDownLatch" => "java.util.concurrent.CountDownLatch",
+        "ConcurrentHashMap" => "java.util.concurrent.ConcurrentHashMap",
+        "CopyOnWriteArrayList" => "java.util.concurrent.CopyOnWriteArrayList",
+        "ReentrantLock" => "java.util.concurrent.locks.ReentrantLock",
+        "ThreadLocal" => "java.lang.ThreadLocal",
+        "StringBuilder" => "java.lang.StringBuilder",
+        "StringBuffer" => "java.lang.StringBuffer",
+        "Arrays" => "java.util.Arrays",
+        "Collections" => "java.util.Collections",
+        "Objects" => "java.util.Objects",
+        "Deque" => "java.util.Deque",
+        "ArrayDeque" => "java.util.ArrayDeque",
+        "Queue" => "java.util.Queue",
+        "TreeSet" => "java.util.TreeSet",
+        "LinkedHashSet" => "java.util.LinkedHashSet",
+        "TreeMap" => "java.util.TreeMap",
+        "LinkedHashMap" => "java.util.LinkedHashMap",
         other => other,
     }
     .to_string()
@@ -629,6 +658,9 @@ pub struct Ctx<'a> {
     pub lambdas: Vec<Vec<(String, TyInfo)>>,
     pub all_lambdas: Vec<Vec<(String, TyInfo)>>,
     pub methods: BTreeMap<String, (Vec<TyInfo>, TyInfo)>,
+    /// Current class's type parameters mapped to concrete type arguments (for user generic
+    /// classes like `Box<String>`): used when resolving fields/methods/locals.
+    cls_subst: BTreeMap<String, TyInfo>,
     fresh: usize,
     /// Shared inference-variable substitution for the whole analysis (globally unique fresh vars).
     tyvars: BTreeMap<String, TyInfo>,
@@ -658,6 +690,7 @@ impl<'a> Ctx<'a> {
             lambdas: Vec::new(),
             all_lambdas: Vec::new(),
             methods: BTreeMap::new(),
+            cls_subst: BTreeMap::new(),
             fresh: 0,
             tyvars: BTreeMap::new(),
         };
@@ -703,6 +736,17 @@ impl<'a> Ctx<'a> {
         let sd = self.find_struct(cls)?;
         let m = sd.methods.iter().find(|m| m.name == method && m.params.len() == argc)?;
         Some(ty_from_coarse(m.ret))
+    }
+
+    /// Declared source type name of a user class field (`Box<T>.value` -> `T`), recorded by the
+    /// parser as `field:<Class>.<name>` in `Ast::declared_var_types`.
+    fn field_decl_type(&self, cls: &str, fname: &str) -> Option<String> {
+        self.ast.declared_var_types.get(&format!("field:{}.{}", short_of(cls), fname)).cloned()
+    }
+
+    /// Declared source return type name of a user method (`method:<Class>.<name>`).
+    fn method_decl_ret(&self, cls: &str, method: &str) -> Option<String> {
+        self.ast.declared_var_types.get(&format!("method:{}.{}", short_of(cls), method)).cloned()
     }
 
     /// Infer the type of an expression, optionally with an expected (target) type.
@@ -801,6 +845,28 @@ impl<'a> Ctx<'a> {
                         return TyInfo::Unknown;
                     }
                     // field on a user class or external class
+                    if let Some(sd) = self.find_struct(&cn) {
+                        if let Some((_, t)) = sd.fields.iter().find(|(n, _)| n == fname) {
+                            // Substitute class type parameters using the receiver's type args
+                            // (`Box<String>.value` -> String); the declared source field type
+                            // (`T value`) is recorded by the parser as `field:<Class>.<name>`.
+                            let mut csub: BTreeMap<String, TyInfo> = BTreeMap::new();
+                            let recv_inferred = self.infer(a, None);
+                            let recv_ty = self.rt(&recv_inferred);
+                            if let TyInfo::Class(_, args) = &recv_ty {
+                                let args_r: Vec<TyInfo> = args.iter().map(|x| self.rt(x)).collect();
+                                for (tp, a) in sd.tparams.iter().zip(args_r.iter()) {
+                                    csub.insert(tp.clone(), a.clone());
+                                }
+                            }
+                            if let Some(src_ty) = self.field_decl_type(&cn, fname) {
+                                let ft = parse_type(&src_ty);
+                                let sub = self.rt(&subst(&ft, &csub));
+                                if !matches!(sub, TyInfo::Unknown) { return sub; }
+                            }
+                            return self.rt(&subst(&ty_from_coarse(*t), &csub));
+                        }
+                    }
                     if let Some(t) = self.try_field(&cn, fname) {
                         return t;
                     }
@@ -1007,10 +1073,21 @@ impl<'a> Ctx<'a> {
             let cls = &name["__new_".len()..];
             let base = cls.split('<').next().unwrap_or(cls);
             let q = qualify(base);
-            // infer constructor type arguments: `new ArrayList<>()` wrapped by __jvm_typed handles
-            // the declared type; here fall back to raw class.
+            // Generic user class construction `new Box<String>(...)`: parse explicit type args.
+            let mut targs: Vec<TyInfo> = Vec::new();
+            if let Some(lt) = cls.find('<') {
+                if cls.ends_with('>') {
+                    let inner = &cls[lt + 1..cls.len() - 1];
+                    if !inner.trim().is_empty() {
+                        for part in inner.split(',') {
+                            let pt = part.trim();
+                            if !pt.is_empty() { targs.push(parse_type(pt)); }
+                        }
+                    }
+                }
+            }
             let _ = args.iter().map(|a| self.infer(a, None)).collect::<Vec<_>>();
-            return TyInfo::Class(q, Vec::new());
+            return TyInfo::Class(q, targs);
         }
         // Static/qualified call: `Collectors.toList()`, `List.of()`, `String.valueOf()`, ...
         if let Some((owner, method)) = name.rsplit_once('.') {
@@ -1170,7 +1247,13 @@ impl<'a> Ctx<'a> {
                 if let Some(sd) = self.find_struct(cn) {
                     if let Some(m) = sd.methods.iter().find(|m| m.name == name && m.params.len() == args.len()) {
                         let saved = self.env.clone();
-                        let ps: Vec<TyInfo> = m.params.iter().map(|(_, t)| ty_from_coarse(*t)).collect();
+                        // Map the class's type parameters to the receiver's type arguments so
+                        // `Box<String>.get()` returns `String` (and `T value` is `String`).
+                        let mut csub: BTreeMap<String, TyInfo> = BTreeMap::new();
+                        for (tp, a) in sd.tparams.iter().zip(cargs.iter()) {
+                            csub.insert(tp.clone(), self.rt(a));
+                        }
+                        let ps: Vec<TyInfo> = m.params.iter().map(|(_, t)| subst(&ty_from_coarse(*t), &csub)).collect();
                         for (i, a) in args.iter().enumerate() {
                             let pat = ps.get(i).cloned().unwrap_or(TyInfo::Unknown);
                             let expected_fn = self.fn_expected(&pat);
@@ -1188,7 +1271,14 @@ impl<'a> Ctx<'a> {
                             self.bind(&at, &pat);
                         }
                         self.env = saved;
-                        return ty_from_coarse(m.ret);
+                        // Prefer the declared source return type (`T get()`) so generic class
+                        // methods instantiate (`Box<String>.get()` -> String).
+                        if let Some(src_ret) = self.method_decl_ret(cn, name) {
+                            let rt = parse_type(&src_ret);
+                            let sub = self.rt(&subst(&rt, &csub));
+                            if !matches!(sub, TyInfo::Unknown) { return sub; }
+                        }
+                        return self.rt(&subst(&ty_from_coarse(m.ret), &csub));
                     }
                 }
                 // External JDK method on the class or its supertypes.
@@ -1343,11 +1433,19 @@ pub fn analyze(ast: &Ast, table: &TypeTable) -> Analysis {
     for sd in &ast.structs {
         let mut ci = ClassInfo {
             name: sd.name.clone(),
-            fields: sd.fields.iter().map(|(n, t)| DeclInfo { name: n.clone(), ty: ty_from_coarse(*t) }).collect(),
+            fields: sd.fields.iter().map(|(n, t)| {
+                let ti = ast.declared_var_types.get(&format!("field:{}.{}", sd.name, n))
+                    .map(|s| parse_type(s)).unwrap_or_else(|| ty_from_coarse(*t));
+                DeclInfo { name: n.clone(), ty: ti }
+            }).collect(),
             methods: Vec::new(),
         };
         for m in &sd.methods {
-            ci.methods.push(analyze_func(ast, table, Some(sd), m, &[]));
+            let mut fi = analyze_func(ast, table, Some(sd), m, &[]);
+            if let Some(src_ret) = ast.declared_var_types.get(&format!("method:{}.{}", sd.name, m.name)) {
+                fi.ret = parse_type(src_ret);
+            }
+            ci.methods.push(fi);
         }
         out.classes.push(ci);
     }
@@ -1357,10 +1455,15 @@ pub fn analyze(ast: &Ast, table: &TypeTable) -> Analysis {
 fn analyze_func(ast: &Ast, table: &TypeTable, cls: Option<&StructDecl>, f: &crate::Func, _extra: &[DeclInfo]) -> FunctionInfo {
     let mut ctx = Ctx::new(ast, table);
     if let Some(sd) = cls {
+        // Map the class's own type parameters to TypeVars so member signatures like `T get()`
+        // carry the type variable for instantiation at generic call sites.
+        for tp in &sd.tparams {
+            ctx.cls_subst.insert(tp.clone(), TyInfo::TypeVar(tp.clone()));
+        }
         for (n, t) in &sd.fields {
             ctx.env.insert(format!("this.{}", n), ty_from_coarse(*t));
         }
-        ctx.env.insert(String::from("this"), TyInfo::Class(sd.name.clone(), Vec::new()));
+        ctx.env.insert(String::from("this"), TyInfo::Class(sd.name.clone(), sd.tparams.iter().map(|t| TyInfo::TypeVar(t.clone())).collect()));
     }
     let mut params = Vec::new();
     for (n, t) in &f.params {
@@ -1387,7 +1490,12 @@ fn walk_stmts(ctx: &mut Ctx, body: &[Stmt]) {
 fn walk_stmt(ctx: &mut Ctx, st: &Stmt) {
     match st {
         Stmt::Let(n, dt, e) => {
-            let decl = dt.map(ty_from_coarse);
+            // Prefer the parser's declared source type name (`List<Person>`, `String[]`, ...):
+            // the coarse `Ty` lost generics/array info.
+            let decl = match ctx.ast.declared_var_types.get(n) {
+                Some(src_ty) if !src_ty.is_empty() => Some(parse_type(src_ty)),
+                _ => dt.map(ty_from_coarse),
+            };
             let t = ctx.infer(e, decl.as_ref());
             let t = if let Some(d) = decl {
                 if matches!(t, TyInfo::Unknown) {

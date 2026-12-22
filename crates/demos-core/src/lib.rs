@@ -8474,7 +8474,11 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
             // `new T[n]` -> record the length expression so indexing uses O(1) bounded array
             // ops (ArrOp) instead of the O(n) list/dict fallback.
             if let Expr::Call(fname, cargs) = e {
-                if fname == "__zeros" && cargs.len() == 1 {
+                // Only numeric arrays use the bounded `ArrOp` (i64 slots); string/object arrays
+                // stay on the generic list representation (typed values, not integer slots).
+                let declared = em.var_type_names.get(n).cloned().unwrap_or_default();
+                let non_numeric = declared.ends_with("[]") && !matches!(declared.as_str(), "int[]" | "long[]" | "short[]" | "byte[]" | "char[]" | "boolean[]" | "double[]" | "float[]");
+                if fname == "__zeros" && cargs.len() == 1 && !non_numeric {
                     em.array_len.borrow_mut().insert(n.clone(), cargs[0].clone());
                 }
             }

@@ -962,6 +962,23 @@ impl P {
     fn eat_op(&mut self, s: &str) -> Result<(), String> {
         if self.at_op(s) { self.i += 1; Ok(()) } else { Err(alloc::format!("demo: expected `{}`", s)) }
     }
+    /// Reconstruct a type expression's source text from tokens `[from, to)`.
+    fn ty_text_range(&self, from: usize, to: usize) -> String {
+        let mut out = String::new();
+        for tk in &self.t[from.min(self.t.len())..to.min(self.t.len())] {
+            match tk {
+                Tk::Id(w) => out.push_str(w),
+                Tk::Op(o) => {
+                    if *o == "," { out.push_str(", "); } else { out.push_str(o); }
+                }
+                Tk::Str(s) => out.push_str(s),
+                Tk::Num(n) => out.push_str(&alloc::format!("{}", n)),
+                Tk::Eof => {}
+            }
+        }
+        out
+    }
+
     fn ident(&mut self) -> Result<String, String> {
         match self.bump() { Tk::Id(n) => Ok(n), _ => Err("demo: expected identifier".to_string()) }
     }
@@ -2032,6 +2049,7 @@ impl P {
                 }
                 continue;
             }
+            let ty_start = self.i;
             let mt = self.ty()?;
             // Generic return/field type in a member: `Task<int> f()`, `List<String> xs;`
             if self.at_op("<") {
@@ -2050,6 +2068,7 @@ impl P {
                 self.i += 1;
                 if self.at_op("]") { self.i += 1; }
             }
+            let ty_text = self.ty_text_range(ty_start, self.i);
             let mname = self.ident()?;
             if self.at_op("<") && matches!(self.peek_n(1), Tk::Id(_)) {
                 let mut depth = 0i32;
@@ -2065,6 +2084,9 @@ impl P {
                 if matches!(self.t.get(j), Some(Tk::Op(o)) if *o == "(") { self.i = j; }
             }
             if self.at_op("(") {
+                if self.syn.host_jvm && !ty_text.is_empty() {
+                    self.declared_var_types.insert(alloc::format!("method:{}.{}", name, mname), ty_text.clone());
+                }
                 let (params, ret) = self.parse_sig()?;
                 if is_async { self.async_names.push(alloc::format!("{}__{}", name, mname)); }
                 // C# generic constraint clause `where T : IComparable<T>` on a member method.
@@ -2133,6 +2155,9 @@ impl P {
             } else {
                 for (an, vals) in member_anns { self.ann_uses.push(crate::AnnUse { target: alloc::format!("field:{}.{}", name, mname), name: an, values: vals }); }
                 fields.push((mname.clone(), mt));
+                if self.syn.host_jvm && !ty_text.is_empty() {
+                    self.declared_var_types.insert(alloc::format!("field:{}.{}", name, mname), ty_text.clone());
+                }
                 if is_static { self.static_fields.push((name.clone(), mname.clone())); }
                 if self.at_op("=") {
                     self.i += 1;
@@ -2612,11 +2637,15 @@ impl P {
                 if self.syn.host_clr && self.at_op("?") { self.i += 1; }
                 // C/Java array type: `int[] a` — consume `[]` after the type keyword. An array
                 // local holds a list reference, so its type is Unit (a reference), not a scalar.
-                while self.at_op("[") { self.i += 1; if self.at_op("]") { self.i += 1; } decl_ty = Some(Ty::Unit); }
+                let mut arr_suffix = false;
+                while self.at_op("[") { self.i += 1; if self.at_op("]") { self.i += 1; } decl_ty = Some(Ty::Unit); arr_suffix = true; }
                 // nullable type annotation `String? s` (Kotlin/Dart).
                 if (self.syn.kotlin || self.syn.dart) && self.at_op("?") { self.i += 1; }
                 // `let x: int = ...` optional type annotation
                 let name = self.ident()?;
+                if self.syn.host_jvm && arr_suffix {
+                    self.declared_var_types.insert(name.clone(), alloc::format!("{}[]", w));
+                }
                 let ann_name = if self.at_op(":") {
                     self.i += 1;
                     // remember the raw type name for sealed `when` exhaustiveness checking
@@ -2686,6 +2715,9 @@ impl P {
                         init = Expr::Call(String::from("__jvm_typed"), alloc::vec![Expr::Str(alloc::format!("{}<{}>", base_ty, inner)), init]);
                     }
                     self.end_stmt()?;
+                    if self.syn.host_jvm {
+                        self.declared_var_types.insert(varname.clone(), alloc::format!("{}<{}>", base_ty, inner));
+                    }
                     let e = match full_ty { Some(ty) => Expr::Call(String::from("__as_type"), alloc::vec![Expr::Str(ty), init]), None => init };
                     return Ok(Stmt::Let(varname, None, e));
                 }
@@ -2738,6 +2770,9 @@ impl P {
                 // `java.util.List` from `Files.readAllLines` is a host object, not an internal list).
                 if self.syn.host_jvm && matches!(base_ty.as_str(), "List" | "Set" | "Map" | "Collection" | "ArrayList" | "HashSet" | "HashMap") {
                     init = Expr::Call(String::from("__jvm_typed"), alloc::vec![Expr::Str(alloc::format!("{}<{}>", base_ty, inner)), init]);
+                }
+                if self.syn.host_jvm {
+                    self.declared_var_types.insert(varname.clone(), alloc::format!("{}<{}>", base_ty, inner));
                 }
                 self.end_stmt()?;
                 let e = match full_ty { Some(ty) => Expr::Call(String::from("__as_type"), alloc::vec![Expr::Str(ty), init]), None => init };
@@ -4625,22 +4660,23 @@ impl P {
                     self.i += 1;
                     tyn = self.ident()?;
                 }
-                // Generic type arguments: `new Box<Integer>()` (also `new Box<>()`).
+                // Generic type arguments: `new Box<Integer>()` / `new Box<>()` — capture the
+                // text so the semantic layer can instantiate user generic classes.
+                let mut new_targs = String::new();
                 if self.at_op("<") {
                     let mut depth = 0i32;
                     while !matches!(self.peek(), Tk::Eof) {
-                        if self.at_op("<") { depth += 1; }
-                        else if self.at_op(">") { depth -= 1; if depth == 0 { self.i += 1; break; } }
-                        self.i += 1;
-                    }
-                }
-                // Optional generic args `new ArrayList<>()` / `new List<T>()` — skip `<...>`.
-                if self.at_op("<") {
-                    let mut depth = 0i32;
-                    while !matches!(self.peek(), Tk::Eof) {
-                        if self.at_op("<") { depth += 1; }
-                        else if self.at_op(">") { depth -= 1; if depth == 0 { self.i += 1; break; } }
-                        self.i += 1;
+                        if self.at_op("<") { depth += 1; if depth > 1 { new_targs.push('<'); } self.i += 1; }
+                        else if self.at_op(">") { depth -= 1; if depth == 0 { self.i += 1; break; } new_targs.push('>'); self.i += 1; }
+                        else {
+                            match self.peek().clone() {
+                                Tk::Id(w) => { new_targs.push_str(&w); self.i += 1; }
+                                Tk::Op(",") => { new_targs.push(','); self.i += 1; }
+                                Tk::Op(".") => { self.i += 1; }
+                                Tk::Op("?") => { self.i += 1; }
+                                _ => { self.i += 1; }
+                            }
+                        }
                     }
                 }
                 let mut ctor_args: alloc::vec::Vec<Expr> = alloc::vec::Vec::new();
@@ -4731,10 +4767,18 @@ impl P {
                 }
                 // Common generic collections start empty (a list cell) so `.add/.get/.size` work;
                 // other `new T()` stays a struct construction.
+                if matches!(tyn.as_str(), "ArrayList"|"List"|"LinkedList"|"Vector"|"MutableList"|"Array") && self.syn.host_jvm {
+                    // JVM-hosted: keep the generic arguments on the list construction so the
+                    // semantic layer can type `var xs = new ArrayList<String>()` (emission still
+                    // lowers `__new_ArrayList<T>` to an internal list).
+                    let tname = if !new_targs.is_empty() && !new_targs.contains('?') { alloc::format!("{}<{}>", tyn, new_targs) } else { tyn.clone() };
+                    return Ok(Expr::Call(alloc::format!("__new_{}", tname), ctor_args));
+                }
                 if matches!(tyn.as_str(), "ArrayList"|"List"|"LinkedList"|"Vector"|"MutableList"|"Array") {
                     return Ok(Expr::List(Vec::new()));
                 }
-                Ok(Expr::Call(alloc::format!("__new_{}", tyn), ctor_args))
+                let tname = if !new_targs.is_empty() && !new_targs.contains('?') { alloc::format!("{}<{}>", tyn, new_targs) } else { tyn.clone() };
+                Ok(Expr::Call(alloc::format!("__new_{}", tname), ctor_args))
             }
             Tk::Id(w) if is_type_keyword(&w) && matches!(self.peek(), Tk::Op(".")) => {
                 // Type keyword used as a static receiver: `int.Parse`, `string.Format`, `double.Parse`.
