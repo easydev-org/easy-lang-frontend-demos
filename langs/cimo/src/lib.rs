@@ -30,7 +30,8 @@
 //!     concept conjunction/disjunction, leading/trailing `requires` clauses and constraint subsumption;\n//!     heap structs (`new T()`), linked native structures (`Node* next`), `new int[n]`/`new T[n]`,\n//!     pointer arithmetic (`p + k`, `*(q - 1)`, writes through `*q`) in both runtime and `constexpr`\n//!     evaluation (`static_assert`), and `consteval` constant contexts; single-TU
 //!     separate-compilation constructs: function/template prototypes merged with definitions,
 //!     `export module`/`export` declarations, out-of-line member definitions (`int Box::get()`),
-//!     header-unit `import "..."` lines, and ambiguous unrelated-constraint rejection.
+//!     header-unit `import "..."` lines, and ambiguous unrelated-constraint rejection; multi-file
+//!     module/header graphs are flattened by the host linker (`cppmod::link_cpp_modules`).
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
 
@@ -216,7 +217,7 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
     let toks = tokenize(&cleaned)?;
     let mut p = P { t: toks, i: 0, cur_fields: Vec::new(), cur_locals: Vec::new(), enums: Vec::new(),
         class_params: alloc::collections::BTreeMap::new(), func_params: alloc::collections::BTreeMap::new(),
-        meta_classes: Vec::new(), proto_funcs: alloc::collections::BTreeMap::new(), out_of_line_methods: Vec::new(), meta_funcs: Vec::new(), meta_func_specs: Vec::new(), meta_consts: alloc::collections::BTreeMap::new(),
+        meta_classes: Vec::new(), const_heap_pool: core::cell::RefCell::new(alloc::collections::BTreeMap::new()), arr_writeback: Vec::new(), proto_funcs: alloc::collections::BTreeMap::new(), out_of_line_methods: Vec::new(), meta_funcs: Vec::new(), meta_func_specs: Vec::new(), meta_consts: alloc::collections::BTreeMap::new(),
         meta_cache: alloc::collections::BTreeMap::new(), generated_structs: Vec::new(), generated_funcs: Vec::new(),
         concrete_funcs: alloc::collections::BTreeSet::new(), decl_params: Vec::new(), cur_consts: Vec::new(),
         last_was_meta: false, in_template: false, inst_depth: 0, last_pattern: None, known_templates: Vec::new(), last_func_spec: None,
@@ -2277,6 +2278,12 @@ struct P {
     class_params: alloc::collections::BTreeMap<String, Vec<TParam>>,
     func_params: alloc::collections::BTreeMap<String, Vec<TParam>>,
     meta_classes: Vec<MetaClass>,
+    /// Shared constexpr heap blocks for array/pointer arguments passed across constant
+    /// function calls (each callee gets a fresh MetaEnv; heap blocks are pooled here).
+    const_heap_pool: core::cell::RefCell<alloc::collections::BTreeMap<i64, Vec<i64>>>,
+    /// Constexpr array-argument writebacks: pending `(caller var, mutated heap block)` copies
+    /// applied to the caller's `MetaEnv` after a constant function call.
+    arr_writeback: Vec<(String, Vec<i64>)>,
     /// Prototype declarations (`int f(int);`) seen so far: name -> function index.
     proto_funcs: alloc::collections::BTreeMap<String, usize>,
     /// Out-of-line member definitions `int Box::get() { ... }` (class, method) applied to
@@ -4393,7 +4400,7 @@ impl P {
             if toks.is_empty() { return Err("cimo: empty fold operand".into()); }
             let mut sub = P { t: toks.to_vec(), i: 0, cur_fields: Vec::new(), cur_locals: Vec::new(), enums: Vec::new(),
                 class_params: alloc::collections::BTreeMap::new(), func_params: alloc::collections::BTreeMap::new(),
-                meta_classes: Vec::new(), proto_funcs: alloc::collections::BTreeMap::new(), out_of_line_methods: Vec::new(), meta_funcs: Vec::new(), meta_func_specs: Vec::new(), meta_consts: alloc::collections::BTreeMap::new(),
+                meta_classes: Vec::new(), const_heap_pool: core::cell::RefCell::new(alloc::collections::BTreeMap::new()), arr_writeback: Vec::new(), proto_funcs: alloc::collections::BTreeMap::new(), out_of_line_methods: Vec::new(), meta_funcs: Vec::new(), meta_func_specs: Vec::new(), meta_consts: alloc::collections::BTreeMap::new(),
                 meta_cache: alloc::collections::BTreeMap::new(), generated_structs: Vec::new(), generated_funcs: Vec::new(),
                 concrete_funcs: alloc::collections::BTreeSet::new(), decl_params: Vec::new(), cur_consts: Vec::new(),
                 last_was_meta: false, in_template: false, inst_depth: 0, last_pattern: None, known_templates: Vec::new(), last_func_spec: None,
@@ -5932,6 +5939,10 @@ impl P {
                             }
                         }
                     }
+                    // Array parameter: the pointer variable holds a synthetic heap address.
+                    if let Some(addr) = env.vals.get(name0) {
+                        if let Some(block) = env.heap.borrow().get(addr) { return block.get(idx as usize).copied(); }
+                    }
                     let name = env.aliases.get(name0).unwrap_or(name0);
                     let arr = env.arrays.get(name)?;
                     return arr.get(idx as usize).copied();
@@ -6000,7 +6011,28 @@ impl P {
             Expr::Call(n, args) => {
                 // builtins
                 let mut vals = Vec::new();
-                for a in args { vals.push(ev(self, a, env)?); }
+                // Array arguments (`sum(a, 3)` where `a` is a local array): pass the array as a
+                // synthetic const-heap address (copy-in / copy-out around the call) so the callee
+                // can index through its pointer parameter.
+                let mut arr_args: Vec<(usize, String, i64)> = Vec::new();
+                for a in args {
+                    if let Expr::Var(v) = a {
+                        // `a` is a local array in `env.arrays` but the callee expects a pointer:
+                        // when the expression is NOT a known array parameter (not in vals), pass a
+                        // synthetic const-heap address of a copy of the elements.
+                        if !env.vals.contains_key(v) {
+                            if let Some(arr) = env.arrays.get(v) {
+                                let addr = env.alloc_addr();
+                                env.heap.borrow_mut().insert(addr, arr.clone());
+                                self.const_heap_pool.borrow_mut().insert(addr, arr.clone());
+                                arr_args.push((vals.len(), v.clone(), addr));
+                                vals.push(addr);
+                                continue;
+                            }
+                        }
+                    }
+                    vals.push(ev(self, a, env)?);
+                }
                 match n.as_str() {
                     "__ternary" if vals.len() == 3 => return Some(if vals[0] != 0 { vals[1] } else { vals[2] }),
                     "min" if vals.len() == 2 => return Some(vals[0].min(vals[1])),
@@ -6009,7 +6041,16 @@ impl P {
                     _ => {}
                 }
                 // user constexpr function / generated meta function
-                self.eval_named_func_const(n, &vals, depth + 1)
+                let r = self.eval_named_func_const(n, &vals, depth + 1);
+                // Copy-out: record mutated array arguments for the caller's env (applied after
+                // the enclosing statement so the caller observes the updates).
+                if !arr_args.is_empty() {
+                    let heap = env.heap.borrow();
+                    for (_i, v, addr) in arr_args {
+                        if let Some(block) = heap.get(&addr) { self.arr_writeback.push((v, block.clone())); }
+                    }
+                }
+                r
             }
             _ => None,
         }
@@ -6060,19 +6101,42 @@ impl P {
             for (i, (pn, _)) in f.params.iter().enumerate() {
                 env.vals.insert(pn.clone(), *vals.get(i).unwrap_or(&0));
             }
+            // Array/pointer arguments are passed as synthetic heap addresses: share the pooled
+            // heap blocks with the callee and copy mutations back afterwards.
+            *env.heap.borrow_mut() = self.const_heap_pool.borrow().clone();
             let body = f.body.clone();
             // A `consteval` function is always evaluated in a constant context (`if consteval`).
             let prev_ce = core::mem::replace(&mut self.cur_consteval, self.consteval_funcs.contains(name));
             let r = self.eval_stmts_const(&body, &mut env, depth + 1);
             self.cur_consteval = prev_ce;
+            // Copy any heap mutations (e.g. `p[0] = 99` on an array parameter) back to the pool.
+            {
+                let mut pool = self.const_heap_pool.borrow_mut();
+                for (addr, block) in env.heap.borrow().iter() {
+                    if let Some(slot) = pool.get_mut(addr) { *slot = block.clone(); }
+                }
+            }
             if let Ok(Some(v)) = r { return Some(v); }
         }
         None
     }
 
+    fn flush_arr_writeback(&mut self, env: &mut MetaEnv) {
+        let wb = core::mem::take(&mut self.arr_writeback);
+        for (name, block) in wb { env.arrays.insert(name, block); }
+    }
+
     fn eval_stmts_const(&mut self, body: &[Stmt], env: &mut MetaEnv, depth: usize) -> Result<Option<i64>, ()> {
         if depth > 1024 { return Err(()); }
         for st in body {
+            let r = self.eval_stmt_const(st, env, depth);
+            self.flush_arr_writeback(env);
+            if let Some(v) = r? { return Ok(Some(v)); }
+        }
+        Ok(None)
+    }
+
+    fn eval_stmt_const(&mut self, st: &Stmt, env: &mut MetaEnv, depth: usize) -> Result<Option<i64>, ()> {
             match st {
                 Stmt::Let(n, _, Expr::List(xs)) => {
                     let mut vals = Vec::new();
@@ -6119,7 +6183,7 @@ impl P {
                         if cn2 == "__arr_new" {
                             let len = self.eval_const_ast(ca2.first().ok_or(())?, env, depth + 1).ok_or(())?.max(0) as usize;
                             env.arrays.insert(n.clone(), alloc::vec![0i64; len]);
-                            continue;
+                            return Ok(None);
                         }
                     }
                     if let Expr::List(xs) = target {
@@ -6158,7 +6222,7 @@ impl P {
                                 let u = (off + idx) as usize;
                                 if u >= block.len() { block.resize(u + 1, 0); }
                                 block[u] = val;
-                                continue;
+                                return Ok(None);
                             }
                         }
                         let canon = env.aliases.get(name0).cloned().unwrap_or_else(|| name0.clone());
@@ -6196,10 +6260,9 @@ impl P {
                 }
                 Stmt::Block(b) => { if let Some(v) = self.eval_stmts_const(b, env, depth + 1)? { return Ok(Some(v)); } }
                 Stmt::ExprStmt(e) => { let _ = self.eval_const_ast(e, env, depth + 1); }
-                Stmt::Break => break,
+                Stmt::Break => {}
                 _ => return Err(()),
             }
-        }
         Ok(None)
     }
 
