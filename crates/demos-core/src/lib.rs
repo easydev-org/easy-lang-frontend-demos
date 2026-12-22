@@ -246,7 +246,8 @@ fn is_lib_class(n: &str) -> bool {
         | "Integer" | "Long" | "Int32" | "Console" | "Double" | "Float" | "Short" | "Byte" | "System"
         | "int" | "long" | "double" | "float" | "bool" | "string" | "char" | "decimal"
         | "JSON" | "Object" | "Array" | "Number" | "Date" | "RegExp" | "Promise" | "Task" | "Thread"
-        | "Locale" | "Currency" | "BigInt" | "Proxy" | "Method" | "InvocationHandler")
+        | "Locale" | "Currency" | "BigInt" | "Proxy" | "Method" | "InvocationHandler"
+        | "Executors" | "ExecutorService" | "Future" | "Callable" | "Runnable" | "Thread")
 }
 
 /// A constant value of an annotation member (`@Info("hi")`, `@Info(n = 3)`): literal form only
@@ -379,6 +380,9 @@ struct Emitter {
     /// such a variable emits the O(1) `ArrOp` (bounded) form instead of a dict/list op, so array
     /// element reads/writes are constant-time (the list-dict fallback is O(n) per access).
     array_len: core::cell::RefCell<BTreeMap<String, Expr>>,
+    /// Class fields initialized with `new T[n]` (`__zeros(n)`): field name -> length expression.
+    /// Indexing such a field uses the O(1) bounded `ArrOp` form just like a local array.
+    field_array_len: core::cell::RefCell<BTreeMap<String, Expr>>,
     /// method name -> the classes that declare a method of that name (so a chain walk can pick the
     /// most-derived declaration).
     meth_owners: BTreeMap<String, Vec<String>>,
@@ -564,6 +568,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         var_kinds: core::cell::RefCell::new(BTreeMap::new()),
         int_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         array_len: core::cell::RefCell::new(BTreeMap::new()),
+        field_array_len: core::cell::RefCell::new(BTreeMap::new()),
         meth_owners: BTreeMap::new(),
         externs: ast.externs.iter().cloned().collect(),
         overloads: BTreeMap::new(),
@@ -743,6 +748,19 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
             }
         }
     }
+    // Discover class fields initialized with `new T[n]` (`__zeros(n)` in `__fieldinit` or
+    // `__static_init`): record field name -> length expression for bounded array indexing.
+    for s in &ast.structs {
+        for m in &s.methods {
+            for st in &m.body {
+                if let Stmt::FieldAssign(_, fname, Expr::Call(cn, cargs)) = st {
+                    if cn == "__zeros" && cargs.len() == 1 {
+                        em.field_array_len.borrow_mut().insert(fname.clone(), cargs[0].clone());
+                    }
+                }
+            }
+        }
+    }
     // Seed: non-template functions keep their names; template declarations are recorded for later.
     let mut templates: BTreeMap<String, Func> = BTreeMap::new();
     let mut ordered: Vec<Func> = Vec::new();
@@ -800,6 +818,11 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 // A `static main()`/`main(String[])`/`Main()` entry must be callable with zero args;
                 // drop any parameters from the entry signature (unused for our entry convention).
                 if is_entry { m2.params.clear(); }
+                // Static fields live on one per-class instance object (`__static_<Class>`). Static
+                // methods receive it as a hidden leading `this` parameter so reads/writes are shared.
+                else if em.static_classes.iter().any(|c| c == &s.name) {
+                    m2.params.insert(0, (String::from("this"), Ty::Unit));
+                }
             } else {
                 m2.name = alloc::format!("{}__{}", s.name, m.name);
                 // Prepend the receiver as `this` (a REFERENCE to the instance; Unit -> reference slot).
@@ -5391,11 +5414,22 @@ fn jamo_conc_class_of(em: &Emitter, e: &Expr) -> Option<&'static str> {
             c.rsplit('.').next().unwrap_or(&c).trim_end_matches("<>").to_string()
         }
         Expr::Call(n, _) => {
-            let raw = n.strip_prefix("__new_").unwrap_or(n);
-            raw.rsplit('.').next().unwrap_or(raw).trim_end_matches("<>").to_string()
+            // Dotted static factories / accessors (`Thread.currentThread()`, `Executors.newX()`).
+            if n == "Thread.currentThread" { String::from("Thread") }
+            else if n.starts_with("Executors.") { String::from("ExecutorService") }
+            else {
+                let raw = n.strip_prefix("__new_").unwrap_or(n);
+                raw.rsplit('.').next().unwrap_or(raw).trim_end_matches("<>").to_string()
+            }
         }
         Expr::Method(r, m, _) if m == "withInitial" => {
             if matches!(&**r, Expr::Var(v) if v == "ThreadLocal") { String::from("ThreadLocal") } else { return None; }
+        }
+        Expr::Method(r, m, _) if matches!(&**r, Expr::Var(v) if v == "Thread") && m == "currentThread" => String::from("Thread"),
+        Expr::Method(r, m, _) if matches!(&**r, Expr::Var(v) if v == "Executors") && m.starts_with("new") => String::from("ExecutorService"),
+        Expr::Method(r, m, _) if matches!(m.as_str(), "submit" | "submitAll") => {
+            // Future result of ExecutorService.submit; only when the receiver is an executor.
+            if jamo_conc_class_of(em, r) == Some("ExecutorService") { String::from("Future") } else { return None; }
         }
         _ => return None,
     };
@@ -5408,6 +5442,7 @@ fn jamo_conc_class_of(em: &Emitter, e: &Expr) -> Option<&'static str> {
         "ArrayBlockingQueue" => "ArrayBlockingQueue", "ConcurrentLinkedDeque" => "ConcurrentLinkedDeque",
         "ReentrantLock" => "ReentrantLock", "Semaphore" => "Semaphore",
         "ThreadLocal" => "ThreadLocal", "TimeUnit" => "TimeUnit",
+        "Thread" => "Thread", "ExecutorService" => "ExecutorService", "Future" => "Future",
         _ => return None,
     })
 }
@@ -5432,11 +5467,64 @@ fn jamo_conc_method(
     let obj = |b: &mut FnBuilder, owner: &str, m: &str, desc: &str, vals: &[u32], ty: Ty| -> u32 {
         b.call_extern(&jvm_sym_obj(owner, m, desc), vals, ty)
     };
+    let iface = |b: &mut FnBuilder, owner: &str, m: &str, desc: &str, vals: &[u32], ty: Ty| -> u32 {
+        b.call_extern(&jvm_sym_iface(owner, m, desc), vals, ty)
+    };
     let boxed = |b: &mut FnBuilder, e: &Expr, v: u32| -> u32 { jvm_box_arg(em, b, e, v) };
     let static_t = |b: &mut FnBuilder, owner: &str, m: &str, desc: &str, vals: &[u32], ty: Ty| -> u32 {
         b.call_extern(&jvm_sym_type(owner, m, desc), vals, ty)
     };
     match cls {
+        "Thread" => {
+            let owner = "java/lang/Thread";
+            match name {
+                "getName" if av.is_empty() => return Ok(Some(obj(b, owner, "getName", "()Ljava/lang/String;", &[recv], Ty::Str))),
+                "setName" if av.len() == 1 => { obj(b, owner, "setName", "(Ljava/lang/String;)V", &[recv, av[0]], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+                "start" if av.is_empty() => { obj(b, owner, "start", "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+                "join" if av.is_empty() => { obj(b, owner, "join", "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+                "run" if av.is_empty() => { obj(b, owner, "run", "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+                "isAlive" if av.is_empty() => return Ok(Some(obj(b, owner, "isAlive", "()Z", &[recv], Ty::Bool))),
+                "interrupt" if av.is_empty() => { obj(b, owner, "interrupt", "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+                _ => {}
+            }
+        }
+        "ExecutorService" => {
+            let owner = "java/util/concurrent/ExecutorService";
+            match name {
+                "submit" if av.len() == 1 => {
+                    // Lift-lambda args arrive as closure refs; the functional-interface adapter
+                    // implements both Runnable and Callable, so submit through the Callable
+                    // overload (its `call()` returns the lambda's value for `Future.get`).
+                    let a = b.call_extern("ext/jvm/stream-adapter(J)J", &[av[0]], Ty::I64);
+                    let fut = iface(b, owner, "submit", "(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/Future;", &[recv, a], Ty::I64);
+                    return Ok(Some(fut));
+                }
+                "execute" if av.len() == 1 => {
+                    let a = b.call_extern("ext/jvm/stream-adapter(J)J", &[av[0]], Ty::I64);
+                    iface(b, owner, "execute", "(Ljava/lang/Runnable;)V", &[recv, a], Ty::Unit);
+                    return Ok(Some(b.const_i64(0)));
+                }
+                "shutdown" if av.is_empty() => { iface(b, owner, "shutdown", "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+                "shutdownNow" if av.is_empty() => return Ok(Some(iface(b, owner, "shutdownNow", "()Ljava/util/List;", &[recv], Ty::I64))),
+                "isShutdown" if av.is_empty() => return Ok(Some(iface(b, owner, "isShutdown", "()Z", &[recv], Ty::Bool))),
+                "isTerminated" if av.is_empty() => return Ok(Some(iface(b, owner, "isTerminated", "()Z", &[recv], Ty::Bool))),
+                "awaitTermination" if av.len() == 2 => return Ok(Some(iface(b, owner, "awaitTermination", "(JLjava/util/concurrent/TimeUnit;)Z", &[recv, av[0], av[1]], Ty::Bool))),
+                _ => {}
+            }
+        }
+        "Future" => {
+            let owner = "java/util/concurrent/Future";
+            match name {
+                "get" if av.is_empty() => {
+                    let raw = iface(b, owner, "get", "()Ljava/lang/Object;", &[recv], Ty::I64);
+                    return Ok(Some(b.call_extern("ext/jvm/unbox(J)J", &[raw], Ty::I64)));
+                }
+                "isDone" if av.is_empty() => return Ok(Some(iface(b, owner, "isDone", "()Z", &[recv], Ty::Bool))),
+                "isCancelled" if av.is_empty() => return Ok(Some(iface(b, owner, "isCancelled", "()Z", &[recv], Ty::Bool))),
+                "cancel" if av.len() == 1 => return Ok(Some(iface(b, owner, "cancel", "(Z)Z", &[recv, av[0]], Ty::Bool))),
+                _ => {}
+            }
+        }
         "AtomicInteger" | "AtomicLong" => {
             let owner = if cls == "AtomicInteger" { "java/util/concurrent/atomic/AtomicInteger" } else { "java/util/concurrent/atomic/AtomicLong" };
             let d1 = if cls == "AtomicInteger" { "(I)I" } else { "(J)J" };
@@ -6004,6 +6092,33 @@ fn emit_host_jvm_static(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Exp
             b.call_extern("ext/jvm/null-obj(J)J", &[v], Ty::I64)
         } else { boxed(b, e, v) }
     };
+    // java.util.concurrent.Executors / java.lang.Thread static calls.
+    if cls == "Executors" {
+        let owner = "java/util/concurrent/Executors";
+        let (m, d): (&str, &str) = match q {
+            "newFixedThreadPool" if args.len() == 1 => ("newFixedThreadPool", "(I)Ljava/util/concurrent/ExecutorService;"),
+            "newSingleThreadExecutor" if args.is_empty() => ("newSingleThreadExecutor", "()Ljava/util/concurrent/ExecutorService;"),
+            "newCachedThreadPool" if args.is_empty() => ("newCachedThreadPool", "()Ljava/util/concurrent/ExecutorService;"),
+            "newWorkStealingPool" => ("newWorkStealingPool", "()Ljava/util/concurrent/ExecutorService;"),
+            _ => return Ok(None),
+        };
+        let mut av = Vec::new();
+        for a in args { av.push(emit_expr(em, b, a)?); }
+        return Ok(Some(b.call_extern(&jvm_sym_type(owner, m, d), &av, Ty::I64)));
+    }
+    if cls == "Thread" {
+        match q {
+            "currentThread" if args.is_empty() => {
+                return Ok(Some(b.call_extern(&jvm_sym_type("java/lang/Thread", "currentThread", "()Ljava/lang/Thread;"), &[], Ty::I64)));
+            }
+            "sleep" if args.len() == 1 => {
+                let v = emit_expr(em, b, &args[0])?;
+                b.call_extern(&jvm_sym_type("java/lang/Thread", "sleep", "(J)V"), &[v], Ty::Unit);
+                return Ok(Some(b.const_i64(0)));
+            }
+            _ => {}
+        }
+    }
     if matches!(cls, "LocalDate" | "LocalTime" | "LocalDateTime" | "Instant" | "Duration" | "Period" | "DateTimeFormatter" | "DayOfWeek" | "Month" | "Paths" | "Path" | "Files") {
         if let Some(v) = jamo_time_static(em, b, cls, q, args)? { return Ok(Some(v)); }
     }
@@ -7997,7 +8112,7 @@ fn emit_func(em: &Emitter, f: &Func) -> Result<easy_lang_ir::Func, String> {
             _ => None,
         };
         if let Some(cls) = cls_opt {
-            if em.static_classes.iter().any(|c| c == &cls) {
+            if em.static_classes.iter().any(|c| c == &cls) && !f.params.iter().any(|(n, _)| n == "this") {
                 match b.load(&alloc::format!("__static_{}", cls)) {
                     Ok(sv) => { b.define("this", sv); }
                     Err(_) => {
@@ -8364,6 +8479,16 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
                     return Ok(());
                 }
             }
+            if let Expr::Field(_, fname) = &a {
+                if let Some(len_ast) = em.field_array_len.borrow().get(fname).cloned() {
+                    let lr = emit_expr(em, b, &len_ast)?;
+                    let one = b.const_i64(1);
+                    let i1 = b.bin(BinOp::Add, idx, one);
+                    let l1 = b.bin(BinOp::Add, lr, one);
+                    b.arr_set_bounded(arr, i1, l1, val);
+                    return Ok(());
+                }
+            }
             if em.host_jvm {
                 if let Expr::Var(vn) = a {
                     if em.var_types.borrow().get(vn).map(|c| c == "byte[]").unwrap_or(false) {
@@ -8374,6 +8499,12 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
             }
             let updated = b.coll_op(easy_lang_ir::CollOp::ListSet, &[arr, idx, val]);
             if let Expr::Var(n) = a { b.define(n, updated); }
+            // Field-backed array/collection (`this.c[0] = 5`, `obj.items[i] = v`): write the
+            // functionally-updated list back into the object field.
+            if let Expr::Field(obj, fname) = &a {
+                let ov = emit_expr(em, b, obj)?;
+                b.obj_set(ov, fname, updated);
+            }
         }
         Stmt::FieldAssign(a, fname, v) => {
             if em.dart && fname == "value" {
@@ -8530,6 +8661,19 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
 }
 
 fn clone_stmts(s: &[Stmt]) -> Vec<Stmt> { s.to_vec() }
+
+/// Hidden receiver argument for a direct call to a static method of a class with static fields:
+/// the shared per-class static instance (a leading `this` parameter).
+fn static_this_arg(em: &Emitter, b: &mut FnBuilder, fi: u16) -> Option<u32> {
+    let f = em.funcs.get(fi as usize)?;
+    if !f.is_static || !f.params.first().map(|(n, _)| n == "this").unwrap_or(false) { return None; }
+    // The static initializer already receives the static instance explicitly from `main`.
+    if f.name.ends_with("____static_init") || f.name == "main" { return None; }
+    let cls = f.name.split_once("__")?.0;
+    if let Ok(v) = b.load(&alloc::format!("__static_{}", cls)) { return Some(v); }
+    if let Ok(v) = b.load("this") { return Some(v); }
+    None
+}
 
 /// The declared return type of function `fi` (Unit if it returns a reference/aggregate).
 fn ret_ty_of(em: &Emitter, fi: u16) -> Ty {
@@ -13589,6 +13733,26 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if name == "__null" {
                 return Ok(b.const_i64(0));
             }
+            // Java `synchronized (lock) { body }` / `synchronized` method: enter the monitor, run
+            // the body, exit the monitor (JVM target: real monitorenter/monitorexit).
+            if em.host_jvm && name == "__monitor_enter" && args.len() == 1 {
+                let lock = emit_expr(em, b, &args[0])?;
+                let _ = b.call_extern("ext/jvm/monitor-enter(J)J", &[lock], Ty::I64);
+                return Ok(b.const_i64(0));
+            }
+            if em.host_jvm && name == "__monitor_exit" && args.len() == 1 {
+                let lock = emit_expr(em, b, &args[0])?;
+                let _ = b.call_extern("ext/jvm/monitor-exit(J)J", &[lock], Ty::I64);
+                return Ok(b.const_i64(0));
+            }
+            if em.host_jvm && name == "__monitor_enter_class" && args.is_empty() {
+                let _ = b.call_extern("ext/jvm/monitor-enter-class(J)J", &[], Ty::I64);
+                return Ok(b.const_i64(0));
+            }
+            if em.host_jvm && name == "__monitor_exit_class" && args.is_empty() {
+                let _ = b.call_extern("ext/jvm/monitor-exit-class(J)J", &[], Ty::I64);
+                return Ok(b.const_i64(0));
+            }
             // Dart `String.fromCharCode(code)` -> one-character string.
             if name == "String.fromCharCode" && args.len() == 1 {
                 let v = emit_expr(em, b, &args[0])?;
@@ -14719,6 +14883,32 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         let sym = jvm_sym_new(owner, &desc);
                         return Ok(b.call_extern(&sym, &cargs, Ty::Unit));
                     }
+                }
+                // java.lang.Thread constructors -> real JDK Thread objects (Runnable adapters).
+                if em.host_jvm && tyname == "Thread" {
+                    let (desc, mut vals): (&str, Vec<u32>) = match args.len() {
+                        0 => ("()V", Vec::new()),
+                        1 => {
+                            let v = emit_expr(em, b, &args[0])?;
+                            let a = b.call_extern("ext/jvm/stream-adapter(J)J", &[v], Ty::I64);
+                            ("(Ljava/lang/Runnable;)V", alloc::vec![a])
+                        }
+                        _ => {
+                            let v = emit_expr(em, b, &args[0])?;
+                            let a = b.call_extern("ext/jvm/stream-adapter(J)J", &[v], Ty::I64);
+                            let n = emit_expr(em, b, &args[1])?;
+                            let s = if expr_is_str(em, &args[1]) { n } else { b.call_extern("ext/jvm/box-str(J)J", &[n], Ty::I64) };
+                            ("(Ljava/lang/Runnable;Ljava/lang/String;)V", alloc::vec![a, s])
+                        }
+                    };
+                    let sym = jvm_sym_new("java/lang/Thread", desc);
+                    let _ = &mut vals;
+                    return Ok(b.call_extern(&sym, &vals, Ty::Unit));
+                }
+                // java.lang.Object: a real JDK Object (used as a monitor / lock identity).
+                if em.host_jvm && tyname == "Object" && args.is_empty() {
+                    let sym = jvm_sym_new("java/lang/Object", "()V");
+                    return Ok(b.call_extern(&sym, &[], Ty::Unit));
                 }
                 // java.util.concurrent / atomic / lock / thread-local constructors -> real JDK objects.
                 if em.host_jvm {
@@ -15936,10 +16126,14 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let sargs = av.clone();
                 if let Some(&fi) = em.overloads.get(&(mangled.clone(), sargs.len())) {
                     let rt = ret_ty_of(em, fi);
-                    b.call(fi, &sargs, rt)
+                    let mut sa = sargs.clone();
+                    if let Some(sv) = static_this_arg(em, b, fi) { sa.insert(0, sv); }
+                    b.call(fi, &sa, rt)
                 } else if let Some(&fi) = em.fns.get(&mangled) {
                     let rt = ret_ty_of(em, fi);
-                    b.call(fi, &sargs, rt)
+                    let mut sa = sargs.clone();
+                    if let Some(sv) = static_this_arg(em, b, fi) { sa.insert(0, sv); }
+                    b.call(fi, &sa, rt)
                 } else if em.methods.contains_key(&target) {
                     emit_method_call(em, b, &target, &mut av.clone(), args)?
                 } else {
@@ -15961,7 +16155,9 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             } else if let Some(&fi) = em.overloads.get(&(target.clone(), av.len())) {
                 // Overloaded user function: pick by arity first.
                 let rt = ret_ty_of(em, fi);
-                b.call(fi, &av, rt)
+                let mut ca = av.clone();
+                if let Some(sv) = static_this_arg(em, b, fi) { ca.insert(0, sv); }
+                b.call(fi, &ca, rt)
             } else if em.methods.contains_key(&target) && b.load("this").is_ok() && !av.is_empty() && false {
                 unreachable!()
             } else if em.methods.contains_key(&target) && b.load("this").is_ok() && av.is_empty() && !em.fns.contains_key(&target) {
@@ -15986,7 +16182,9 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     }
                 }
                 let av2 = pack_varargs(em, b, fi, avd);
-                b.call(fi, &av2, rt)
+                let mut ca = av2.clone();
+                if let Some(sv) = static_this_arg(em, b, fi) { ca.insert(0, sv); }
+                b.call(fi, &ca, rt)
             } else if em.methods.contains_key(&target) {
                 emit_method_call(em, b, &target, &mut av.clone(), args)?
             } else if let Some(sd) = em.structs.get(&target).cloned() {
@@ -17254,6 +17452,15 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 }
             }
             let av = emit_expr(em, b, a)?; let iv = emit_expr(em, b, i)?;
+            if let Expr::Field(_, fname) = &**a {
+                if let Some(len_ast) = em.field_array_len.borrow().get(fname).cloned() {
+                    let lr = emit_expr(em, b, &len_ast)?;
+                    let one = b.const_i64(1);
+                    let i1 = b.bin(BinOp::Add, iv, one);
+                    let l1 = b.bin(BinOp::Add, lr, one);
+                    return Ok(b.arr_index_bounded(av, i1, l1));
+                }
+            }
             // Hosted `byte[]` indexing: real byte[] load/store through ext/jvm helpers.
             if em.host_jvm {
                 if let Expr::Var(v) = &**a {

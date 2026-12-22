@@ -11,7 +11,11 @@
 //! `DateTimeFormatter`), `java.nio.file` (`Paths`/`Path`/`Files`), and `java.util.stream`
 //! (`Stream`/`IntStream`/`Collectors` with lambdas adapted to JDK functional interfaces), and
 //! `java.util.concurrent` (atomics, `CountDownLatch`, `ConcurrentHashMap`, copy-on-write and
-//! concurrent collections, `ReentrantLock`, `Semaphore`, `TimeUnit`, `ThreadLocal`), and
+//! concurrent collections, `ReentrantLock`, `Semaphore`, `TimeUnit`, `ThreadLocal`), threads and
+//! monitors (`new Thread(runnable[, name])`, `Thread.currentThread`, `sleep`, `start`/`join`,
+//! `synchronized` blocks and methods, shared `static` fields, `Executors.new*` + `ExecutorService`
+//! `submit`/`execute`/`shutdown`, `Future.get`/`isDone`; JVM target emits real JDK calls and
+//! `monitorenter`/`monitorexit`), and
 //! `java.net`/`java.sql` (`URLEncoder`/`URLDecoder`, `URI`, `URL`, `java.sql.Date`/`Time`/
 //! `Timestamp`), JDBC (`DriverManager`/`Connection`/`Statement`/`PreparedStatement`/`ResultSet`
 //! over real SQLite in the interpreter and real `java.sql.*` calls on the JVM target),

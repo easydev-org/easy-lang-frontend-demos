@@ -1614,13 +1614,15 @@ impl P {
             // Remember whether `static` appeared: a static method has no `this` receiver.
             let mut is_static = false;
             let mut is_async = false;
+            let mut is_sync = false;
             let mut skipped = true;
             while skipped {
                 skipped = false;
-                for m in ["public", "private", "protected", "static", "final", "abstract", "override", "virtual", "internal", "sealed", "open", "async", "event", "delegate"] {
+                for m in ["public", "private", "protected", "static", "final", "abstract", "override", "virtual", "internal", "sealed", "open", "async", "event", "delegate", "synchronized"] {
                     if self.at_kw(m) {
                         if m == "static" { is_static = true; }
                         if m == "async" { is_async = true; }
+                        if m == "synchronized" { is_sync = true; }
                         self.i += 1; skipped = true;
                     }
                 }
@@ -2043,6 +2045,11 @@ impl P {
                     self.i += 1;
                 }
             }
+            // Java/C# array-typed field: `int[] xs;` / `String[][] m;` — skip the `[]` suffix.
+            while self.at_op("[") {
+                self.i += 1;
+                if self.at_op("]") { self.i += 1; }
+            }
             let mname = self.ident()?;
             if self.at_op("<") && matches!(self.peek_n(1), Tk::Id(_)) {
                 let mut depth = 0i32;
@@ -2106,6 +2113,22 @@ impl P {
                     if let Some(Stmt::ExprStmt(last)) = body.pop() { body.push(Stmt::Return(last)); }
                 }
                 for (an, vals) in member_anns { self.ann_uses.push(crate::AnnUse { target: alloc::format!("method:{}.{}", name, mname), name: an, values: vals }); }
+                // Java `synchronized` method: hold a monitor for the whole body (`this` for an
+                // instance method, the per-program class lock for a static method). The body is
+                // inlined between monitor-enter and monitor-exit; returns exit first.
+                if is_sync {
+                    let (enter, exit) = if is_static {
+                        (Expr::Call(String::from("__monitor_enter_class"), Vec::new()), Expr::Call(String::from("__monitor_exit_class"), Vec::new()))
+                    } else {
+                        (Expr::Call(String::from("__monitor_enter"), alloc::vec![Expr::Var(String::from("this"))]),
+                         Expr::Call(String::from("__monitor_exit"), alloc::vec![Expr::Var(String::from("this"))]))
+                    };
+                    let mut inner = sync_rewrite_returns(body, exit.clone());
+                    let mut blk = alloc::vec![Stmt::ExprStmt(enter)];
+                    blk.append(&mut inner);
+                    blk.push(Stmt::ExprStmt(exit));
+                    body = alloc::vec![Stmt::Block(blk)];
+                }
                 methods.push(Func { name: mname, tparams: Vec::new(), params, ret: if ret == Ty::Unit { mt } else { ret }, body, is_static, is_export: false, defaults: Vec::new() });
             } else {
                 for (an, vals) in member_anns { self.ann_uses.push(crate::AnnUse { target: alloc::format!("field:{}.{}", name, mname), name: an, values: vals }); }
@@ -2758,6 +2781,22 @@ impl P {
         }
         if self.at_kw("when") || self.at_kw("match") || self.at_kw("switch") {
             return self.parse_case_stmt();
+        }
+        // Java `synchronized (lock) { body }` statement: hold `lock`'s monitor for the block.
+        if self.at_kw("synchronized") && self.syn.host_jvm && matches!(self.peek_n(1), Tk::Op("(")) {
+            self.i += 2;
+            let lock = self.expr()?;
+            self.eat_op(")")?;
+            let body = self.parse_block_as_stmts()?;
+            // Evaluate the lock expression exactly once (e.g. `synchronized (P.class)`).
+            let lock_var = alloc::format!("__sync_lock_{}", self.i);
+            let enter = Expr::Call(String::from("__monitor_enter"), alloc::vec![Expr::Var(lock_var.clone())]);
+            let exit = Expr::Call(String::from("__monitor_exit"), alloc::vec![Expr::Var(lock_var.clone())]);
+            let mut inner = sync_rewrite_returns(body, exit.clone());
+            let mut blk = alloc::vec![Stmt::Let(lock_var, None, lock), Stmt::ExprStmt(enter)];
+            blk.append(&mut inner);
+            blk.push(Stmt::ExprStmt(exit));
+            return Ok(Stmt::Block(blk));
         }
         if self.at_kw("if") {
             let save = self.i;
@@ -4608,16 +4647,14 @@ impl P {
                 if self.at_op("(") {
                     self.i += 1;
                     // Read constructor arguments (kept so `new T(9)` can call T's constructor; a
-                    // fieldless construct ignores them).
-                    let mut depth = 0i32;
-                    loop {
-                        if matches!(self.peek(), Tk::Eof) { break; }
-                        if self.at_op("(") { depth += 1; self.i += 1; continue; }
-                        if self.at_op(")") { if depth == 0 { break; } depth -= 1; self.i += 1; continue; }
-                        if depth == 0 {
+                    // fieldless construct ignores them). Arguments may be lambdas (`new Thread(() -> ...)`),
+                    // so parse them as full expressions instead of counting parens.
+                    if !self.at_op(")") {
+                        loop {
+                            if self.at_op(")") || matches!(self.peek(), Tk::Eof) { break; }
                             ctor_args.push(self.expr()?);
-                            if self.at_op(",") { self.i += 1; }
-                        } else { self.i += 1; }
+                            if self.at_op(",") { self.i += 1; } else { break; }
+                        }
                     }
                     self.eat_op(")")?;
                 }
@@ -5014,4 +5051,16 @@ mod parser_tests {
         let ast = parse("int f(int a, b) { return a }", &JS).expect("parse typed params");
         assert_eq!(ast.funcs[0].params.len(), 2);
     }
+}
+
+
+/// Rewrite `return e` inside a synchronized body so the monitor is exited before returning.
+fn sync_rewrite_returns(stmts: Vec<Stmt>, exit_call: Expr) -> Vec<Stmt> {
+    stmts.into_iter().map(|st| match st {
+        Stmt::Return(e) => Stmt::Block(alloc::vec![Stmt::ExprStmt(exit_call.clone()), Stmt::Return(e)]),
+        Stmt::If(c, t, e) => Stmt::If(c, sync_rewrite_returns(t, exit_call.clone()), sync_rewrite_returns(e, exit_call.clone())),
+        Stmt::While(c, b) => Stmt::While(c, sync_rewrite_returns(b, exit_call.clone())),
+        Stmt::Block(b) => Stmt::Block(sync_rewrite_returns(b, exit_call.clone())),
+        other => other,
+    }).collect()
 }
