@@ -505,6 +505,10 @@ struct Emitter {
     ffi_fn_ret: core::cell::RefCell<BTreeMap<String, String>>,
     /// Dart FFI pointer values derived from `.asTypedList(n)` (byte view).
     ffi_typed_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
+    /// Dart FFI pointer variables with a primitive pointee (`cast<Int32>()`): var -> kind.
+    ffi_ptr_pointee: core::cell::RefCell<BTreeMap<String, String>>,
+    /// Dart FFI function variables with a full native signature (`lookupFunction`).
+    ffi_fn_sig: core::cell::RefCell<BTreeMap<String, String>>,
     kotlin_lazy_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
 }
 
@@ -613,6 +617,8 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         ffi_struct_vars: core::cell::RefCell::new(BTreeMap::new()),
         ffi_fn_ret: core::cell::RefCell::new(BTreeMap::new()),
         ffi_typed_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
+        ffi_ptr_pointee: core::cell::RefCell::new(BTreeMap::new()),
+        ffi_fn_sig: core::cell::RefCell::new(BTreeMap::new()),
         kotlin_lazy_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         enums: ast.enums.clone(),
         rec_fields: core::cell::RefCell::new(BTreeMap::new()),
@@ -3566,9 +3572,117 @@ fn dart_ffi_size_align(em: &Emitter, kind: &str) -> (usize, usize) {
         }
         return (8, 8);
     }
+    if kind == "ptr" || kind.starts_with("ptr:") { return (8, 8); }
     match kind {
         "i8" | "u8" => (1, 1), "i16" | "u16" => (2, 2), "i32" | "u32" | "f32" => (4, 4),
         "i64" | "u64" | "f64" => (8, 8), _ => (8, 8),
+    }
+}
+
+/// Primitive FFI field kind for a Dart FFI type name (`Int32` -> `i32`, `Pointer<...>` -> None).
+fn dart_prim_kind(ty: &str) -> Option<&'static str> {
+    let t = ty.trim();
+    if t.starts_with("Pointer") { return None; }
+    Some(match t {
+        "Int8" | "int8_t" => "i8", "Uint8" | "uint8_t" => "u8",
+        "Int16" | "int16_t" => "i16", "Uint16" | "uint16_t" => "u16",
+        "Int32" | "int32_t" => "i32", "Uint32" | "uint32_t" => "u32",
+        "Int64" | "int64_t" => "i64", "Uint64" | "uint64_t" => "u64",
+        "Float" | "float" => "f32", "Double" | "double" => "f64",
+        _ => return None,
+    })
+}
+
+/// Compact native signature tag for a Dart FFI type name used in a typedef.
+fn dart_native_tag(ty: &str) -> &'static str {
+    let t = ty.trim();
+    if t.starts_with("Pointer") || t == "Handle" || t == "Pointer" { return "ptr"; }
+    match t {
+        "Void" | "void" => "void",
+        "Int8" => "i8", "Uint8" => "u8", "Int16" => "i16", "Uint16" => "u16",
+        "Int32" => "i32", "Uint32" => "u32", "Int64" | "IntPtr" | "Size" | "int" => "i64",
+        "Uint64" => "u64", "Float" => "f32", "Double" | "double" => "f64",
+        _ => "i64",
+    }
+}
+
+/// Native signature string (`i32(ptr,ptr)`) of a Dart FFI typedef name.
+fn dart_native_sig(em: &Emitter, typedef_name: &str) -> Option<String> {
+    let (ret, params) = em.dart_typedefs.get(typedef_name)?;
+    let ps: Vec<&str> = params.iter().map(|p| dart_native_tag(p)).collect();
+    Some(alloc::format!("{}({})", dart_native_tag(ret), ps.join(",")))
+}
+
+/// Primitive pointee kind of an FFI pointer expression (`p.cast<Int32>()`, `p.elementAt(i)`,
+/// a `Pointer<T>` struct field with primitive T, or a variable tracked with such a pointer).
+fn dart_ptr_kind(em: &Emitter, e: &Expr) -> Option<String> {
+    match e {
+        Expr::Var(v) => em.ffi_ptr_pointee.borrow().get(v).cloned(),
+        Expr::Call(n, a) if n == "__dart_ffi_cast" && a.len() >= 2 => match &a[1] {
+            Expr::Str(t) => dart_prim_kind(t).map(String::from),
+            _ => None,
+        },
+        Expr::Method(inner, m, _) if m == "elementAt" => dart_ptr_kind(em, inner),
+        Expr::Field(inner, f) => {
+            // A `Pointer<Int32>` field of a struct view: `p.ref.pval`.
+            let (_, _, kind) = dart_ffi_addr_noemit(em, inner)?;
+            let sn = kind.strip_prefix("view:")?;
+            let (_u, fields, _sz) = dart_struct_layout(em, sn)?;
+            let (_n, fkind, _foff) = fields.into_iter().find(|(n, _, _)| n == f)?;
+            let pointee = fkind.strip_prefix("ptr:")?;
+            dart_prim_kind(pointee).map(String::from)
+        }
+        _ => None,
+    }
+}
+
+/// Resolve the FFI struct type name of a pointer expression: a variable cast to a struct
+/// (`p = malloc(...).cast<Node>()`), a `__dart_ffi_cast` call, or a `Pointer<Struct>` struct
+/// field (`a.ref.next` where `next` has kind `ptr:Node`).
+fn dart_ffi_ptr_struct(em: &Emitter, e: &Expr) -> Option<String> {
+    match e {
+        Expr::Var(v) => em.ffi_struct_vars.borrow().get(v).cloned(),
+        Expr::Call(n, a) if n == "__dart_ffi_cast" && a.len() >= 2 => match &a[1] {
+            Expr::Str(t) if em.dart_structs.contains_key(t) => Some(t.clone()),
+            _ => None,
+        },
+        Expr::Method(inner, m, _) if m == "elementAt" => dart_ffi_ptr_struct(em, inner),
+        Expr::Field(inner, f) => {
+            // A pointer field of a struct view: `a.ref.next` -> struct `Node` for `ptr:Node`.
+            let (_, off, kind) = dart_ffi_addr_noemit(em, inner)?;
+            let _ = off;
+            let sn = kind.strip_prefix("view:")?;
+            let (_u, fields, _sz) = dart_struct_layout(em, sn)?;
+            let (_n, fkind, _foff) = fields.into_iter().find(|(n, _, _)| n == f)?;
+            fkind.strip_prefix("ptr:").map(String::from)
+        }
+        _ => None,
+    }
+}
+
+/// Non-emitting structural resolution of an FFI place expression (used only for type lookup).
+fn dart_ffi_addr_noemit(em: &Emitter, e: &Expr) -> Option<(u32, u32, String)> {
+    match e {
+        Expr::Field(inner, f) if f == "ref" => {
+            let sn = dart_ffi_ptr_struct(em, inner)?;
+            Some((0, 0, alloc::format!("view:{}", sn)))
+        }
+        Expr::Field(inner, f) => {
+            let (_, _, kind) = dart_ffi_addr_noemit(em, inner)?;
+            let sn = kind.strip_prefix("view:")?;
+            let (_u, fields, _sz) = dart_struct_layout(em, sn)?;
+            let (_n, fkind, _foff) = fields.into_iter().find(|(n, _, _)| n == f)?;
+            let out = if let Some(s) = fkind.strip_prefix("struct:") { alloc::format!("view:{}", s) } else { fkind.clone() };
+            Some((0, 0, out))
+        }
+        Expr::Index(inner, _) => {
+            let (_, _, kind) = dart_ffi_addr_noemit(em, inner)?;
+            let rest = kind.strip_prefix("array:")?;
+            let (_n, ek) = rest.split_once(':')?;
+            let out = if let Some(s) = ek.strip_prefix("struct:") { alloc::format!("view:{}", s) } else { ek.to_string() };
+            Some((0, 0, out))
+        }
+        _ => None,
     }
 }
 
@@ -3580,12 +3694,7 @@ fn dart_ffi_addr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<Option<(u3
     if !em.dart { return Ok(None); }
     match e {
         Expr::Field(inner, f) if f == "ref" => {
-            let sn = match &**inner {
-                Expr::Var(v) => em.ffi_struct_vars.borrow().get(v).cloned(),
-                Expr::Call(n, a) if n == "__dart_ffi_cast" && a.len() >= 2 => match &a[1] { Expr::Str(t) => Some(t.clone()), _ => None },
-                _ => None,
-            };
-            let Some(sn) = sn else { return Ok(None) };
+            let Some(sn) = dart_ffi_ptr_struct(em, inner) else { return Ok(None) };
             if !em.dart_structs.contains_key(&sn) { return Ok(None); }
             let ptr = emit_expr(em, b, inner)?;
             let zero = b.const_i64(0);
@@ -3695,6 +3804,10 @@ fn record_dart_type(em: &Emitter, var: &str, rhs: &Expr) {
     // Dart FFI: `var f = lib.lookupFunction<NativeSig, DartSig>('sym')` — record the Dart return
     // class of the looked-up function so calls choose the right native ABI.
     if let Expr::Call(n, a) = rhs {
+        if n == "__dart_native_callable" {
+            em.dart_obj_vars.borrow_mut().insert(String::from(var), String::from("NativeCallable"));
+            return;
+        }
         if n == "__dart_lookup_function" && a.len() >= 4 {
             let dart_ret = if let Expr::Str(dt) = &a[2] {
                 em.dart_typedefs.get(dt).map(|(r, _)| r.clone()).unwrap_or_else(|| String::from("int"))
@@ -3704,6 +3817,12 @@ fn record_dart_type(em: &Emitter, var: &str, rhs: &Expr) {
                 else if dart_ret == "double" { "f64" }
                 else { "i64" };
             em.ffi_fn_ret.borrow_mut().insert(String::from(var), String::from(rc));
+            // Full native signature from the NativeSig typedef for generic FFI calls.
+            if let Expr::Str(native) = &a[1] {
+                if let Some(sig) = dart_native_sig(em, native) {
+                    em.ffi_fn_sig.borrow_mut().insert(String::from(var), sig);
+                }
+            }
         }
         // `var p = malloc(16)` / `var abc = f(x)` where `f` is an FFI function returning Pointer.
         if em.dart_obj_vars.borrow().get(n).map(|c| c == "FfiFn").unwrap_or(false) {
@@ -3720,14 +3839,19 @@ fn record_dart_type(em: &Emitter, var: &str, rhs: &Expr) {
             em.dart_obj_vars.borrow_mut().insert(String::from(var), String::from("FfiPtr"));
             if em.dart_structs.contains_key(&ty) {
                 em.ffi_struct_vars.borrow_mut().insert(String::from(var), ty);
+                em.ffi_ptr_pointee.borrow_mut().remove(var);
             } else {
                 em.ffi_struct_vars.borrow_mut().remove(var);
+                match dart_prim_kind(&ty) {
+                    Some(k) => { em.ffi_ptr_pointee.borrow_mut().insert(String::from(var), String::from(k)); }
+                    None => { em.ffi_ptr_pointee.borrow_mut().remove(var); }
+                }
             }
             return;
         }
     }
     // Pointer-derived values: `p.cast<T>()` keeps the pointer, `p.asTypedList(n)` is a typed view.
-    if let Expr::Method(r, m, _) = rhs {
+    if let Expr::Method(r, m, margs) = rhs {
         let base_ptr = match &**r {
             Expr::Var(v) => em.dart_obj_vars.borrow().get(v).map(|c| c == "FfiPtr").unwrap_or(false),
             Expr::Call(n, _) if em.dart && n == "__dart_ffi_cast" => true,
@@ -3736,6 +3860,16 @@ fn record_dart_type(em: &Emitter, var: &str, rhs: &Expr) {
         if base_ptr {
             if m == "cast" {
                 em.dart_obj_vars.borrow_mut().insert(String::from(var), String::from("FfiPtr"));
+                if let Some(Expr::Str(t)) = margs.first() {
+                    if let Some(k) = dart_prim_kind(t) { em.ffi_ptr_pointee.borrow_mut().insert(String::from(var), String::from(k)); }
+                    if em.dart_structs.contains_key(t) { em.ffi_struct_vars.borrow_mut().insert(String::from(var), t.clone()); }
+                }
+                return;
+            }
+            if m == "elementAt" {
+                em.dart_obj_vars.borrow_mut().insert(String::from(var), String::from("FfiPtr"));
+                if let Some(sn) = dart_ffi_ptr_struct(em, r) { em.ffi_struct_vars.borrow_mut().insert(String::from(var), sn); }
+                else if let Some(k) = dart_ptr_kind(em, r) { em.ffi_ptr_pointee.borrow_mut().insert(String::from(var), k); }
                 return;
             }
             if m == "asTypedList" {
@@ -3743,6 +3877,18 @@ fn record_dart_type(em: &Emitter, var: &str, rhs: &Expr) {
                 em.ffi_typed_vars.borrow_mut().insert(String::from(var));
                 return;
             }
+        }
+    }
+    if let Expr::Field(_, _) = rhs {
+        if let Some(sn) = dart_ffi_ptr_struct(em, rhs) {
+            em.dart_obj_vars.borrow_mut().insert(String::from(var), String::from("FfiPtr"));
+            em.ffi_struct_vars.borrow_mut().insert(String::from(var), sn);
+            return;
+        }
+        if let Some(k) = dart_ptr_kind(em, rhs) {
+            em.dart_obj_vars.borrow_mut().insert(String::from(var), String::from("FfiPtr"));
+            em.ffi_ptr_pointee.borrow_mut().insert(String::from(var), k);
+            return;
         }
     }
     if dart_bigint_expr(em, rhs) {
@@ -3780,6 +3926,7 @@ fn record_dart_type(em: &Emitter, var: &str, rhs: &Expr) {
             "Socket.connect" => Some("Socket"),
             "HttpClient" => Some("HttpClient"),
             "__dart_lookup_function" => Some("FfiFn"),
+            "__dart_native_callable" => Some("NativeCallable"),
             "ReceivePort" | "__new_ReceivePort" => Some("ReceivePort"),
             "InternetAddress.loopbackIPv4" => Some("InternetAddress"),
             _ => None,
@@ -8217,6 +8364,15 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
             if let Expr::Var(n) = a { b.define(n, updated); }
         }
         Stmt::FieldAssign(a, fname, v) => {
+            if em.dart && fname == "value" {
+                if let Some(kind) = dart_ptr_kind(em, a) {
+                    let ptr = emit_expr(em, b, a)?;
+                    let zero = b.const_i64(0);
+                    let val = emit_expr(em, b, v)?;
+                    dart_ffi_store(em, b, ptr, zero, val, &kind)?;
+                    return Ok(());
+                }
+            }
             if em.dart {
                 let target_expr = Expr::Field(Box::new(a.clone()), fname.clone());
                 if let Some((ptr, off, kind)) = dart_ffi_addr(em, b, &target_expr)? {
@@ -12134,6 +12290,17 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
             }
             return Ok(None);
         }
+        "NativeCallable" => {
+            if mname == "close" && margs.is_empty() {
+                let rv = emit_expr(em, b, recv)?;
+                let addr = b.obj_get(rv, "__addr");
+                let _ = b.builtin(easy_lang_ir::B::IoFfiClosureClose, &[addr], Ty::I64);
+                let one = b.const_i64(1);
+                b.obj_set(rv, "__closed", one);
+                return Ok(Some(b.const_i64(0)));
+            }
+            return Ok(None);
+        }
         "FfiPtr" => {
             if mname == "cast" && margs.is_empty() {
                 let rv = emit_expr(em, b, recv)?;
@@ -12176,6 +12343,21 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
             if mname == "elementAt" && margs.len() == 1 {
                 let rv = emit_expr(em, b, recv)?;
                 let idx = emit_expr(em, b, &margs[0])?;
+                // Struct pointer `p.elementAt(i)` / primitive pointer `p.elementAt(i)`: pointer
+                // arithmetic by element size (returns another pointer value).
+                if let Some(sn) = dart_ffi_ptr_struct(em, recv) {
+                    if let Some((_u, _f, total)) = dart_struct_layout(em, &sn) {
+                        let sz = b.const_i64(total.max(1) as i64);
+                        let off = b.bin(BinOp::Mul, idx, sz);
+                        return Ok(Some(b.bin(BinOp::Add, rv, off)));
+                    }
+                }
+                if let Some(kind) = dart_ptr_kind(em, recv) {
+                    let sz = match kind.as_str() { "f32" => 4i64, "f64" => 8, "i8" | "u8" => 1, "i16" | "u16" => 2, "i32" | "u32" => 4, _ => 8 };
+                    let szc = b.const_i64(sz);
+                    let off = b.bin(BinOp::Mul, idx, szc);
+                    return Ok(Some(b.bin(BinOp::Add, rv, off)));
+                }
                 return Ok(Some(b.builtin(easy_lang_ir::B::IoMemRead, &[rv, idx], Ty::I64)));
             }
             return Ok(None);
@@ -12690,6 +12872,27 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     }
                 }
                 return Ok(b.const_i64(0));
+            }
+            // Dart FFI `NativeCallable<Sig>.isolateLocal(cb, exceptionalReturn: v)` -> object
+            // `{__addr, __sig, __native_fn, __closed}` backed by a real libffi closure.
+            if em.dart && name == "__dart_native_callable" && args.len() == 3 {
+                let sig = if let Expr::Str(t) = &args[0] {
+                    dart_native_sig(em, t).unwrap_or_else(|| String::from("i64()"))
+                } else { String::from("i64()") };
+                let sigreg = b.const_str(&sig);
+                let mut cb = 0u32;
+                if let Expr::List(items) = &args[2] {
+                    if let Some(first) = items.first() {
+                        cb = emit_expr(em, b, first)?;
+                    }
+                }
+                let code = b.builtin(easy_lang_ir::B::IoFfiClosure, &[sigreg, cb], Ty::I64);
+                let z = b.const_i64(0);
+                let obj = b.new_obj(&["__addr", "__sig", "__closed"]);
+                b.obj_set(obj, "__addr", code);
+                b.obj_set(obj, "__sig", sigreg);
+                b.obj_set(obj, "__closed", z);
+                return Ok(obj);
             }
             // Dart FFI `p.cast<T>()` — identity on the pointer word (type recorded in record_dart_type).
             // A cast target that is `Uint8`/`Int8`/`Void` keeps the pointer class for `.asTypedList`
@@ -14694,6 +14897,14 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let addr = b.obj_get(fv, "__addr");
                 let nargs = av.len();
                 let fret = em.ffi_fn_ret.borrow().get(&target).cloned().unwrap_or_else(|| String::from("i64"));
+                let sig_opt = em.ffi_fn_sig.borrow().get(&target).cloned();
+                if let Some(sig) = sig_opt {
+                    let sigreg = b.const_str(&sig);
+                    let argslist = b.coll_op(easy_lang_ir::CollOp::NewList, &av);
+                    let ret_float = sig.split('(').next().map(|r| r == "f64" || r == "f32").unwrap_or(false);
+                    let ty = if ret_float { Ty::F64 } else { Ty::I64 };
+                    return Ok(b.builtin(easy_lang_ir::B::IoFfiCallGeneric, &[addr, sigreg, argslist], ty));
+                }
                 if nargs == 1 && fret == "ptr" {
                     return Ok(b.builtin(easy_lang_ir::B::IoFfiCallPtr1, &[addr, av[0]], Ty::I64));
                 }
@@ -15492,9 +15703,13 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let rt = match dart_ret.as_str() { "double" => "f64", "int" => "i64", _ => "i64" };
                 let ptys: Vec<String> = dart_params.iter().map(|p| match p.as_str() { "double" => String::from("f64"), "int" => String::from("i64"), _ => String::from("i64") }).collect();
                 let z = b.const_i64(0);
-                let obj = b.new_obj(&["__is_ffi_fn", "__addr", "__ret", "__p0", "__p1"]);
+                let obj = b.new_obj(&["__is_ffi_fn", "__addr", "__ret", "__p0", "__p1", "__sig"]);
                 b.obj_set(obj, "__is_ffi_fn", z);
                 b.obj_set(obj, "__addr", addr);
+                let sigs = if let Expr::Str(ns) = &args[1] {
+                    b.const_str(&dart_native_sig(em, ns).unwrap_or_else(|| String::from("i64(i64)")))
+                } else { b.const_str("i64(i64)") };
+                b.obj_set(obj, "__sig", sigs);
                 let rts = b.const_str(rt);
                 b.obj_set(obj, "__ret", rts);
                 let p0 = b.const_str(ptys.first().map(|x| x.as_str()).unwrap_or("i64"));
@@ -15589,6 +15804,15 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     let addr = b.obj_get(fv, "__addr");
                     let nargs = av.len();
                     let fret = em.ffi_fn_ret.borrow().get(&target).cloned().unwrap_or_else(|| String::from("i64"));
+                    // Full native signature (any arity / pointer / float mix) via libffi.
+                    let sig_opt = em.ffi_fn_sig.borrow().get(&target).cloned();
+                    if let Some(sig) = sig_opt {
+                        let sigreg = b.const_str(&sig);
+                        let argslist = b.coll_op(easy_lang_ir::CollOp::NewList, &av);
+                        let ret_float = sig.split('(').next().map(|r| r == "f64" || r == "f32").unwrap_or(false);
+                        let ty = if ret_float { Ty::F64 } else { Ty::I64 };
+                        return Ok(b.builtin(easy_lang_ir::B::IoFfiCallGeneric, &[addr, sigreg, argslist], ty));
+                    }
                     if nargs == 1 && fret == "ptr" {
                         return Ok(b.builtin(easy_lang_ir::B::IoFfiCallPtr1, &[addr, av[0]], Ty::I64));
                     }
@@ -17032,12 +17256,24 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
         }
         Expr::Field(a, fname) => {
+            // Dart FFI `NativeCallable.nativeFunction`: the native function pointer.
+            if em.dart && fname == "nativeFunction" {
+                if let Some(cls) = recv_cls_of(em, a) {
+                    if cls == "NativeCallable" { let rv = emit_expr(em, b, a)?; return Ok(b.obj_get(rv, "__addr")); }
+                }
+            }
+            // Dart FFI `Pointer<T>.value` for a primitive pointee: native memory load/store.
+            if em.dart && fname == "value" {
+                if let Some(kind) = dart_ptr_kind(em, a) {
+                    let ptr = emit_expr(em, b, a)?;
+                    let zero = b.const_i64(0);
+                    return dart_ffi_load(em, b, ptr, zero, &kind);
+                }
+            }
             // Dart FFI struct pointer `.ref` view (identity on the pointer word).
             if em.dart && fname == "ref" {
-                if let Expr::Var(v) = &**a {
-                    if em.ffi_struct_vars.borrow().contains_key(v) {
-                        return emit_expr(em, b, a);
-                    }
+                if dart_ffi_ptr_struct(em, a).is_some() {
+                    return emit_expr(em, b, a);
                 }
             }
             // Dart FFI struct field read: `p.ref.x` / `p.ref.inner.x` -> native memory load at the
@@ -17122,6 +17358,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let is_ptr = match &**a {
                     Expr::Var(v) => em.dart_obj_vars.borrow().get(v).map(|c| c == "FfiPtr" || c == "FfiTyped").unwrap_or(false)
                         || em.ffi_typed_vars.borrow().contains(v),
+                    Expr::Call(n, _) if n == "__dart_ffi_cast" => true,
+                    Expr::Field(inner, f) if f == "nativeFunction" => true,
+                    Expr::Method(_, m, _) if m == "elementAt" => true,
+                    Expr::Field(_, _) => dart_ffi_ptr_struct(em, a).is_some() || dart_ptr_kind(em, a).is_some(),
                     _ => false,
                 };
                 if is_ptr { return emit_expr(em, b, a); }

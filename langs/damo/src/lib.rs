@@ -11,8 +11,10 @@
 //! `utf8.encode`/`decode`, `base64.encode`/`decode`), `dart:collection` (`Queue`, `HashSet`,
 //! `List.unmodifiable`), `Duration`, `DateTime.utc`, `StringBuffer`, `Uri.parse`, `RegExp`, and
 //! `dart:async` (`Timer`, `StreamController`, `Completer`), `dart:ffi` `Struct`/`Union` compound types
-//! (`@Int32`-style fields, `sizeOf<T>`, `.ref` field access over native memory, nested struct fields
-//! and `@Array(N)` inline array fields with chained/indexed access), `Process.start`
+//! (`@Int32`-style fields, `sizeOf<T>`, `.ref` field access over native memory, nested struct fields,
+//! `@Array(N)` inline array fields with chained/indexed access, `Pointer<Struct>`/`Pointer<T>`
+//! fields with linked-structure traversal, and `NativeCallable<Sig>.isolateLocal` real libffi
+//! callbacks for `qsort` comparators), `Process.start`
 //! (`Future<Process>`, `stdout`/`stderr` `.transform(utf8.decoder).join()/listen`, `exitCode`, `pid`,
 //! interactive `stdin.write/writeln/close` piping, `kill()`), `ReceivePort.listen` multi-isolate delivery,
 //! HTTPS `HttpClient` (`getUrl(Uri.parse('https://...'))`, `resp.headers.value(name)`, TLS via the

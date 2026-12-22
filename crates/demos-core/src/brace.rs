@@ -1629,6 +1629,10 @@ impl P {
                 let kind = if let Some(n) = arr_n {
                     let ek = prim(&targ).map(|s| s.to_string()).unwrap_or_else(|| alloc::format!("struct:{}", targ));
                     alloc::format!("array:{}:{}", n.max(0), ek)
+                } else if tyn == "Pointer" {
+                    // `external Pointer<T> next;` — a native pointer field (8 bytes); remember the
+                    // pointee type so `.value` / `.ref` / `.elementAt` resolve through the field.
+                    if targ.is_empty() { String::from("ptr") } else { alloc::format!("ptr:{}", targ) }
                 } else if let Some(k) = member_anns.iter().find_map(|(an, _)| prim(an)) {
                     k.to_string()
                 } else if tyn == "double" {
@@ -3645,47 +3649,76 @@ impl P {
             }
             self.i = save2;
         }
-        // Parenthesised params: `(a, b) -> ...` — only if the matching `)` is followed by an arrow.
+        // Parenthesised params: `(a, b) -> ...`, Dart `(x) { ... }` / `() async { ... }`, and
+        // typed Dart params `(Pointer<Void> a, Pointer<Void> b) { ... }`.
         if self.at_op("(") {
             // Scan for the matching ')'
             let mut depth = 0i32;
             let mut j = self.i;
-            let mut all_ids = true;
-            let mut params: Vec<String> = Vec::new();
             j += 1; // skip '('
-            loop {
-                match self.t.get(j).cloned() {
-                    Some(Tk::Op(o)) if o == "(" => { depth += 1; all_ids = false; j += 1; }
-                    Some(Tk::Op(o)) if o == ")" => { if depth == 0 { j += 1; break; } depth -= 1; j += 1; }
-                    Some(Tk::Id(n)) => { params.push(n); j += 1; }
-                    Some(Tk::Op(o)) if o == "," => { j += 1; }
-                    Some(Tk::Eof) | None => { all_ids = false; break; }
-                    _ => { all_ids = false; j += 1; }
+            let mut d2 = 1i32;
+            while j < self.t.len() {
+                match &self.t[j] {
+                    Tk::Op("(") | Tk::Op("[") | Tk::Op("{") | Tk::Op("<") => d2 += 1,
+                    Tk::Op(")") | Tk::Op("]") | Tk::Op("}") | Tk::Op(">") => {
+                        // only treat `)` as the closer at depth 1
+                        if matches!(&self.t[j], Tk::Op(")")) && d2 == 1 { j += 1; break; }
+                        d2 -= 1;
+                    }
+                    Tk::Eof => break,
+                    _ => {}
                 }
+                j += 1;
             }
-            // j is just past ')'; check for an arrow
-            if all_ids && depth == 0 && matches!(self.t.get(j), Some(Tk::Op(o)) if arrow(o)) {
-                self.i = j + 1; // past arrow
-                let body = self.parse_lambda_body()?;
-                return Ok(Some(Expr::Lambda(params, body)));
-            }
-            // Dart block lambda `(x) { ... }` / `() { ... }` as an argument expression.
-            if self.syn.dart && all_ids && depth == 0 && matches!(self.t.get(j), Some(Tk::Op(o)) if *o == "{") {
-                self.i = j;
-                let body = self.parse_lambda_body()?;
-                return Ok(Some(Expr::Lambda(params, body)));
-            }
-            // Dart `async` lambda `(x) async { ... }` / `(x) async => expr`: body executes
-            // synchronously in the host-callback model (`await` is identity inside).
-            if self.syn.dart && all_ids && depth == 0 && matches!(self.t.get(j), Some(Tk::Id(w)) if w == "async") {
-                let j2 = j + 1;
-                if matches!(self.t.get(j2), Some(Tk::Op(o)) if *o == "{") {
-                    self.i = j2;
-                    let body = self.parse_lambda_body()?;
-                    return Ok(Some(Expr::Lambda(params, body)));
+            // j is just past ')'
+            let after = self.t.get(j).cloned();
+            let is_arrow = matches!(&after, Some(Tk::Op(o)) if arrow(o));
+            let is_block = self.syn.dart && matches!(&after, Some(Tk::Op(o)) if *o == "{");
+            let is_async = self.syn.dart && matches!(&after, Some(Tk::Id(w)) if w == "async");
+            if depth == 0 && (is_arrow || is_block || is_async) {
+                // Parse parameter names from the inner token slice: each comma-separated piece is
+                // either a bare identifier or `Type name` (Dart typed lambda parameter).
+                let inner = &self.t[self.i + 1..j - 1];
+                let mut params: Vec<String> = Vec::new();
+                let mut cur: Vec<Tk> = Vec::new();
+                let mut d = 0i32;
+                let mut pieces: Vec<Vec<Tk>> = Vec::new();
+                for tk in inner {
+                    match tk {
+                        Tk::Op("(") | Tk::Op("[") | Tk::Op("{") | Tk::Op("<") => { d += 1; cur.push(tk.clone()); }
+                        Tk::Op(")") | Tk::Op("]") | Tk::Op("}") | Tk::Op(">") => { if d > 0 { d -= 1; } cur.push(tk.clone()); }
+                        Tk::Op(",") if d == 0 => { pieces.push(core::mem::take(&mut cur)); }
+                        _ => cur.push(tk.clone()),
+                    }
                 }
-                if matches!(self.t.get(j2), Some(Tk::Op(o)) if *o == "=>") {
-                    self.i = j2 + 1;
+                if !cur.is_empty() { pieces.push(cur); }
+                let mut ok = true;
+                for piece in pieces {
+                    if piece.is_empty() { continue; }
+                    // last identifier in the piece is the parameter name
+                    let mut name: Option<String> = None;
+                    for tk in piece.iter().rev() {
+                        if let Tk::Id(w) = tk { name = Some(w.clone()); break; }
+                    }
+                    match name {
+                        Some(n) => params.push(n),
+                        None => { ok = false; break; }
+                    }
+                }
+                if ok {
+                    if is_arrow {
+                        self.i = j + 1;
+                    } else if is_block {
+                        self.i = j;
+                    } else {
+                        // async lambda: `async { ... }` or `async => expr`
+                        let j2 = j + 1;
+                        if matches!(self.t.get(j2), Some(Tk::Op(o)) if *o == "{") {
+                            self.i = j2;
+                        } else if matches!(self.t.get(j2), Some(Tk::Op(o)) if *o == "=>") {
+                            self.i = j2 + 1;
+                        } else { self.i = save; return Ok(None); }
+                    }
                     let body = self.parse_lambda_body()?;
                     return Ok(Some(Expr::Lambda(params, body)));
                 }
@@ -4312,7 +4345,7 @@ impl P {
             }
             Tk::Id(w) if w == "true" || w == "True" => Ok(Expr::Bool(true)),
             Tk::Id(w) if w == "false" || w == "False" => Ok(Expr::Bool(false)),
-            Tk::Id(w) if w == "null" || w == "nil" || w == "None" => Ok(Expr::Call(alloc::string::String::from("__null"), Vec::new())),
+            Tk::Id(w) if w == "null" || w == "nil" || w == "None" || w == "nullptr" => Ok(Expr::Call(alloc::string::String::from("__null"), Vec::new())),
             // LINQ query expression: `from x in xs where cond select expr` (also without
             // `where`). Desugars to `__linq(coll, where_lambda, select_lambda)`; the emitter
             // lowers it to an index loop applying both closures.
@@ -4636,6 +4669,14 @@ impl P {
                             if let Tk::Id(x) = self.peek().clone() { targ.push_str(&x); }
                         }
                         self.i += 1;
+                    }
+                    // Dart `NativeCallable<Sig>.isolateLocal(cb, exceptionalReturn: v)` (also
+                    // `.isolateGroup(...)`): build a real native function pointer from a Dart closure.
+                    if self.syn.dart && w == "NativeCallable" && self.at_op(".") {
+                        self.i += 1;
+                        let method = self.ident().unwrap_or_default();
+                        let args = if self.at_op("(") { self.i += 1; self.parse_call_args()? } else { Vec::new() };
+                        return Ok(Expr::Call(String::from("__dart_native_callable"), alloc::vec![Expr::Str(targ), Expr::Str(method), Expr::List(args)]));
                     }
                     if self.at_op("(") && self.at_op_after_parens() {
                         // Dart FFI `sizeOf<T>()` / `alignmentOf<T>()`: capture the type argument.
