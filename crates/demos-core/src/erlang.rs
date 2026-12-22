@@ -935,6 +935,23 @@ impl P {
                         "supervisor:stop" => return Ok(Expr::Call(String::from("__sup_stop"), args)),
                         _ => {}
                     }
+                    // `erlang:system_flag(schedulers_online, N)` / `erlang:system_info(schedulers_online)`:
+                    // query/configure the number of Erlang schedulers. Setting >1 switches the
+                    // runtime to real OS-thread parallel execution of lightweight processes.
+                    if a == "erlang:system_flag" && args.len() == 2 {
+                        let is_sched = matches!(&args[0], Expr::Str(s) if s == "schedulers_online");
+                        if is_sched {
+                            return Ok(Expr::Call(String::from("__erl_schedulers"), alloc::vec![Expr::Int(0), args[1].clone()]));
+                        }
+                        return Ok(Expr::Str(String::from("ok")));
+                    }
+                    if a == "erlang:system_info" && args.len() == 1 {
+                        let is_sched = matches!(&args[0], Expr::Str(s) if s == "schedulers_online");
+                        if is_sched {
+                            return Ok(Expr::Call(String::from("__erl_schedulers"), alloc::vec![Expr::Int(1), Expr::Int(0)]));
+                        }
+                        return Ok(Expr::Int(0));
+                    }
                     // `proplists:get_value(Key, List)` — key/value property list lookup.
                     if a == "proplists:get_value" && args.len() == 2 {
                         return Ok(Expr::Call(String::from("__proplists_get_value"), args));

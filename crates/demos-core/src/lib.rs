@@ -13185,6 +13185,13 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let _ = b.builtin(easy_lang_ir::B::ProcExit, &[p, r], Ty::Unit);
                 return Ok(b.const_str("ok"));
             }
+            // `__erl_schedulers(mode, value)` — query/set Erlang `schedulers_online`
+            // (mode 0: set, returns previous; mode 1: query).
+            if name == "__erl_schedulers" && args.len() == 2 {
+                let mode = emit_expr(em, b, &args[0])?;
+                let val = emit_expr(em, b, &args[1])?;
+                return Ok(b.builtin(easy_lang_ir::B::ProcSchedulers, &[mode, val], Ty::I64));
+            }
             // `yield_now()` — cooperative scheduler yield (Erlang `timer:sleep` / `yield`).
             if name == "yield_now" && args.is_empty() {
                 return Ok(b.builtin(easy_lang_ir::B::ProcYield, &[], Ty::I64));

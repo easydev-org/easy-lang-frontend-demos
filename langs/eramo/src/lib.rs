@@ -8,6 +8,10 @@
 //! supervisor is a spawned process running a message loop with child specs, restart policies
 //! (`temporary`/`transient`/`permanent`) and the `which_children`/`count_children`/
 //! `terminate_child`/`restart_child`/`delete_child`/`start_child` API.
+//! Real OS-thread parallelism: `erlang:system_flag(schedulers_online, N)` with N > 1 runs each
+//! spawned process on its own host OS thread (private interpreter, shared mutex-protected
+//! mailboxes / liveness / exit status, Erlang copy semantics on `!`); N = 1 keeps the
+//! deterministic cooperative scheduler.
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
 use alloc::vec::Vec;
