@@ -26,7 +26,8 @@
 //!     dependent types, and mixed type/value explicit instantiation (`scale<int, 3>`); C++20 module
 //!     declarations (`export module`/`module`/`import`/`export { ... }`/`export namespace`);
 //!     pointer/reference semantics (`&x`, `*p`, `int& r = x`, `new`/`delete`, pointer arithmetic,
-//!     `->`, pointer/reference parameters) and constexpr evaluation of local arrays/pointer writes.
+//!     `->`, pointer/reference parameters) and constexpr evaluation of local arrays/pointer writes;
+//!     concept conjunction/disjunction, leading/trailing `requires` clauses and constraint subsumption.
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
 
@@ -218,7 +219,7 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
         last_was_meta: false, in_template: false, inst_depth: 0, last_pattern: None, known_templates: Vec::new(), last_func_spec: None,
         generated_consts: alloc::collections::BTreeMap::new(), generated_aliases: alloc::collections::BTreeMap::new(),
         meta_env_cache: alloc::collections::BTreeMap::new(), instantiating: alloc::collections::BTreeSet::new(),
-        const_funcs: alloc::collections::BTreeMap::new(), cur_aliases: Vec::new(), meta_type_args: alloc::collections::BTreeMap::new(), meta_func_headers: alloc::collections::BTreeMap::new(), last_error: None, local_var_types: BTreeMap::new(), concepts: alloc::collections::BTreeMap::new(), global_aliases: alloc::collections::BTreeMap::new(), alias_templates: alloc::collections::BTreeMap::new(), tmpl_arg_paren: false, deduction_guides: Vec::new(), guide_map: alloc::collections::BTreeMap::new(), struct_field_types: alloc::collections::BTreeMap::new(), inst_field_classes: alloc::collections::BTreeMap::new(), cur_struct_fields: alloc::collections::BTreeSet::new(), cur_struct_locals: alloc::collections::BTreeSet::new(), consteval_funcs: alloc::collections::BTreeSet::new(), cur_consteval: false, deduced_vars: alloc::collections::BTreeMap::new(), cur_ptr_params: alloc::collections::BTreeSet::new(), local_arr_lens: alloc::collections::BTreeMap::new(), ptr_vars: alloc::collections::BTreeSet::new(), ptr_alias: alloc::collections::BTreeMap::new(), cur_ptr_kinds: alloc::collections::BTreeMap::new(), cur_ptr_order: Vec::new(), boxed_vars: alloc::collections::BTreeSet::new(), func_ptr_kinds: alloc::collections::BTreeMap::new(), func_ptr_order: alloc::collections::BTreeMap::new() };
+        const_funcs: alloc::collections::BTreeMap::new(), cur_aliases: Vec::new(), meta_type_args: alloc::collections::BTreeMap::new(), meta_func_headers: alloc::collections::BTreeMap::new(), last_error: None, local_var_types: BTreeMap::new(), concepts: alloc::collections::BTreeMap::new(), pending_requires: Vec::new(), type_only_templates: alloc::collections::BTreeSet::new(), global_aliases: alloc::collections::BTreeMap::new(), alias_templates: alloc::collections::BTreeMap::new(), tmpl_arg_paren: false, deduction_guides: Vec::new(), guide_map: alloc::collections::BTreeMap::new(), struct_field_types: alloc::collections::BTreeMap::new(), inst_field_classes: alloc::collections::BTreeMap::new(), cur_struct_fields: alloc::collections::BTreeSet::new(), cur_struct_locals: alloc::collections::BTreeSet::new(), consteval_funcs: alloc::collections::BTreeSet::new(), cur_consteval: false, deduced_vars: alloc::collections::BTreeMap::new(), cur_ptr_params: alloc::collections::BTreeSet::new(), local_arr_lens: alloc::collections::BTreeMap::new(), ptr_vars: alloc::collections::BTreeSet::new(), ptr_alias: alloc::collections::BTreeMap::new(), cur_ptr_kinds: alloc::collections::BTreeMap::new(), cur_ptr_order: Vec::new(), boxed_vars: alloc::collections::BTreeSet::new(), func_ptr_kinds: alloc::collections::BTreeMap::new(), func_ptr_order: alloc::collections::BTreeMap::new() };
     let mut ast = Ast::new().with_memory(MemoryModel::Arc); // C++ objects => ARC
     while !matches!(p.peek(), Tk::Eof) {
         // C++20 module declaration `export module name;` / `module name;` at top level (the
@@ -437,6 +438,11 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
                 p.concepts.insert(cname, ConceptDef { params, toks });
                 continue;
             }
+            // C++20 requires-clause: `template<typename T> requires C<T> T f(T x) { ... }` (also a
+            // requires-expression `requires(T a) { ... }`).
+            if p.at_kw("requires") {
+                p.pending_requires = p.parse_requires_clause()?;
+            }
             // Template deduction guide: `template<typename T> Box(T) -> Box<T>;`
             if matches!(p.peek(), Tk::Id(_)) && matches!(p.peek_n(1), Tk::Op("(")) && !matches!(p.t.get(p.i + 2), Some(Tk::Id(w)) if matches!(w.as_str(), "typename" | "class")) {
                 let save_g = p.i;
@@ -498,7 +504,7 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
                 continue;
             }
             let is_meta = params.iter().any(|t| t.kind != TPKind::Type || t.pack || t.concept.is_some()
-                || t.concept.as_deref() == Some("__template_template"));
+                || t.concept.as_deref() == Some("__template_template")) || !p.pending_requires.is_empty();
             // Class template (generic, partial, or explicit specialization) vs function template.
             let j = p.i;
             let is_class = matches!(p.t.get(j), Some(Tk::Id(w)) if w == "class" || w == "struct");
@@ -564,6 +570,7 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
                     // recorded by parse_meta_func_body
                 } else {
                     // Type-only function template: record parameters for the mono pipeline.
+                    p.type_only_templates.insert(f.name.clone());
                     p.func_params.insert(f.name.clone(), tps.iter().map(|n| TParam { name: n.clone(), kind: TPKind::Type, pack: false, concept: None, default: None, dtype: None }).collect());
                     ast.funcs.push(f);
                 }
@@ -592,8 +599,8 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
             p.cur_aliases.clear();
             let sd = p.parse_struct()?;
             let consts = core::mem::take(&mut p.cur_consts);
-            if !consts.is_empty() && !sd.name.contains('<') {
-                let aliases = core::mem::take(&mut p.cur_aliases);
+            let aliases = core::mem::take(&mut p.cur_aliases);
+            if (!consts.is_empty() || !aliases.is_empty()) && !sd.name.contains('<') {
                 p.meta_classes.push(MetaClass { base: sd.name.clone(), params: Vec::new(), pattern: Vec::new(), sd: sd.clone(), consts, aliases, ftypes: p.struct_field_types.get(&sd.name).cloned().unwrap_or_default() });
             }
             ast.structs.push(sd);
@@ -1345,7 +1352,7 @@ struct MetaClass {
 }
 
 #[derive(Clone)]
-struct Cand { score: usize, env: MetaEnv, header: MetaHeader, body: Vec<Stmt>, spec_name: Option<String>, tmpl_params: Vec<TParam>, pack_types: Vec<String> }
+struct Cand { score: usize, env: MetaEnv, header: MetaHeader, body: Vec<Stmt>, spec_name: Option<String>, tmpl_params: Vec<TParam>, pack_types: Vec<String>, atoms: Vec<String> }
 
 #[derive(Clone)]
 struct MetaFunc {
@@ -1363,6 +1370,8 @@ struct MetaHeader {
     /// True for a variadic function parameter pack (`Ts... xs`): the parameter expands to one
     /// function parameter per element of the template type pack.
     param_packs: Vec<bool>,
+    /// C++20 requires-clause constraint tokens (empty when unconstrained).
+    requires: Vec<Tk>,
 }
 
 #[derive(Clone)]
@@ -2094,6 +2103,11 @@ struct P {
     local_var_types: BTreeMap<String, String>,
     /// C++20 concept definitions: `template<...> concept Name = <expr>;`
     concepts: alloc::collections::BTreeMap<String, ConceptDef>,
+    /// requires-clause tokens captured between `template<...>` and the declaration.
+    pending_requires: Vec<Tk>,
+    /// Names of type-only function templates handled by demos-core monomorphization (used as
+    /// the unconstrained overload fallback next to constrained meta templates).
+    type_only_templates: alloc::collections::BTreeSet<String>,
     /// File-scope type aliases (`using Ptr = T*;` / `typedef int myint;`).
     global_aliases: alloc::collections::BTreeMap<String, Vec<Tk>>,
     /// Alias templates (`template<typename T> using Ptr = T*;`): name -> (type params, body tokens).
@@ -2489,6 +2503,9 @@ impl P {
             self.meta_func_specs.push((fname.clone(), pat, f.clone(), header));
             return Ok(f);
         }
+        let mut header = header;
+        let lead_req = core::mem::take(&mut self.pending_requires);
+        if !lead_req.is_empty() { header.requires = lead_req; }
         let f = Func { name: fname.clone(), tparams: Vec::new(), params: params_ast, ret: ret_ty, body, is_static: false, is_export: false, defaults: Vec::new() };
         self.func_params.insert(fname.clone(), params.clone());
         self.meta_func_headers.insert(fname.clone(), header.clone());
@@ -2507,7 +2524,7 @@ impl P {
                 Tk::Op(";") if depth == 0 => break,
                 Tk::Op("(") | Tk::Op("[") => depth += 1,
                 Tk::Op(")") | Tk::Op("]") => depth -= 1,
-                Tk::Id(w) if matches!(w.as_str(), "enable_if" | "sizeof" | "decltype" | "integral_constant" | "true_type" | "false_type" | "conditional" | "is_same") => return true,
+                Tk::Id(w) if matches!(w.as_str(), "enable_if" | "sizeof" | "decltype" | "integral_constant" | "true_type" | "false_type" | "conditional" | "is_same" | "requires") => return true,
                 Tk::Op("::") => return true,
                 _ => {}
             }
@@ -2541,6 +2558,67 @@ impl P {
         }
         if !cur.is_empty() { out.push(cur); }
         out
+    }
+
+    /// Parse a C++20 requires-clause (cursor at `requires`). Returns the constraint expression
+    /// tokens: `C<T>`, `A<T> && B<T>`, `(A<T> || B<T>)`, `!C<T>`, or a requires-expression
+    /// `requires(T a) { ... }`.
+    fn parse_requires_clause(&mut self) -> Result<Vec<Tk>, String> {
+        if !self.at_kw("requires") { return Err("cimo: expected requires".into()); }
+        self.i += 1;
+        let mut out: Vec<Tk> = Vec::new();
+        // Constraint logical-or expression: operands joined by `&&` / `||`.
+        loop {
+            // unary `!`
+            while self.at_op("!") { out.push(Tk::Op("!")); self.i += 1; }
+            if self.at_kw("requires") && matches!(self.peek_n(1), Tk::Op("(")) {
+                // requires-expression operand: `requires (params) { reqs; }`
+                out.push(Tk::Id(String::from("requires"))); self.i += 1;
+                self.collect_balanced(&mut out, "(", ")")?;
+                if self.at_op("{") { self.collect_balanced(&mut out, "{", "}")?; }
+            } else if self.at_op("(") {
+                self.collect_balanced(&mut out, "(", ")")?;
+            } else if matches!(self.peek(), Tk::Id(_)) {
+                if let Tk::Id(w) = self.bump() { out.push(Tk::Id(w)); }
+                if self.at_op("<") {
+                    // template argument list of a concept-id (balanced angle brackets)
+                    let mut d = 0i32;
+                    loop {
+                        match self.peek().clone() {
+                            Tk::Op("<") => { d += 1; out.push(Tk::Op("<")); self.i += 1; }
+                            Tk::Op(">") => { d -= 1; out.push(Tk::Op(">")); self.i += 1; if d == 0 { break; } }
+                            Tk::Eof => break,
+                            tk => { out.push(tk); self.i += 1; }
+                        }
+                    }
+                }
+            } else {
+                break;
+            }
+            if self.at_op("&&") || self.at_op("||") {
+                let op = if self.at_op("&&") { "&&" } else { "||" };
+                out.push(Tk::Op(op)); self.i += 1;
+                continue;
+            }
+            break;
+        }
+        if out.is_empty() { return Err("cimo: empty requires-clause".into()); }
+        Ok(out)
+    }
+
+    /// Collect a balanced token group starting at `open` (inclusive) up to its matching `close`.
+    fn collect_balanced(&mut self, out: &mut Vec<Tk>, open: &'static str, close: &'static str) -> Result<(), String> {
+        if !self.at_op(open) { return Err("cimo: expected group".into()); }
+        let mut d = 0i32;
+        loop {
+            match self.peek().clone() {
+                Tk::Op(o) if o == open => { d += 1; out.push(Tk::Op(open)); self.i += 1; }
+                Tk::Op(c) if c == close => { d -= 1; out.push(Tk::Op(close)); self.i += 1; if d == 0 { break; } }
+                Tk::Eof => break,
+                tk => { out.push(tk); self.i += 1; }
+            }
+        }
+        Ok(())
     }
 
     /// Parse a (possibly SFINAE-heavy) template function header after `template<...>`.
@@ -2665,8 +2743,35 @@ impl P {
                 packs.push(is_pack);
             }
         }
+        // Trailing requires-clause after the parameter list: `f(T x) requires C<T> { ... }`.
+        let mut trailing_requires: Vec<Tk> = Vec::new();
+        if rp + 1 < hend && matches!(t.get(rp + 1), Some(Tk::Id(w)) if w == "requires") {
+            trailing_requires = t[rp + 1..hend].to_vec();
+        }
         self.i = hend;
-        Ok((MetaHeader { ret: ret_toks, ret_ptr, params, param_packs: packs }, fname, spec_args))
+        Ok((MetaHeader { ret: ret_toks, ret_ptr, params, param_packs: packs, requires: trailing_requires }, fname, spec_args))
+    }
+
+    /// Does the upcoming function declaration body use a concept-id (`C<...>`) or a requires
+    /// clause? Such templates are instantiated by the meta engine so concept constraints see
+    /// the bound template parameters.
+    fn upcoming_body_uses_concept(&self) -> bool {
+        if self.concepts.is_empty() { return false; }
+        let mut j = self.i;
+        let mut depth = 0i32;
+        let mut seen_brace = false;
+        while j < self.t.len() {
+            match &self.t[j] {
+                Tk::Op("{") => { depth += 1; seen_brace = true; }
+                Tk::Op("}") => { depth -= 1; if seen_brace && depth == 0 { break; } }
+                Tk::Op(";") if depth == 0 && !seen_brace => break,
+                Tk::Id(w) if self.concepts.contains_key(w) && matches!(self.t.get(j + 1), Some(Tk::Op("<"))) => return true,
+                Tk::Id(w) if w == "requires" => return true,
+                _ => {}
+            }
+            j += 1;
+        }
+        false
     }
 
     /// Header check for type-only templates that use SFINAE constructs.
@@ -2702,8 +2807,9 @@ impl P {
     fn parse_template_func_with(&mut self, params: Vec<TParam>, is_spec: bool, meta_base: bool) -> Result<Func, String> {
         let is_meta = meta_base && !is_spec;
         while self.at_kw("constexpr") || self.at_kw("inline") { self.i += 1; }
-        if meta_base || self.header_uses_meta() {
-            return self.parse_meta_func_body(params, is_spec, meta_base);
+        let concept_body = self.upcoming_body_uses_concept();
+        if meta_base || self.header_uses_meta() || concept_body {
+            return self.parse_meta_func_body(params, is_spec, meta_base || concept_body);
         }
         let ret = self.ty()?;
         let name = self.ident()?;
@@ -2739,7 +2845,7 @@ impl P {
         if is_meta {
             self.func_params.insert(name.clone(), params.clone());
             let f = Func { name, tparams: Vec::new(), params: params_ast, ret, body, is_static: false, is_export: false, defaults: Vec::new() };
-            self.meta_funcs.push(MetaFunc { func: f.clone(), params, pattern: Vec::new(), header: MetaHeader { ret: Vec::new(), ret_ptr: false, params: Vec::new(), param_packs: Vec::new() } });
+            self.meta_funcs.push(MetaFunc { func: f.clone(), params, pattern: Vec::new(), header: MetaHeader { ret: Vec::new(), ret_ptr: false, params: Vec::new(), param_packs: Vec::new(), requires: Vec::new() } });
             return Ok(f);
         }
         if meta_base && is_spec {
@@ -2755,7 +2861,7 @@ impl P {
                 else { Pat::AnyType(String::new()) }
             }).collect();
             let f = Func { name: alloc::format!("{}__{}", name, spec_args.join("_")), tparams: Vec::new(), params: params_ast, ret, body, is_static: false, is_export: false, defaults: Vec::new() };
-            self.meta_func_specs.push((name.clone(), pattern, f.clone(), MetaHeader { ret: alloc::vec![Tk::Id(String::from("int"))], ret_ptr: false, params: f.params.iter().map(|(n, _)| (alloc::vec![Tk::Id(String::from("int"))], n.clone())).collect(), param_packs: Vec::new() }));
+            self.meta_func_specs.push((name.clone(), pattern, f.clone(), MetaHeader { ret: alloc::vec![Tk::Id(String::from("int"))], ret_ptr: false, params: f.params.iter().map(|(n, _)| (alloc::vec![Tk::Id(String::from("int"))], n.clone())).collect(), param_packs: Vec::new(), requires: Vec::new() }));
             return Ok(f);
         }
         if is_spec && !spec_args.is_empty() {
@@ -4044,7 +4150,7 @@ impl P {
                 meta_env_cache: alloc::collections::BTreeMap::new(), instantiating: alloc::collections::BTreeSet::new(),
                 const_funcs: alloc::collections::BTreeMap::new(), cur_aliases: Vec::new(), meta_type_args: alloc::collections::BTreeMap::new(),
                 meta_func_headers: alloc::collections::BTreeMap::new(), last_error: None, local_var_types: BTreeMap::new(),
-                concepts: alloc::collections::BTreeMap::new(), global_aliases: alloc::collections::BTreeMap::new(), alias_templates: alloc::collections::BTreeMap::new(), tmpl_arg_paren: false, deduction_guides: Vec::new(), guide_map: alloc::collections::BTreeMap::new(), struct_field_types: alloc::collections::BTreeMap::new(), inst_field_classes: alloc::collections::BTreeMap::new(), cur_struct_fields: alloc::collections::BTreeSet::new(), cur_struct_locals: alloc::collections::BTreeSet::new(), consteval_funcs: alloc::collections::BTreeSet::new(), cur_consteval: false, deduced_vars: alloc::collections::BTreeMap::new(), cur_ptr_params: alloc::collections::BTreeSet::new(), local_arr_lens: alloc::collections::BTreeMap::new(), ptr_vars: alloc::collections::BTreeSet::new(), ptr_alias: alloc::collections::BTreeMap::new(), cur_ptr_kinds: alloc::collections::BTreeMap::new(), cur_ptr_order: Vec::new(), boxed_vars: alloc::collections::BTreeSet::new(), func_ptr_kinds: alloc::collections::BTreeMap::new(), func_ptr_order: alloc::collections::BTreeMap::new() };
+                concepts: alloc::collections::BTreeMap::new(), pending_requires: Vec::new(), type_only_templates: alloc::collections::BTreeSet::new(), global_aliases: alloc::collections::BTreeMap::new(), alias_templates: alloc::collections::BTreeMap::new(), tmpl_arg_paren: false, deduction_guides: Vec::new(), guide_map: alloc::collections::BTreeMap::new(), struct_field_types: alloc::collections::BTreeMap::new(), inst_field_classes: alloc::collections::BTreeMap::new(), cur_struct_fields: alloc::collections::BTreeSet::new(), cur_struct_locals: alloc::collections::BTreeSet::new(), consteval_funcs: alloc::collections::BTreeSet::new(), cur_consteval: false, deduced_vars: alloc::collections::BTreeMap::new(), cur_ptr_params: alloc::collections::BTreeSet::new(), local_arr_lens: alloc::collections::BTreeMap::new(), ptr_vars: alloc::collections::BTreeSet::new(), ptr_alias: alloc::collections::BTreeMap::new(), cur_ptr_kinds: alloc::collections::BTreeMap::new(), cur_ptr_order: Vec::new(), boxed_vars: alloc::collections::BTreeSet::new(), func_ptr_kinds: alloc::collections::BTreeMap::new(), func_ptr_order: alloc::collections::BTreeMap::new() };
             sub.expr()
         };
         self.i = close + 1;
@@ -4737,6 +4843,22 @@ impl P {
         // `sizeof`, arithmetic, or comparisons). Pure type tokens (a single identifier or `T*`)
         // fall through to eval_targ_tokens.
         let has_value_ops = t.iter().any(|tk| matches!(tk, Tk::Num(_) | Tk::Op("+") | Tk::Op("-") | Tk::Op("/") | Tk::Op("%") | Tk::Op("==") | Tk::Op("!=") | Tk::Op("<=") | Tk::Op(">=") | Tk::Op("&&") | Tk::Op("||") | Tk::Op("!") | Tk::Op("?")));
+        // A concept-id with a value argument (`Integral<4>`, `C<sizeof(T)>`): evaluate it as a
+        // boolean constant when the argument is not a type.
+        if let Tk::Id(cname) = &t[0] {
+            if t.len() >= 3 && matches!(t[1], Tk::Op("<")) && matches!(t.last(), Some(Tk::Op(">"))) && self.concepts.contains_key(cname) {
+                let inner = &t[2..t.len() - 1];
+                let is_type_arg = inner.iter().all(|tk| matches!(tk, Tk::Id(_) | Tk::Op("*") | Tk::Op("&")))
+                    && inner.iter().any(|tk| match tk { Tk::Id(w) => env.types.contains_key(w) || matches!(w.as_str(), "int" | "double" | "bool" | "string" | "void" | "char" | "long" | "short" | "float"), _ => false });
+                if !is_type_arg {
+                    if let Some(v) = self.eval_const_tokens(inner, env, depth + 1) {
+                        let ty = if v >= 0 && v <= 255 { String::from("char") } else { String::from("int") };
+                        let sat = self.concept_satisfied(cname, &ty, depth + 1);
+                        return Some(TArg::Val(if sat { 1 } else { 0 }));
+                    }
+                }
+            }
+        }
         let has_static = t.iter().any(|tk| matches!(tk, Tk::Op("::")));
         let has_sizeof = t.iter().any(|tk| matches!(tk, Tk::Id(w) if w == "sizeof"));
         // A constexpr function call `f(4)` as a template argument: parse it as an expression too.
@@ -5065,31 +5187,84 @@ impl P {
         }
     }
 
-    /// Check a C++20 concept `concept Name = expr;` against a concrete type. `expr` is either a
-    /// constant boolean expression (e.g. `sizeof(T) == 4`) or a `requires(...) { ... }` expression
-    /// (each requirement is a well-formedness check). Unknown concepts fail closed.
-    fn concept_satisfied(&mut self, cname: &str, ty: &str, depth: usize) -> bool {
-        if depth > 64 { return false; }
-        let def = match self.concepts.get(cname).cloned() { Some(d) => d, None => return false };
-        let mut env = MetaEnv::new();
-        // Bind the concept's first parameter (type) to the tested type; value params are unsupported.
-        if let Some(tp) = def.params.iter().find(|p| p.kind == TPKind::Type) {
-            env.types.insert(tp.name.clone(), ty.to_string());
+    /// Split a constraint token stream into top-level logical disjunction operands.
+    fn split_logical(toks: &[Tk], op: &'static str) -> Vec<Vec<Tk>> {
+        let mut out: Vec<Vec<Tk>> = Vec::new();
+        let mut cur: Vec<Tk> = Vec::new();
+        let mut d = 0i32;
+        for tk in toks {
+            match tk {
+                Tk::Op("(") | Tk::Op("{") | Tk::Op("[") | Tk::Op("<") => { d += 1; cur.push(tk.clone()); }
+                Tk::Op(")") | Tk::Op("}") | Tk::Op("]") | Tk::Op(">") => { if d > 0 { d -= 1; } cur.push(tk.clone()); }
+                Tk::Op(o) if d == 0 && *o == op => { out.push(core::mem::take(&mut cur)); }
+                _ => cur.push(tk.clone()),
+            }
         }
-        let toks = def.toks.clone();
-        // `requires(...) { req; req; ... }`
+        out.push(cur);
+        out
+    }
+
+    /// Evaluate a C++20 constraint expression (tokens) against the types bound in `env`.
+    /// Returns `Some(atoms)` when satisfied — `atoms` is the set of normalized atomic
+    /// constraints used for subsumption (conjunction = union; a disjunction contributes a
+    /// single opaque atom; a negation contributes an opaque atom). `None` when unsatisfied.
+    fn constraint_eval(&mut self, toks: &[Tk], env: &MetaEnv, depth: usize) -> Option<Vec<String>> {
+        if depth > 96 { return None; }
+        let toks: Vec<Tk> = toks.iter().cloned().filter(|t| !matches!(t, Tk::Op(",") | Tk::Op(";"))).collect();
+        if toks.is_empty() { return Some(Vec::new()); }
+        // strip one pair of enclosing parentheses
+        if matches!(toks.first(), Some(Tk::Op("("))) {
+            let mut d = 0i32;
+            let mut close = None;
+            for (i, tk) in toks.iter().enumerate() {
+                match tk { Tk::Op("(") => d += 1, Tk::Op(")") => { d -= 1; if d == 0 { close = Some(i); break; } }, _ => {} }
+            }
+            if close == Some(toks.len() - 1) {
+                return self.constraint_eval(&toks[1..toks.len() - 1], env, depth + 1);
+            }
+        }
+        // top-level logical OR
+        let ors = Self::split_logical(&toks, "||");
+        if ors.len() > 1 {
+            let mut any = false;
+            let mut text = String::new();
+            for part in &ors {
+                if let Some(_) = self.constraint_eval(part, env, depth + 1) { any = true; }
+                if !text.is_empty() { text.push_str(" || "); }
+                text.push_str(&tokens_text(part));
+            }
+            return if any { Some(alloc::vec![alloc::format!("disj:{}", text)]) } else { None };
+        }
+        // top-level logical AND: conjunction of atom sets
+        let ands = Self::split_logical(&toks, "&&");
+        if ands.len() > 1 {
+            let mut atoms: Vec<String> = Vec::new();
+            for part in &ands {
+                let a = self.constraint_eval(part, env, depth + 1)?;
+                for x in a { if !atoms.contains(&x) { atoms.push(x); } }
+            }
+            return Some(atoms);
+        }
+        // leading negation
+        if matches!(toks.first(), Some(Tk::Op("!"))) {
+            let inner = &toks[1..];
+            let sat = self.constraint_eval(inner, env, depth + 1).is_some();
+            return if sat { None } else { Some(alloc::vec![alloc::format!("neg:{}", tokens_text(inner))]) };
+        }
+        // requires-expression `requires(...) { ... }` (also as a concept body)
         if matches!(toks.first(), Some(Tk::Id(w)) if w == "requires") {
-            // Parameter list `(T a, T b)`: bind each parameter name to its (substituted) type.
-            let mut k = 1usize;
-            if matches!(toks.get(k), Some(Tk::Op("("))) {
+            let body = &toks[1..];
+            let mut k = 0usize;
+            let mut env2 = env.clone();
+            if matches!(body.get(k), Some(Tk::Op("("))) {
                 let pstart = k + 1;
                 let mut d = 0i32;
-                while k < toks.len() {
-                    match &toks[k] { Tk::Op("(") => d += 1, Tk::Op(")") => { d -= 1; if d == 0 { break; } }, _ => {} }
+                while k < body.len() {
+                    match &body[k] { Tk::Op("(") => d += 1, Tk::Op(")") => { d -= 1; if d == 0 { break; } }, _ => {} }
                     k += 1;
                 }
-                let inner = &toks[pstart..k];
-                if k < toks.len() { k += 1; }
+                let inner = &body[pstart..k];
+                if k < body.len() { k += 1; }
                 for piece in Self::split_commas(inner) {
                     let mut ids: Vec<String> = Vec::new();
                     for tk in &piece { if let Tk::Id(w) = tk { ids.push(w.clone()); } }
@@ -5097,32 +5272,81 @@ impl P {
                         let pname = ids.last().unwrap().clone();
                         let mut tyname = ids[0].clone();
                         if let Some(t) = env.types.get(&tyname) { tyname = t.clone(); }
-                        env.types.insert(pname, tyname);
+                        env2.types.insert(pname, tyname);
                     }
                 }
             }
-            if !matches!(toks.get(k), Some(Tk::Op("{"))) { return false; }
-            // gather the brace body and split into requirements by `;`
-            let mut body: Vec<Tk> = Vec::new();
+            if !matches!(body.get(k), Some(Tk::Op("{"))) { return None; }
+            let mut reqs: Vec<Tk> = Vec::new();
             let mut d = 0i32;
             let mut j = k;
-            while j < toks.len() {
-                match &toks[j] {
+            while j < body.len() {
+                match &body[j] {
                     Tk::Op("{") => { d += 1; if d == 1 { j += 1; continue; } }
                     Tk::Op("}") => { d -= 1; if d == 0 { break; } }
                     _ => {}
                 }
-                body.push(toks[j].clone());
+                reqs.push(body[j].clone());
                 j += 1;
             }
-            for req in Self::split_commas(&body.iter().cloned().map(|t| if matches!(&t, Tk::Op(";")) { Tk::Op(",") } else { t }).collect::<Vec<_>>()) {
+            let reqs2: Vec<Tk> = reqs.iter().map(|t| if matches!(t, Tk::Op(";")) { Tk::Op(",") } else { t.clone() }).collect();
+            for req in Self::split_commas(&reqs2) {
                 if req.is_empty() { continue; }
-                if !self.requires_expr_ok(&req, &env, depth + 1) { return false; }
+                if !self.requires_expr_ok(&req, &env2, depth + 1) { return None; }
             }
-            return true;
+            let mut txt = String::new();
+            for (name, ty) in &env2.types {
+                if env.types.get(name) != Some(ty) { txt.push_str(&alloc::format!("{}={};", name, ty)); }
+            }
+            txt.push_str(&tokens_text(&toks));
+            return Some(alloc::vec![alloc::format!("req:{}", txt)]);
         }
-        // plain boolean constant expression
-        self.eval_const_tokens(&toks, &env, depth + 1) == Some(1)
+        // concept-id `Name<args...>`
+        if let Tk::Id(name) = &toks[0] {
+            if matches!(toks.get(1), Some(Tk::Op("<"))) && toks.len() >= 3 && matches!(toks.last(), Some(Tk::Op(">"))) {
+                let args_toks = &toks[2..toks.len() - 1];
+                let pieces = Self::split_commas(args_toks);
+                if let Some(first) = pieces.first() {
+                    let ty = self.resolve_meta_type_tokens(first, env, depth + 1)?;
+                    if let Some(atoms) = self.concept_atoms(name, &ty, depth + 1) {
+                        return Some(atoms);
+                    }
+                    return None;
+                }
+            }
+        }
+        // plain constant expression atom
+        if self.eval_const_tokens(&toks, env, depth + 1) == Some(1) {
+            return Some(alloc::vec![alloc::format!("expr:{}", tokens_text(&toks))]);
+        }
+        None
+    }
+
+    /// Check a C++20 concept `concept Name = expr;` against a concrete type, returning the
+    /// normalized atomic constraint set when satisfied. Handles constant expressions,
+    /// `requires(...) { ... }` expressions, and logical combinations / references to other
+    /// concepts (`concept B = A<T> && sizeof(T) == 4;`).
+    fn concept_atoms(&mut self, cname: &str, ty: &str, depth: usize) -> Option<Vec<String>> {
+        if depth > 64 { return None; }
+        let def = self.concepts.get(cname).cloned()?;
+        let mut env = MetaEnv::new();
+        if let Some(tp) = def.params.iter().find(|p| p.kind == TPKind::Type) {
+            env.types.insert(tp.name.clone(), ty.to_string());
+        }
+        // Every concept-id contributes its own named atom plus the atoms of its body (for
+        // subsumption: `B = A<T> && expr` subsumes `A`).
+        let toks = def.toks.clone();
+        let inner = self.constraint_eval(&toks, &env, depth + 1)?;
+        let mut atoms: Vec<String> = alloc::vec![alloc::format!("concept:{}", cname)];
+        for a in inner {
+            if !atoms.contains(&a) { atoms.push(a); }
+        }
+        Some(atoms)
+    }
+
+    /// Check a C++20 concept `concept Name = expr;` against a concrete type.
+    fn concept_satisfied(&mut self, cname: &str, ty: &str, depth: usize) -> bool {
+        self.concept_atoms(cname, ty, depth).is_some()
     }
 
     /// Is a single `requires` requirement expression well-formed for the types in `env`?
@@ -5131,8 +5355,38 @@ impl P {
     fn requires_expr_ok(&mut self, req: &[Tk], env: &MetaEnv, depth: usize) -> bool {
         if depth > 32 { return false; }
         if req.is_empty() { return true; }
-        // `typename X::member` / `X::member` type requirement
-        if matches!(req.first(), Some(Tk::Id(w)) if w == "typename") { return true; }
+        // `typename X::member` / `X::member` type requirement: satisfied when X is a class that
+        // declares the nested type/alias (`typedef T type;` / `using type = T;`), or when X is
+        // a dependent template parameter with no known class definition (unknown -> true).
+        if matches!(req.first(), Some(Tk::Id(w)) if w == "typename") {
+            // find the identifier before `::` and the member after it
+            let mut i = 1usize;
+            let mut base: Option<String> = None;
+            let mut member: Option<String> = None;
+            while i < req.len() {
+                if let Tk::Id(w) = &req[i] {
+                    if matches!(req.get(i + 1), Some(Tk::Op("::"))) {
+                        base = Some(w.clone());
+                        if let Some(Tk::Id(m)) = req.get(i + 2) { member = Some(m.clone()); }
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            if let (Some(b), Some(m)) = (base, member) {
+                let ty = env.types.get(&b).cloned().unwrap_or(b);
+                let t = norm_meta_type(&ty);
+                if matches!(t.as_str(), "int" | "double" | "bool" | "string" | "void") { return false; }
+                if let Some(mc) = self.meta_classes.iter().find(|mc| mc.base == t || mc.base == ty) {
+                    if mc.aliases.iter().any(|(n, _)| n == &m) { return true; }
+                    if mc.sd.fields.iter().any(|(f, _)| f == &m) { return true; }
+                    return mc.sd.methods.iter().any(|md| md.name == m);
+                }
+                // class declared in the program (plain struct) with a field/method of that name
+                if let Some(sd) = self.struct_field_types.get(&t) { if sd.iter().any(|(f, _)| f == &m) { return true; } }
+            }
+            return true;
+        }
         // Determine operand types: collect identifier -> type from env.types (concept params).
         let ty_of = |name: &str| -> Option<String> {
             env.types.get(name).cloned()
@@ -5261,6 +5515,18 @@ impl P {
             Expr::Var(n) => {
                 if let Some(v) = env.vals.get(n) { return Some(*v); }
                 if let Some(v) = env.types.get(n) { let _ = v; return None; }
+                // A concept-id used as a boolean value (`if constexpr (Integral<T>)`,
+                // `static_assert(Integral<T>)`, `Integral<T> ? a : b`).
+                if let Some(lt) = n.find('<') {
+                    if n.ends_with('>') {
+                        let base = &n[..lt];
+                        if self.concepts.contains_key(base) {
+                            let inner = &n[lt + 1..n.len() - 1];
+                            let ty = self.resolve_meta_type_tokens(&tokenize_simple(inner), env, depth + 1).unwrap_or_else(|| String::from(inner));
+                            return Some(if self.concept_satisfied(base, &ty, depth + 1) { 1 } else { 0 });
+                        }
+                    }
+                }
                 if self.meta_consts.contains_key(n) { return self.eval_global_const(n, depth + 1); }
                 if let Some((_, v)) = self.enums.iter().find(|(n2, _)| n2 == n) { return Some(*v); }
                 None
@@ -5536,7 +5802,7 @@ impl P {
                 }
             }
             if !ok { continue; }
-            cands.push(Cand { score, env, header: h, body: f.body.clone(), spec_name: Some(f.name.clone()), tmpl_params: Vec::new(), pack_types: Vec::new() });
+            cands.push(Cand { score, env, header: h, body: f.body.clone(), spec_name: Some(f.name.clone()), tmpl_params: Vec::new(), pack_types: Vec::new(), atoms: Vec::new() });
         }
         for mf in self.meta_funcs.clone() {
             if mf.func.name != base { continue; }
@@ -5659,26 +5925,58 @@ impl P {
                 }
             }
             if !ok { continue; }
-            // C++20 constrained template parameters (`template<Addable T>`): check each concept.
+            // C++20 constrained template parameters (`template<Addable T>`) and requires-clauses:
+            // evaluate each constraint into its atomic set (for subsumption) and skip candidates
+            // whose constraint is unsatisfied.
             let mut concepts_ok = true;
+            let mut atoms: Vec<String> = Vec::new();
             for tp in &mf.params {
                 if let Some(cn) = &tp.concept {
-                    let ty = if tp.pack {
-                        env.type_packs.get(&tp.name).cloned().unwrap_or_default().into_iter().all(|t| self.concept_satisfied(cn, &t, depth + 1))
+                    let sat_atoms: Option<Vec<String>> = if tp.pack {
+                        let ts = env.type_packs.get(&tp.name).cloned().unwrap_or_default();
+                        let mut all: Option<Vec<String>> = Some(Vec::new());
+                        for t in ts {
+                            match self.concept_atoms(cn, &t, depth + 1) {
+                                Some(a) => { if let Some(acc) = all.as_mut() { for x in a { if !acc.contains(&x) { acc.push(x); } } } }
+                                None => { all = None; break; }
+                            }
+                        }
+                        all
                     } else if let Some(t) = env.types.get(&tp.name) {
-                        self.concept_satisfied(cn, t, depth + 1)
-                    } else { false };
-                    if !ty { concepts_ok = false; break; }
+                        self.concept_atoms(cn, t.as_str(), depth + 1)
+                    } else { None };
+                    match sat_atoms {
+                        Some(a) => { for x in a { if !atoms.contains(&x) { atoms.push(x); } } }
+                        None => { concepts_ok = false; break; }
+                    }
                 }
             }
             if !concepts_ok { continue; }
             let header = mf.header.clone();
+            if !header.requires.is_empty() {
+                // Strip the leading `requires` keyword; the rest is the constraint expression.
+                let toks: &[Tk] = if matches!(header.requires.first(), Some(Tk::Id(w)) if w == "requires") { &header.requires[1..] } else { &header.requires };
+                match self.constraint_eval(toks, &env, depth + 1) {
+                    Some(a) => { for x in a { if !atoms.contains(&x) { atoms.push(x); } } }
+                    None => continue,
+                }
+            }
             if header.params.len() != mf.func.params.len() { continue; }
             let pack_types = mf.params.iter().filter(|tp| tp.pack).flat_map(|tp| env.type_packs.get(&tp.name).cloned().unwrap_or_default()).collect::<Vec<_>>();
-            cands.push(Cand { score, env, header, body: mf.func.body.clone(), spec_name: None, tmpl_params: mf.params.clone(), pack_types });
+            cands.push(Cand { score, env, header, body: mf.func.body.clone(), spec_name: None, tmpl_params: mf.params.clone(), pack_types, atoms });
         }
-        // rank by score (stable)
-        cands.sort_by(|a, b| b.score.cmp(&a.score));
+        // Ranking: partial-ordering by constraint subsumption first (a candidate whose atomic
+        // constraints are a strict superset of another's is more constrained and wins), then
+        // by the pattern specificity score (stable).
+        cands.sort_by(|a, b| {
+            let a_sub_b = b.atoms.iter().all(|x| a.atoms.contains(x)); // a at least as constrained
+            let b_sub_a = a.atoms.iter().all(|x| b.atoms.contains(x));
+            match (a_sub_b, b_sub_a) {
+                (true, false) => core::cmp::Ordering::Less,    // a more constrained
+                (false, true) => core::cmp::Ordering::Greater,
+                _ => b.score.cmp(&a.score),
+            }
+        });
         // targs needed for mangling in deduced mode: reconstruct from the winning env
         for mut cand in cands {
             // resolve return type (SFINAE check)
@@ -6339,6 +6637,11 @@ impl P {
                 {
                     if let Some((m, _)) = self.instantiate_meta_func_by_targs(&n, None, o.len(), &o, depth + 1) {
                         return Some(Expr::Call(m, o));
+                    }
+                    // An unconstrained type-only overload with the same name (monomorphized by
+                    // demos-core) is the fallback when no constrained template matches.
+                    if self.type_only_templates.contains(&n) {
+                        return Some(Expr::Call(n, o));
                     }
                     // SFINAE: no viable overload matches the argument types.
                     if self.last_error.is_none() {
