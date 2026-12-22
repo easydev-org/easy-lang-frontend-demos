@@ -484,6 +484,9 @@ struct Emitter {
     jamo_lambda_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
     /// Jamo: variables assigned a closure/function reference (interface functional values).
     jamo_closure_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
+    /// Kotlin lifted-lambda parameter -> captured-variable class (from the enclosing scope's
+    /// tracked types), so host-object calls inside lifted lambdas dispatch correctly.
+    kt_captured_types: core::cell::RefCell<BTreeMap<String, Vec<String>>>,
     /// Nested struct field types (struct -> field -> class name), for `o.inner.member`.
     struct_field_classes: BTreeMap<String, BTreeMap<String, String>>,
     /// Kotlin: whether a coroutine scheduler is present (for Thread.currentThread/coroutineContext).
@@ -609,6 +612,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         jamo_proxy_used: core::cell::Cell::new(false),
         jamo_lambda_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         jamo_closure_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
+        kt_captured_types: core::cell::RefCell::new(BTreeMap::new()),
         struct_field_classes: ast.struct_field_classes.clone(),
         kotlin_sched_used: core::cell::Cell::new(false),
         kotlin_atomic_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
@@ -925,7 +929,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     // Note: the coroutine helpers block below also emits `__cur_thread`/`__cur_ctx_name`/
     // `__kt_lazy_get`/`__kt_sched`; any reference to them (even outside a coroutine builder, e.g.
     // `Thread.currentThread().name` or `lazy { }.value`) must pull in the helper block.
-    if ast.kotlin && ordered.iter().any(|f| ["__coro_driver", "__coro_launch", "__coro_launch_opt", "__coro_start_box", "__coro_with_context", "__coro_scope", "__coro_timeout", "__coro_suspend", "__coro_settle", "__delay", "__await", "__promise_make", "__promise_settle", "__promise_coerce", "__kt_ctx_plus", "__kt_lazy_get", "__cur_thread", "__cur_ctx_name", "__kt_sched", "__kt_await_all_box", "__kt_stateflow_emit", "__kt_sharedflow_emit", "__kt_select", "__kt_chan_take", "__kt_stateflow_collect", "__kt_sharedflow_collect"]
+    if ast.kotlin && ordered.iter().any(|f| ["__coro_driver", "__coro_launch", "__coro_launch_opt", "__coro_start_box", "__coro_with_context", "__coro_scope", "__coro_timeout", "__coro_suspend", "__coro_settle", "__delay", "__await", "__promise_make", "__promise_settle", "__promise_coerce", "__kt_ctx_plus", "__kt_ctx_get", "__kt_ctx_apply", "__kt_ctx_restore", "__kt_lazy_get", "__cur_thread", "__cur_ctx_name", "__kt_sched", "__kt_await_all_box", "__kt_stateflow_emit", "__kt_sharedflow_emit", "__kt_select", "__kt_chan_take", "__kt_stateflow_collect", "__kt_sharedflow_collect"]
         .iter().any(|n| body_has_call(&f.body, n))) { has_promise_cb = true; }
     // Kotlin helpers also back `lazy { }.value`, `Thread.currentThread().name` and the
     // coroutine-context accessors, which appear in the AST as stdlib calls/fields rather than
@@ -963,11 +967,13 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 ret: Ty::I64, body, is_static: false, is_export: false, defaults: Vec::new(),
             };
 
-            // __sched_new() -> [clock, pending, scopes, cur_child, cur_thread, cur_ctx]
+            // __sched_new() -> [clock, pending, scopes, cur_child, cur_thread, cur_ctx, cur_context, cur_box]
             //   slot 3: current child-flag (scope children keep their scope open)
             //   slot 4: current thread name (string, "main" by default)
             //   slot 5: current CoroutineName (string, "" by default)
-            ordered.push(mkfn("__sched_new", alloc::vec![], alloc::vec![Stmt::Return(E::List(alloc::vec![iv(0), E::List(alloc::vec![]), E::List(alloc::vec![]), iv(0), E::Str(String::from("main")), E::Str(String::from(""))]))]));
+            //   slot 6: current coroutine context [kind, dispatcher_name, coroutine_name, elems]
+            //   slot 7: current coroutine box (for `coroutineContext[Job]`)
+            ordered.push(mkfn("__sched_new", alloc::vec![], alloc::vec![Stmt::Return(E::List(alloc::vec![iv(0), E::List(alloc::vec![]), E::List(alloc::vec![]), iv(0), E::Str(String::from("main")), E::Str(String::from("")), E::List(alloc::vec![iv(0), E::Str(String::from("main")), E::Str(String::from("")), E::List(alloc::vec![])]), iv(0)]))]));
 
             // __delay(ms) -> delay marker box [2, 0, [], ms]
             ordered.push(mkfn("__delay", alloc::vec![("ms", Ty::I64)], alloc::vec![
@@ -1039,6 +1045,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
             // waits for child entries; plain continuations waiting on the scope do not count).
             ordered.push(mkfn("__coro_launch", alloc::vec![("sched", Ty::I64), ("scope", Ty::I64), ("fn", Ty::I64)], alloc::vec![
                 letset("__b", call("__promise_make_ctx", alloc::vec![iv(2), iv(0), idx(v("sched"), 4), idx(v("sched"), 5)])),
+                set(v("__b"), 7, idx(v("sched"), 6)),
                 letset("__run", E::Lambda(Vec::new(), alloc::vec![
                     Stmt::ExprStmt(call("__apply", alloc::vec![v("fn"), v("__b"), v("sched"), v("scope")])),
                 ])),
@@ -1062,6 +1069,8 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 // The body box carries the active dispatcher thread / CoroutineName so suspension
                 // continuations of the body resume in the same context.
                 letset("__bb", call("__promise_make_ctx", alloc::vec![iv(2), iv(0), idx(v("sched"), 4), idx(v("sched"), 5)])),
+                set(v("__bb"), 7, idx(v("sched"), 6)),
+                letset("__bsaved", call("__kt_ctx_apply", alloc::vec![v("__bb")])),
                 letset("__breact", E::Lambda(Vec::new(), alloc::vec![
                     // carry the body's result value into the scope box (slot 3), then mark body done
                     set(v("__sb"), 3, idx(v("__bb"), 1)),
@@ -1070,6 +1079,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 assign("__q", call("__list_push", alloc::vec![idx(v("__bb"), 2), v("__breact")])),
                 set(v("__bb"), 2, v("__q")),
                 Stmt::ExprStmt(call("__apply", alloc::vec![v("fn"), v("__bb"), v("sched"), v("__sid")])),
+                Stmt::ExprStmt(call("__kt_ctx_restore", alloc::vec![v("__bsaved")])),
                 Stmt::Return(v("__sb")),
             ]));
 
@@ -1090,7 +1100,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
             // __is_active(box) -> bool
             ordered.push(mkfn("__is_active", alloc::vec![("box", Ty::I64)], alloc::vec![
                 Stmt::Return(land(eq(idx(v("box"), 0), iv(2)), E::Bin(BinOp::Or,
-                    Box::new(E::Bin(BinOp::Lt, Box::new(len(v("box"))), Box::new(iv(7)))),
+                    Box::new(E::Bin(BinOp::Lt, Box::new(len(v("box"))), Box::new(iv(8)))),
                     Box::new(eq(idx(v("box"), 4), iv(0)))))),
             ]));
 
@@ -1125,15 +1135,19 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 set(v("sched"), 1, v("__rest")),
                 set(v("sched"), 0, idx(v("__e"), 0)),
                 set(v("sched"), 3, idx(v("__e"), 5)),
-                Stmt::If(E::Bin(BinOp::Ge, Box::new(len(idx(v("__e"), 1))), Box::new(iv(7))), alloc::vec![
+                Stmt::If(E::Bin(BinOp::Ge, Box::new(len(idx(v("__e"), 1))), Box::new(iv(8))), alloc::vec![
                     set(v("sched"), 4, idx(idx(v("__e"), 1), 5)),
                     set(v("sched"), 5, idx(idx(v("__e"), 1), 6)),
+                    set(v("sched"), 6, idx(idx(v("__e"), 1), 7)),
                 ], alloc::vec![]),
                 // A coroutine cancelled while suspended does not resume at its next continuation.
                 // A coroutine box is pending at state 2; a coroutineScope box stays pending while
                 // its body runs (2) and while children are outstanding (3) — both are resumable.
                 Stmt::If(lor(eq(idx(idx(v("__e"), 1), 0), iv(2)), eq(idx(idx(v("__e"), 1), 0), iv(3))), alloc::vec![
+                    set(v("sched"), 7, idx(v("__e"), 1)),
+                    letset("__csaved", call("__kt_ctx_apply", alloc::vec![idx(v("__e"), 1)])),
                     Stmt::ExprStmt(call("__apply", alloc::vec![idx(v("__e"), 2), idx(v("__e"), 4)])),
+                    Stmt::ExprStmt(call("__kt_ctx_restore", alloc::vec![v("__csaved")])),
                 ], alloc::vec![]),
             ];
             let pick_loop = alloc::vec![
@@ -1170,7 +1184,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
             // __promise_make_ctx(st, val, thread, ctx): coroutine box with execution context.
             //   [state, value, reactions, entry, lazy_not_started, thread_name, ctx_name]
             ordered.push(mkfn("__promise_make_ctx", alloc::vec![("st", Ty::I64), ("val", Ty::I64), ("thread", Ty::I64), ("ctx", Ty::I64)], alloc::vec![
-                Stmt::Return(E::List(alloc::vec![v("st"), v("val"), E::List(alloc::vec![]), iv(0), iv(0), v("thread"), v("ctx")])),
+                Stmt::Return(E::List(alloc::vec![v("st"), v("val"), E::List(alloc::vec![]), iv(0), iv(0), v("thread"), v("ctx"), E::List(alloc::vec![iv(0), E::Str(String::from("main")), E::Str(String::from("")), E::List(alloc::vec![])])])),
             ]));
 
             // __coro_launch_opt(sched, scope, fn, ctx, lazy) -> box
@@ -1178,20 +1192,27 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
             //     kind 0: inherit current dispatcher, 1: Default/IO worker, 2: Unconfined, 3: single
             //   lazy = 1: create the job box inactive; start()/join()/await() enqueues its entry.
             ordered.push(mkfn("__coro_launch_opt", alloc::vec![("sched", Ty::I64), ("scope", Ty::I64), ("fn", Ty::I64), ("ctx", Ty::I64), ("lazy", Ty::I64)], alloc::vec![
+                // Merge the parent coroutine context with the launch context.
+                letset("__cctx", idx(v("sched"), 6)),
+                Stmt::If(E::Bin(BinOp::Ge, Box::new(len(v("ctx"))), Box::new(iv(3))), alloc::vec![
+                    assign("__cctx", call("__kt_ctx_plus", alloc::vec![v("__cctx"), v("ctx")])),
+                ], alloc::vec![]),
                 letset("__kind", iv(0)),
                 letset("__dname", E::Str(String::from(""))),
                 letset("__cname", E::Str(String::from(""))),
-                Stmt::If(E::Bin(BinOp::Ge, Box::new(len(v("ctx"))), Box::new(iv(3))), alloc::vec![
-                    assign("__kind", idx(v("ctx"), 0)),
-                    assign("__dname", idx(v("ctx"), 1)),
-                    assign("__cname", idx(v("ctx"), 2)),
+                Stmt::If(E::Bin(BinOp::Ge, Box::new(len(v("__cctx"))), Box::new(iv(3))), alloc::vec![
+                    assign("__kind", idx(v("__cctx"), 0)),
+                    assign("__dname", idx(v("__cctx"), 1)),
+                    assign("__cname", idx(v("__cctx"), 2)),
                 ], alloc::vec![]),
                 letset("__thr", idx(v("sched"), 4)),
-                Stmt::If(eq(v("__kind"), iv(1)), alloc::vec![assign("__thr", E::Str(String::from("DefaultDispatcher-worker-1")))], alloc::vec![]),
+                Stmt::If(lor(eq(v("__kind"), iv(1)), eq(v("__kind"), iv(4))), alloc::vec![assign("__thr", E::Str(String::from("DefaultDispatcher-worker-1")))], alloc::vec![]),
                 Stmt::If(eq(v("__kind"), iv(3)), alloc::vec![assign("__thr", v("__dname"))], alloc::vec![]),
+                Stmt::If(eq(v("__kind"), iv(2)), alloc::vec![assign("__thr", E::Str(String::from("main")))], alloc::vec![]),
                 letset("__cn", idx(v("sched"), 5)),
                 Stmt::If(E::Bin(BinOp::Ne, Box::new(v("__cname")), Box::new(E::Str(String::from("")))), alloc::vec![assign("__cn", v("__cname"))], alloc::vec![]),
                 letset("__b", call("__promise_make_ctx", alloc::vec![iv(2), iv(0), v("__thr"), v("__cn")])),
+                set(v("__b"), 7, v("__cctx")),
                 letset("__run", E::Lambda(Vec::new(), alloc::vec![
                     Stmt::ExprStmt(call("__apply", alloc::vec![v("fn"), v("__b"), v("sched"), v("scope")])),
                 ])),
@@ -1201,8 +1222,23 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                     set(v("__b"), 4, iv(1)),
                 ], alloc::vec![
                     Stmt::If(eq(v("__kind"), iv(2)), alloc::vec![
-                        // Unconfined starts eagerly in the caller thread until the first suspension.
+                        // Unconfined starts eagerly in the caller thread until the first suspension,
+                        // with the merged coroutine context active for the synchronous prefix.
+                        letset("__o4", idx(v("sched"), 4)),
+                        letset("__o5", idx(v("sched"), 5)),
+                        letset("__o6", idx(v("sched"), 6)),
+                        letset("__o7", idx(v("sched"), 7)),
+                        set(v("sched"), 4, v("__thr")),
+                        set(v("sched"), 5, v("__cn")),
+                        set(v("sched"), 6, v("__cctx")),
+                        set(v("sched"), 7, v("__b")),
+                        letset("__esv", call("__kt_ctx_apply", alloc::vec![v("__b")])),
                         Stmt::ExprStmt(call("__apply", alloc::vec![v("fn"), v("__b"), v("sched"), v("scope")])),
+                        Stmt::ExprStmt(call("__kt_ctx_restore", alloc::vec![v("__esv")])),
+                        set(v("sched"), 4, v("__o4")),
+                        set(v("sched"), 5, v("__o5")),
+                        set(v("sched"), 6, v("__o6")),
+                        set(v("sched"), 7, v("__o7")),
                     ], alloc::vec![
                         assign("__pendlist", call("__list_push", alloc::vec![idx(v("sched"), 1), v("__ent")])),
                         set(v("sched"), 1, v("__pendlist")),
@@ -1215,7 +1251,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
             ordered.push(mkfn("__coro_start_box", alloc::vec![("sched", Ty::I64), ("box", Ty::I64)], alloc::vec![
                 Stmt::If(eq(v("sched"), iv(0)), alloc::vec![Stmt::Return(v("box"))], alloc::vec![]),
                 Stmt::If(E::Bin(BinOp::And,
-                    Box::new(E::Bin(BinOp::Ge, Box::new(len(v("box"))), Box::new(iv(7)))),
+                    Box::new(E::Bin(BinOp::Ge, Box::new(len(v("box"))), Box::new(iv(8)))),
                     Box::new(eq(idx(v("box"), 4), iv(1)))), alloc::vec![
                     set(v("box"), 4, iv(0)),
                     letset("__ent", idx(v("box"), 3)),
@@ -1231,33 +1267,128 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
             ordered.push(mkfn("__coro_with_context", alloc::vec![("sched", Ty::I64), ("ctx", Ty::I64), ("fn", Ty::I64)], alloc::vec![
                 letset("__old_t", idx(v("sched"), 4)),
                 letset("__old_c", idx(v("sched"), 5)),
+                letset("__old_ctx", idx(v("sched"), 6)),
+                letset("__old_box", idx(v("sched"), 7)),
+                letset("__cctx", idx(v("sched"), 6)),
+                Stmt::If(E::Bin(BinOp::Ge, Box::new(len(v("ctx"))), Box::new(iv(3))), alloc::vec![
+                    assign("__cctx", call("__kt_ctx_plus", alloc::vec![v("__cctx"), v("ctx")])),
+                ], alloc::vec![]),
                 letset("__kind", iv(0)),
                 letset("__dname", E::Str(String::from(""))),
                 letset("__cname", E::Str(String::from(""))),
-                Stmt::If(E::Bin(BinOp::Ge, Box::new(len(v("ctx"))), Box::new(iv(3))), alloc::vec![
-                    assign("__kind", idx(v("ctx"), 0)),
-                    assign("__dname", idx(v("ctx"), 1)),
-                    assign("__cname", idx(v("ctx"), 2)),
+                Stmt::If(E::Bin(BinOp::Ge, Box::new(len(v("__cctx"))), Box::new(iv(3))), alloc::vec![
+                    assign("__kind", idx(v("__cctx"), 0)),
+                    assign("__dname", idx(v("__cctx"), 1)),
+                    assign("__cname", idx(v("__cctx"), 2)),
                 ], alloc::vec![]),
-                Stmt::If(eq(v("__kind"), iv(1)), alloc::vec![set(v("sched"), 4, E::Str(String::from("DefaultDispatcher-worker-1")))], alloc::vec![]),
+                set(v("sched"), 6, v("__cctx")),
+                Stmt::If(lor(eq(v("__kind"), iv(1)), eq(v("__kind"), iv(4))), alloc::vec![set(v("sched"), 4, E::Str(String::from("DefaultDispatcher-worker-1")))], alloc::vec![]),
                 Stmt::If(eq(v("__kind"), iv(3)), alloc::vec![set(v("sched"), 4, v("__dname"))], alloc::vec![]),
                 Stmt::If(eq(v("__kind"), iv(2)), alloc::vec![set(v("sched"), 4, E::Str(String::from("main")))], alloc::vec![]),
                 Stmt::If(E::Bin(BinOp::Ne, Box::new(v("__cname")), Box::new(E::Str(String::from("")))), alloc::vec![set(v("sched"), 5, v("__cname"))], alloc::vec![]),
                 letset("__sb", call("__coro_scope", alloc::vec![v("sched"), v("fn")])),
                 set(v("sched"), 4, v("__old_t")),
                 set(v("sched"), 5, v("__old_c")),
+                set(v("sched"), 6, v("__old_ctx")),
+                set(v("sched"), 7, v("__old_box")),
                 Stmt::Return(v("__sb")),
             ]));
 
-            // __kt_ctx_plus(a, b) -> merged context list [kind, dispatcher_name, coroutine_name].
+            // __kt_ctx_plus(a, b) -> merged context list [kind, dispatcher_name, coroutine_name, elems].
+            // Inputs may be 3-slot (CoroutineName / dispatcher / newSingleThreadContext) or 4-slot
+            // (merged context / ThreadContextElement); elements from both sides are concatenated.
             ordered.push(mkfn("__kt_ctx_plus", alloc::vec![("a", Ty::I64), ("b", Ty::I64)], alloc::vec![
+                Stmt::If(E::Bin(BinOp::Lt, Box::new(len(v("a"))), Box::new(iv(3))), alloc::vec![Stmt::Return(v("b"))], alloc::vec![]),
+                Stmt::If(E::Bin(BinOp::Lt, Box::new(len(v("b"))), Box::new(iv(3))), alloc::vec![Stmt::Return(v("a"))], alloc::vec![]),
+                // The right-hand context overrides the left (Kotlin `a + b` semantics).
                 letset("__k", idx(v("a"), 0)),
-                Stmt::If(eq(v("__k"), iv(0)), alloc::vec![assign("__k", idx(v("b"), 0))], alloc::vec![]),
+                Stmt::If(E::Bin(BinOp::Ne, Box::new(idx(v("b"), 0)), Box::new(iv(0))), alloc::vec![assign("__k", idx(v("b"), 0))], alloc::vec![]),
                 letset("__n", idx(v("a"), 1)),
-                Stmt::If(eq(len(v("__n")), iv(0)), alloc::vec![assign("__n", idx(v("b"), 1))], alloc::vec![]),
+                Stmt::If(E::Bin(BinOp::Ne, Box::new(len(idx(v("b"), 1))), Box::new(iv(0))), alloc::vec![assign("__n", idx(v("b"), 1))], alloc::vec![]),
                 letset("__c", idx(v("a"), 2)),
-                Stmt::If(eq(len(v("__c")), iv(0)), alloc::vec![assign("__c", idx(v("b"), 2))], alloc::vec![]),
-                Stmt::Return(E::List(alloc::vec![v("__k"), v("__n"), v("__c")])),
+                Stmt::If(E::Bin(BinOp::Ne, Box::new(len(idx(v("b"), 2))), Box::new(iv(0))), alloc::vec![assign("__c", idx(v("b"), 2))], alloc::vec![]),
+                // Copy both elements lists into a fresh list (appending in place would mutate
+                // the parent context's list because lists are cell-backed by reference).
+                letset("__e", E::List(alloc::vec![])),
+                letset("__ea", E::List(alloc::vec![])),
+                Stmt::If(E::Bin(BinOp::Ge, Box::new(len(v("a"))), Box::new(iv(4))), alloc::vec![assign("__ea", idx(v("a"), 3))], alloc::vec![]),
+                letset("__eb", E::List(alloc::vec![])),
+                Stmt::If(E::Bin(BinOp::Ge, Box::new(len(v("b"))), Box::new(iv(4))), alloc::vec![assign("__eb", idx(v("b"), 3))], alloc::vec![]),
+                letset("__ei", iv(0)),
+                Stmt::While(lt(v("__ei"), len(v("__ea"))), alloc::vec![
+                    assign("__e", call("__list_push", alloc::vec![v("__e"), E::Index(Box::new(v("__ea")), Box::new(v("__ei")))])),
+                    assign("__ei", add(v("__ei"), iv(1))),
+                ]),
+                letset("__ei", iv(0)),
+                Stmt::While(lt(v("__ei"), len(v("__eb"))), alloc::vec![
+                    assign("__e", call("__list_push", alloc::vec![v("__e"), E::Index(Box::new(v("__eb")), Box::new(v("__ei")))])),
+                    assign("__ei", add(v("__ei"), iv(1))),
+                ]),
+                Stmt::Return(E::List(alloc::vec![v("__k"), v("__n"), v("__c"), v("__e")])),
+            ]));
+
+            // __kt_ctx_get(sched, key) -> coroutine-context lookup for CoroutineName /
+            // ContinuationInterceptor / Job (null = 0 when absent).
+            ordered.push(mkfn("__kt_ctx_get", alloc::vec![("sched", Ty::I64), ("key", Ty::I64)], alloc::vec![
+                Stmt::If(eq(v("sched"), iv(0)), alloc::vec![Stmt::Return(iv(0))], alloc::vec![]),
+                letset("__ctx", idx(v("sched"), 6)),
+                Stmt::If(E::Bin(BinOp::Lt, Box::new(len(v("__ctx"))), Box::new(iv(3))), alloc::vec![Stmt::Return(iv(0))], alloc::vec![]),
+                Stmt::If(eq(v("key"), E::Str(String::from("CoroutineName"))), alloc::vec![
+                    Stmt::If(eq(len(idx(v("__ctx"), 2)), iv(0)), alloc::vec![Stmt::Return(iv(0))], alloc::vec![]),
+                    Stmt::Return(E::List(alloc::vec![iv(0), E::Str(String::from("")), idx(v("__ctx"), 2)])),
+                ], alloc::vec![]),
+                Stmt::If(eq(v("key"), E::Str(String::from("ContinuationInterceptor"))), alloc::vec![
+                    // The interceptor is the dispatcher identified by the context's kind + name.
+                    // Unconfined's canonical dispatcher value has an empty name.
+                    letset("__ik", idx(v("__ctx"), 0)),
+                    letset("__in", idx(v("__ctx"), 1)),
+                    Stmt::If(eq(v("__ik"), iv(2)), alloc::vec![assign("__in", E::Str(String::from("")))], alloc::vec![]),
+                    Stmt::Return(E::List(alloc::vec![v("__ik"), v("__in"), E::Str(String::from(""))])),
+                ], alloc::vec![]),
+                Stmt::If(eq(v("key"), E::Str(String::from("Job"))), alloc::vec![
+                    Stmt::Return(idx(v("sched"), 7)),
+                ], alloc::vec![]),
+                Stmt::Return(iv(0)),
+            ]));
+
+            // __kt_ctx_current(sched) -> current coroutine context (4-slot).
+            ordered.push(mkfn("__kt_ctx_current", alloc::vec![("sched", Ty::I64)], alloc::vec![
+                Stmt::If(eq(v("sched"), iv(0)), alloc::vec![Stmt::Return(E::List(alloc::vec![iv(0), E::Str(String::from("main")), E::Str(String::from("")), E::List(alloc::vec![])]))], alloc::vec![]),
+                Stmt::Return(idx(v("sched"), 6)),
+            ]));
+            // __kt_ctx_elem(tl, value) -> 4-slot coroutine context carrying one ThreadContextElement
+            // binding (a ThreadLocal set to `value` while the context is active).
+            ordered.push(mkfn("__kt_ctx_elem", alloc::vec![("tl", Ty::I64), ("value", Ty::I64)], alloc::vec![
+                Stmt::Return(E::List(alloc::vec![iv(0), E::Str(String::from("")), E::Str(String::from("")), E::List(alloc::vec![E::List(alloc::vec![v("tl"), v("value")])])])),
+            ]));
+            // __kt_ctx_apply(box) -> saved: apply ThreadContextElement bindings of box's context
+            // (ThreadLocal set to the element value), returning the previous values for restore.
+            ordered.push(mkfn("__kt_ctx_apply", alloc::vec![("box", Ty::I64)], alloc::vec![
+                letset("__saved", E::List(alloc::vec![])),
+                Stmt::If(E::Bin(BinOp::Lt, Box::new(len(v("box"))), Box::new(iv(8))), alloc::vec![Stmt::Return(v("__saved"))], alloc::vec![]),
+                letset("__ctx", idx(v("box"), 7)),
+                Stmt::If(E::Bin(BinOp::Lt, Box::new(len(v("__ctx"))), Box::new(iv(4))), alloc::vec![Stmt::Return(v("__saved"))], alloc::vec![]),
+                letset("__els", idx(v("__ctx"), 3)),
+                letset("__i", iv(0)),
+                Stmt::While(lt(v("__i"), len(v("__els"))), alloc::vec![
+                    letset("__el", E::Index(Box::new(v("__els")), Box::new(v("__i")))),
+                    letset("__tl", idx(v("__el"), 0)),
+                    letset("__old", call("__tl_get_obj", alloc::vec![v("__tl")])),
+                    Stmt::ExprStmt(call("__tl_set_obj", alloc::vec![v("__tl"), idx(v("__el"), 1)])),
+                    assign("__saved", call("__list_push", alloc::vec![v("__saved"), E::List(alloc::vec![v("__tl"), v("__old")])])),
+                    assign("__i", add(v("__i"), iv(1))),
+                ]),
+                Stmt::Return(v("__saved")),
+            ]));
+            // __kt_ctx_restore(saved) -> 0: restore ThreadLocal values saved by __kt_ctx_apply.
+            ordered.push(mkfn("__kt_ctx_restore", alloc::vec![("saved", Ty::I64)], alloc::vec![
+                letset("__i", iv(0)),
+                Stmt::While(lt(v("__i"), len(v("saved"))), alloc::vec![
+                    letset("__el", E::Index(Box::new(v("saved")), Box::new(v("__i")))),
+                    Stmt::ExprStmt(call("__tl_set_obj", alloc::vec![idx(v("__el"), 0), idx(v("__el"), 1)])),
+                    assign("__i", add(v("__i"), iv(1))),
+                ]),
+                Stmt::Return(iv(0)),
             ]));
 
             // __cur_thread(sched) -> current thread name (string).
@@ -1635,6 +1766,8 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
             ordered.push(mkfn("__coro_driver", alloc::vec![("sched", Ty::I64), ("fn", Ty::I64)], alloc::vec![
                 // The driver's coroutine box carries the root execution context ("main" thread).
                 letset("__box", call("__promise_make_ctx", alloc::vec![iv(2), iv(0), idx(v("sched"), 4), idx(v("sched"), 5)])),
+                set(v("__box"), 7, idx(v("sched"), 6)),
+                set(v("sched"), 7, v("__box")),
                 Stmt::ExprStmt(call("__apply", alloc::vec![v("fn"), v("__box"), v("sched"), iv(0)])),
                 letset("__guard", iv(0)),
                 Stmt::While(
@@ -2008,7 +2141,13 @@ fn collect_used(st: &Stmt, used: &mut alloc::collections::BTreeSet<String>) {
 
 fn collect_used_scoped(st: &Stmt, used: &mut alloc::collections::BTreeSet<String>, enclosing: &alloc::collections::BTreeSet<String>) {
     match st {
-        Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e)
+        Stmt::Assign(n, e) => {
+            // Assignment target is a free variable too (a lambda that assigns an outer local
+            // must capture it, so the outer body boxes it for by-reference mutation).
+            if !is_global_name(n) { used.insert(n.clone()); }
+            collect_used_expr_scoped(e, used, enclosing);
+        }
+        Stmt::Let(_, _, e) | Stmt::ExprStmt(e) | Stmt::Return(e)
         | Stmt::Throw(e) => collect_used_expr_scoped(e, used, enclosing),
         Stmt::IndexAssign(a, i, v) => { collect_used_expr_scoped(a, used, enclosing); collect_used_expr_scoped(i, used, enclosing); collect_used_expr_scoped(v, used, enclosing); }
         Stmt::FieldAssign(a, _, v) => { collect_used_expr_scoped(a, used, enclosing); collect_used_expr_scoped(v, used, enclosing); }
@@ -2029,7 +2168,7 @@ fn collect_used_expr(e: &Expr, used: &mut alloc::collections::BTreeSet<String>) 
 /// Names that refer to global namespaces / library classes / built-in coroutine-context objects
 /// and must never be captured as lambda free variables.
 fn is_global_name(n: &str) -> bool {
-    matches!(n, "Dispatchers" | "CoroutineStart" | "CoroutineName" | "coroutineContext" | "Thread" | "System" | "Math" | "String" | "Integer" | "Long" | "Object" | "AtomicInteger" | "AtomicBoolean" | "AtomicReference" | "AtomicLong" | "CoroutineStart"
+    matches!(n, "Dispatchers" | "CoroutineStart" | "CoroutineName" | "coroutineContext" | "Job" | "ContinuationInterceptor" | "Thread" | "System" | "Math" | "String" | "Integer" | "Long" | "Object" | "AtomicInteger" | "AtomicBoolean" | "AtomicReference" | "AtomicLong" | "CoroutineStart"
         | "utf8" | "base64" | "base64Url" | "ascii" | "json" | "HttpClient" | "HttpServer" | "InternetAddress" | "Platform" | "Directory" | "File" | "Process" | "RegExp" | "Uri" | "DateTime" | "Duration" | "Timer" | "Completer" | "StreamController" | "JsonEncoder" | "LineSplitter" | "DynamicLibrary" | "Isolate" | "ReceivePort" | "SendPort" | "BigInt" | "Proxy")
 }
 
@@ -4208,6 +4347,26 @@ fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
     if em.host_jvm {
         if matches!(rhs, Expr::ClosureRef(..) | Expr::FnRef(_) | Expr::Lambda(..) | Expr::NamedLambda(..)) {
             em.jamo_closure_vars.borrow_mut().insert(var.to_string());
+            // Propagate the captured variables' classes into the lifted lambda's body so that
+            // host-object method calls inside it (e.g. `ThreadLocal.get()`) still dispatch on the
+            // JDK type instead of falling back to container shims. Only classes that are already
+            // known as host/JDK types are propagated (a closure capture cannot be typed yet when
+            // the closure itself is created, so the body re-reads the recorded hints at emit time).
+            if let Expr::ClosureRef(fname, caps) = rhs {
+                let vt = em.var_types.borrow().clone();
+                let mut captured: Vec<String> = Vec::new();
+                for c in caps.iter() {
+                    if let Some(cls) = vt.get(c) {
+                        let simple = cls.rsplit('/').next().unwrap_or(cls);
+                        if is_lib_class(simple) || cls.contains('/') {
+                            captured.push(alloc::format!("{}:{}", c, cls));
+                        }
+                    }
+                }
+                if !captured.is_empty() {
+                    em.kt_captured_types.borrow_mut().entry(fname.clone()).or_default().extend(captured);
+                }
+            }
         } else {
             em.jamo_closure_vars.borrow_mut().remove(var);
         }
@@ -4273,7 +4432,15 @@ fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
                     return;
                 }
                 "thread" => { em.var_types.borrow_mut().insert(var.to_string(), String::from("Thread")); return; }
+                "__new_ThreadLocal" | "ThreadLocal" => { em.var_types.borrow_mut().insert(var.to_string(), String::from("ThreadLocal")); return; }
                 _ => {}
+            }
+        }
+        if let Some(t) = em.var_type_names.get(var) {
+            let base = t.split('<').next().unwrap_or(t).trim().to_string();
+            if matches!(base.as_str(), "ThreadLocal" | "ThreadLocal<String>" | "ThreadLocal<Int>") {
+                em.var_types.borrow_mut().insert(var.to_string(), String::from("ThreadLocal"));
+                return;
             }
         }
     }
@@ -8087,6 +8254,13 @@ fn emit_array_method(em: &Emitter, b: &mut FnBuilder, which: &str, xs: u32, f: u
 
 fn emit_func(em: &Emitter, f: &Func) -> Result<easy_lang_ir::Func, String> {
     em.var_types.borrow_mut().clear();
+    if let Some(hints) = em.kt_captured_types.borrow().get(&f.name).cloned() {
+        for h in hints {
+            if let Some((pn, cls)) = h.split_once(':') {
+                em.var_types.borrow_mut().insert(pn.to_string(), cls.to_string());
+            }
+        }
+    }
     em.var_kinds.borrow_mut().clear();
     em.var_type_args.borrow_mut().clear();
     em.var_prim.borrow_mut().clear();
@@ -10243,7 +10417,7 @@ fn promise_helper_funcs() -> Vec<Func> {
                     Box::new(Expr::Bin(BinOp::Or,
                         Box::new(Expr::Bin(BinOp::Eq, Box::new(Expr::Call(String::from("len"), alloc::vec![v("x")])), Box::new(int(3)))),
                         Box::new(Expr::Bin(BinOp::Eq, Box::new(Expr::Call(String::from("len"), alloc::vec![v("x")])), Box::new(int(5)))))),
-                    Box::new(Expr::Bin(BinOp::Eq, Box::new(Expr::Call(String::from("len"), alloc::vec![v("x")])), Box::new(int(7))))),
+                    Box::new(Expr::Bin(BinOp::Eq, Box::new(Expr::Call(String::from("len"), alloc::vec![v("x")])), Box::new(int(8))))),
                 alloc::vec![Stmt::Return(v("x"))],
                 alloc::vec![Stmt::Return(Expr::Call(String::from("__promise_make"), alloc::vec![int(1), v("x")]))],
             ),
@@ -10425,6 +10599,48 @@ fn kotlin_coro_lambda(body: Vec<Stmt>) -> Expr {
 }
 
 fn kotlin_rewrite_coro_expr(e: &mut Expr, suspend_names: &[String], ctr: &mut usize) {
+    // `coroutineContext[CoroutineName]?.name` / `?: default` must be handled before recursing
+    // (the general `coroutineContext[key]` rewrite below would otherwise replace the index).
+    if let Expr::Call(nm, na) = e {
+        if nm == "__safe" && na.len() == 2 {
+            if let Expr::Index(base, key) = &na[0] {
+                if matches!(&**base, Expr::Var(v) if v == "coroutineContext") && matches!(&**key, Expr::Var(k) if k == "CoroutineName") {
+                    *e = Expr::Call(String::from("__cur_ctx_name"), alloc::vec![Expr::Call(String::from("__kt_sched"), Vec::new())]);
+                    return;
+                }
+            }
+        }
+        if nm == "__elvis" && na.len() == 2 {
+            if let Expr::Index(base, key) = &na[0] {
+                if matches!(&**base, Expr::Var(v) if v == "coroutineContext") && matches!(&**key, Expr::Var(k) if k == "CoroutineName") {
+                    let name = Expr::Call(String::from("__cur_ctx_name"), alloc::vec![Expr::Call(String::from("__kt_sched"), Vec::new())]);
+                    let fb = na[1].clone();
+                    *e = Expr::Bin(BinOp::Or, Box::new(name), Box::new(fb));
+                    return;
+                }
+            }
+        }
+    }
+    // General `coroutineContext[Key]`: CoroutineName / ContinuationInterceptor / Job.
+    if let Expr::Index(base, key) = e {
+        if matches!(&**base, Expr::Var(v) if v == "coroutineContext") {
+            if let Expr::Var(k) = &**key {
+                if matches!(k.as_str(), "CoroutineName" | "ContinuationInterceptor" | "Job") {
+                    *e = Expr::Call(String::from("__kt_ctx_get"), alloc::vec![
+                        Expr::Call(String::from("__kt_sched"), Vec::new()), Expr::Str(k.clone()),
+                    ]);
+                    return;
+                }
+            }
+        }
+    }
+    // `coroutineContext` as a value (`coroutineContext + CoroutineName("x")`).
+    if let Expr::Var(v) = e {
+        if v == "coroutineContext" {
+            *e = Expr::Call(String::from("__kt_ctx_current"), alloc::vec![Expr::Call(String::from("__kt_sched"), Vec::new())]);
+            return;
+        }
+    }
     // Recurse into children first.
     match e {
         Expr::Bin(_, a, b) => { kotlin_rewrite_coro_expr(a, suspend_names, ctr); kotlin_rewrite_coro_expr(b, suspend_names, ctr); }
@@ -10468,12 +10684,17 @@ fn kotlin_rewrite_coro_expr(e: &mut Expr, suspend_names: &[String], ctr: &mut us
         let ctx_like = |x: &Expr| -> bool {
             match x {
                 Expr::Field(r, _) => matches!(&**r, Expr::Var(v) if v == "Dispatchers" || v == "CoroutineName"),
-                Expr::Call(n, _) if matches!(n.as_str(), "CoroutineName" | "newSingleThreadContext" | "__kt_ctx_plus") => true,
+                Expr::Call(n, _) if matches!(n.as_str(), "CoroutineName" | "newSingleThreadContext" | "__kt_ctx_plus" | "__kt_ctx_current" | "__kt_ctx_elem") => true,
+                Expr::Method(_, m, _) if m == "asContextElement" => true,
+                Expr::Var(v) if v == "coroutineContext" => true,
                 Expr::Bin(BinOp::Add, x, y) => matches!(&**x, Expr::Field(r, _) if matches!(&**r, Expr::Var(v) if v == "Dispatchers")) || matches!(&**y, Expr::Call(n, _) if n == "CoroutineName" || n == "__kt_ctx_plus"),
                 _ => false,
             }
         };
-        if ctx_like(a) && ctx_like(b) {
+        // A context variable/element on either side of a `+` with a context on the other side is
+        // a context merge (`Dispatchers.Default + e`, `coroutineContext + CoroutineName("x")`).
+        let ctx_or_var = |x: &Expr| ctx_like(x) || matches!(x, Expr::Var(_)) || matches!(x, Expr::Method(_, m, _) if m == "asContextElement");
+        if ctx_like(a) && ctx_or_var(b) || ctx_like(b) && ctx_or_var(a) {
             let l = a.clone(); let r = b.clone();
             *e = Expr::Call(String::from("__kt_ctx_plus"), alloc::vec![*l, *r]);
         }
@@ -12749,9 +12970,10 @@ fn is_kotlin_lazy(em: &Emitter, e: &Expr) -> bool {
 fn kotlin_ctx_expr(e: &Expr) -> bool {
     match e {
         Expr::Field(r, _) => matches!(&**r, Expr::Var(v) if v == "Dispatchers"),
-        Expr::Call(n, _) => matches!(n.as_str(), "CoroutineName" | "newSingleThreadContext" | "__kt_ctx_plus"),
+        Expr::Call(n, _) => matches!(n.as_str(), "CoroutineName" | "newSingleThreadContext" | "__kt_ctx_plus" | "__kt_ctx_current" | "__kt_ctx_elem"),
+        Expr::Method(_, m, _) => m == "asContextElement",
         Expr::Bin(BinOp::Add, a, b) => kotlin_ctx_expr(a) || kotlin_ctx_expr(b),
-        Expr::Var(v) => matches!(v.as_str(), "Dispatchers" | "CoroutineName"),
+        Expr::Var(v) => matches!(v.as_str(), "Dispatchers" | "CoroutineName" | "coroutineContext"),
         _ => false,
     }
 }
@@ -12917,6 +13139,25 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 Some(&fi) => fi,
                 None => return Err(alloc::format!("demo: unknown lifted lambda `{}`", name)),
             };
+            // Record captured variables' known classes for the lifted lambda body, so host-object
+            // method calls on captures (`ThreadLocal.get()`, etc.) dispatch on the JDK type.
+            {
+                let vt = em.var_types.borrow().clone();
+                let mut hints: Vec<String> = Vec::new();
+                for c in caps {
+                    if let Some(cls) = vt.get(c) {
+                        let simple = cls.rsplit('/').next().unwrap_or(cls);
+                        if is_lib_class(simple) || cls.contains('/') {
+                            hints.push(alloc::format!("{}:{}", c, cls));
+                        }
+                    }
+                }
+                if !hints.is_empty() {
+                    let mut m = em.kt_captured_types.borrow_mut();
+                    let e = m.entry(name.clone()).or_default();
+                    for h in hints { if !e.contains(&h) { e.push(h); } }
+                }
+            }
             let mut cregs = Vec::new();
             for c in caps { cregs.push(b.load(c).map_err(|e| alloc::format!("{}", e))?); }
             b.make_closure(fi, &cregs)
@@ -13929,6 +14170,18 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // `__kt_sched()` — the active coroutine scheduler, or 0 outside a coroutine.
             if name == "__kt_sched" && args.is_empty() {
                 return Ok(b.load("__sched").unwrap_or_else(|_| b.const_i64(0)));
+            }
+            // Raw ThreadLocal get/set for ThreadContextElement apply/restore (no unboxing, so
+            // the stored boxed/raw value round-trips exactly).
+            if name == "__tl_get_obj" && args.len() == 1 {
+                let tl = emit_expr(em, b, &args[0])?;
+                return Ok(b.call_extern(&jvm_sym_obj("java/lang/ThreadLocal", "get", "()Ljava/lang/Object;"), &[tl], Ty::I64));
+            }
+            if name == "__tl_set_obj" && args.len() == 2 {
+                let tl = emit_expr(em, b, &args[0])?;
+                let v = emit_expr(em, b, &args[1])?;
+                b.call_extern(&jvm_sym_obj("java/lang/ThreadLocal", "set", "(Ljava/lang/Object;)V"), &[tl, v], Ty::Unit);
+                return Ok(b.const_i64(0));
             }
             // `__cast(ty, e)` — Java cast `(int) x`: numeric truncation/float conversion.
             if name == "__cast" && args.len() == 2 {
@@ -16330,7 +16583,15 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         _ => {}
                     }
                 }
-                // `Thread.join()` / `CoroutineDispatcher.close()` / `CoroutineName.name`.
+                // `ThreadLocal.asContextElement(value)` -> 4-slot coroutine context carrying the
+            // ThreadLocal binding (applied on resume, restored afterwards).
+                if mname == "asContextElement" && margs.len() == 1 {
+                    let tl = emit_expr(em, b, recv)?;
+                    let v = emit_expr(em, b, &margs[0])?;
+                    let bv = jvm_box_arg(em, b, &margs[0], v);
+                    return Ok(b.call(helper_index(em, "__kt_ctx_elem"), &[tl, bv], Ty::I64));
+                }
+            // `Thread.join()` / `CoroutineDispatcher.close()` / `CoroutineName.name`.
                 match mname.as_str() {
                     "join" if margs.is_empty() && matches!(&**recv, Expr::Var(v) if em.var_types.borrow().get(v).map(|c| c == "Thread").unwrap_or(false)) => {
                         return Ok(b.const_i64(0));
@@ -17732,7 +17993,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         // worker dispatchers (kind 1); Unconfined runs on the caller thread (kind 2).
                         let (k, nm) = match fname.as_str() {
                             "Unconfined" => (2i64, ""),
-                            "IO" => (1i64, "DefaultDispatcher-worker-1"),
+                            "IO" => (4i64, "DefaultDispatcher-worker-1"),
                             _ => (1i64, "DefaultDispatcher-worker-1"),
                         };
                         let kr = b.const_i64(k);

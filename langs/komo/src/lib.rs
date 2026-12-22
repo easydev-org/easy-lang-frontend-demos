@@ -15,6 +15,11 @@
 //! (`value`/`update`), `MutableSharedFlow` (`replay`, `replayCache`), and `select<T> { ... }`
 //! (`Deferred.onAwait`, `Channel.onReceive`, `onTimeout`). Hot flows: `MutableSharedFlow`
 //! broadcast/replay to concurrent collectors and `MutableStateFlow` conflation.
+//! Coroutine context keys and thread-context elements: `coroutineContext[ContinuationInterceptor]`
+//! (dispatcher identity), `coroutineContext[Job]`, `ThreadLocal.asContextElement(value)` applied on
+//! coroutine resume and restored afterwards (across `launch`/`withContext`/`delay`/nested children,
+//! combinable via `+`), `kotlin.concurrent.thread { }.join()` with captured-variable mutation, and
+//! `MutableStateFlow` updates from `Dispatchers.Default`/`IO`.
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
 use alloc::vec::Vec;
