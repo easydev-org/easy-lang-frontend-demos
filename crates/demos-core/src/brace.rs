@@ -82,11 +82,11 @@ impl Syntax {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Tk { Id(String), Num(i64), Str(String), Op(&'static str), Eof }
 
-fn tokenize(src: &str) -> Result<Vec<Tk>, String> { tokenize_with(src, false) }
+fn tokenize(src: &str) -> Result<Vec<Tk>, String> { tokenize_with(src, false, false) }
 
 /// Tokenize; when `interp` is true, double-quoted strings support Kotlin/Dart `$name` / `${expr}`
 /// interpolation, desugaring to a `+`-joined sequence with `str(...)`.
-fn tokenize_with(src: &str, interp: bool) -> Result<Vec<Tk>, String> {
+fn tokenize_with(src: &str, interp: bool, dart_single: bool) -> Result<Vec<Tk>, String> {
     let b = src.as_bytes();
     let mut i = 0;
     let mut out = Vec::new();
@@ -144,7 +144,7 @@ fn tokenize_with(src: &str, interp: bool) -> Result<Vec<Tk>, String> {
                     i += 1;
                     join!();
                     parts.push(Tk::Id(String::from("str"))); parts.push(Tk::Op("("));
-                    for t in tokenize_with(&inner, interp)? { if !matches!(t, Tk::Eof) { parts.push(t); } }
+                    for t in tokenize_with(&inner, interp, dart_single)? { if !matches!(t, Tk::Eof) { parts.push(t); } }
                     parts.push(Tk::Op(")"));
                     continue;
                 }
@@ -243,8 +243,8 @@ fn tokenize_with(src: &str, interp: bool) -> Result<Vec<Tk>, String> {
             let quote = c;
             i += 1;
             // Kotlin/Dart string templates: `"a$name b${expr}"` -> `"a" + str(name) + " b" + str(expr)`.
-            // Dart also interpolates single-quoted strings.
-            if interp {
+            // Dart also interpolates single-quoted strings; Kotlin single quotes are char literals.
+            if interp && (quote == b'"' || dart_single) {
                 let mut parts: Vec<Tk> = Vec::new();
                 let mut lit: Vec<u8> = Vec::new();
                 let mut started = false;
@@ -278,7 +278,7 @@ fn tokenize_with(src: &str, interp: bool) -> Result<Vec<Tk>, String> {
                             i += 1;
                             join!();
                             parts.push(Tk::Id(String::from("str"))); parts.push(Tk::Op("("));
-                            for t in tokenize_with(&inner, interp)? { if !matches!(t, Tk::Eof) { parts.push(t); } }
+                            for t in tokenize_with(&inner, interp, dart_single)? { if !matches!(t, Tk::Eof) { parts.push(t); } }
                             parts.push(Tk::Op(")"));
                             continue;
                         }
@@ -303,6 +303,14 @@ fn tokenize_with(src: &str, interp: bool) -> Result<Vec<Tk>, String> {
                     // Empty string literal `''`/`""` still needs a (possibly empty) string token.
                     if !started && lit.is_empty() { parts.push(Tk::Str(String::new())); }
                     flush!();
+                }
+                // Kotlin single-quoted literals are char literals: encode the code point.
+                if quote == b'\'' && !dart_single && parts.len() == 1 {
+                    if let Tk::Str(s) = &parts[0] {
+                        let cp = s.chars().next().unwrap_or('\0') as i64;
+                        out.push(Tk::Str(alloc::format!("#c{}\u{1}{}", cp, s)));
+                        continue;
+                    }
                 }
                 out.extend(parts);
                 continue;
@@ -365,7 +373,7 @@ fn tokenize_with(src: &str, interp: bool) -> Result<Vec<Tk>, String> {
 
 /// Parse `src` with the given surface `Syntax` into a `demos_core::Ast`.
 pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
-    let toks = tokenize_with(src, syn.kotlin || syn.dart)?;
+    let toks = tokenize_with(src, syn.kotlin || syn.dart, syn.dart)?;
     let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false, no_brace_lit: false, cur_fields: Vec::new(), cur_locals: Vec::new(), enums: Vec::new(), cur_class: String::new(), static_fields: Vec::new(), const_names: Vec::new(), cur_defaults: Vec::new(), mixins: alloc::collections::BTreeMap::new(), pending_mixins: Vec::new(), fn_names: alloc::collections::BTreeSet::new(), proto_methods: Vec::new(), pending_structs: Vec::new(), sealed_names: Vec::new(), sealed_whens: Vec::new(), declared_var_types: alloc::collections::BTreeMap::new(), async_names: Vec::new(), dart_typedefs: alloc::collections::BTreeMap::new(), class_tparams: alloc::collections::BTreeMap::new(), cur_tparams: Vec::new(), ann_decls: Vec::new(), ann_uses: Vec::new(), pending_anns: Vec::new(), dart_struct_current: None, dart_struct_union: false, dart_struct_fields: Vec::new(), dart_structs: alloc::collections::BTreeMap::new() };
     let mut ast = Ast::new().with_memory(syn.memory).with_types(syn.types).with_generics(syn.generics);
     ast.host_jvm = syn.host_jvm;

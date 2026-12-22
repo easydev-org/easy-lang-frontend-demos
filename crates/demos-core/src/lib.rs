@@ -3463,6 +3463,15 @@ fn emit_proxy_invoke(
 /// Hosted-JVM dynamic string word: an element of an `Object[]` (e.g. the `args` array passed to
 /// `InvocationHandler.invoke`). At the IR level such a slot holds a string handle but its static
 /// type is I64, so string concatenation re-tags it instead of numerically stringifying.
+/// Dotted name of a `Var`/`Field` chain (`java.lang.Integer`), if it is one.
+fn expr_qualified_name(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Var(v) => Some(v.clone()),
+        Expr::Field(inner, f) => Some(alloc::format!("{}.{}", expr_qualified_name(inner)?, f)),
+        _ => None,
+    }
+}
+
 fn jamo_dyn_str_expr(em: &Emitter, e: &Expr) -> bool {
     if !em.host_jvm { return false; }
     match e {
@@ -4066,6 +4075,26 @@ fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
             }
         }
     }
+    if em.kotlin {
+        // Kotlin's value-model runtime objects (atomics, lazy, flows, channels, threads) keep
+        // their Kotlin shim classes even when `java.*` interop is enabled.
+        if let Expr::Call(name, _) = rhs {
+            match name.as_str() {
+                "atomic" | "AtomicInteger" | "AtomicBoolean" | "AtomicReference" | "AtomicLong" => {
+                    em.var_types.borrow_mut().insert(var.to_string(), String::from("Atomic"));
+                    em.kotlin_atomic_vars.borrow_mut().insert(var.to_string());
+                    return;
+                }
+                "lazy" => {
+                    em.var_types.borrow_mut().insert(var.to_string(), String::from("Lazy"));
+                    em.kotlin_lazy_vars.borrow_mut().insert(var.to_string());
+                    return;
+                }
+                "thread" => { em.var_types.borrow_mut().insert(var.to_string(), String::from("Thread")); return; }
+                _ => {}
+            }
+        }
+    }
     if em.host_jvm {
         // Hosted JDBC objects: track the declared type (or the result type of a JDBC call).
         if let Some(t) = em.var_type_names.get(var).and_then(|t| jamo_jdbc_simple(t)) {
@@ -4389,6 +4418,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             }
         }
         Expr::Call(n, _) => match n.as_str() {
+            "StringBuilder" | "StringBuffer" | "__new_StringBuilder" | "__new_StringBuffer" => RecvKind::StrBuilder,
             "__zeros" | "__mdzeros" | "listOf" | "mutableListOf" | "arrayListOf" => RecvKind::List,
             "flowOf" | "__flow_of" | "__flow_build" | "emptyFlow" | "__new_emptyFlow" => RecvKind::List,
             "mapOf" | "mutableMapOf" | "hashMapOf" | "linkedMapOf" | "__new_Map" => RecvKind::Dict,
@@ -5794,6 +5824,14 @@ fn emit_host_jvm_static(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Exp
     use easy_lang_ir::Ty;
     let q = name.rsplit('.').next().unwrap_or(name);
     let cls = name.rsplit_once('.').map(|(c, _)| c).unwrap_or("");
+    // `java.lang.String.format(...)` -> cls `String` (qualified JDK names resolve to simple names).
+    let cls = {
+        let mut c = cls;
+        for pfx in ["java.lang."] {
+            if let Some(rest) = c.strip_prefix(pfx) { c = rest; break; }
+        }
+        c
+    };
     let boxed = |b: &mut FnBuilder, e: &Expr, v: u32| -> u32 {
         if expr_is_str(em, e) {
             b.call_extern("ext/jvm/box-str(J)J", &[v], Ty::I64)
@@ -6091,6 +6129,14 @@ fn emit_host_jvm_static(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Exp
             let a = emit_expr(em, b, &args[0])?; let c = emit_expr(em, b, &args[1])?;
             return Ok(Some(b.call_extern(&jvm_sym_type("java/lang/Long", m, "(JJ)J"), &[a, c], Ty::I64)));
         }
+        ("Integer", "MAX_VALUE") if args.is_empty() => return Ok(Some(b.const_i64(i32::MAX as i64))),
+        ("Integer", "MIN_VALUE") if args.is_empty() => return Ok(Some(b.const_i64(i32::MIN as i64))),
+        ("Integer", "SIZE") if args.is_empty() => return Ok(Some(b.const_i64(32))),
+        ("Integer", "BYTES") if args.is_empty() => return Ok(Some(b.const_i64(4))),
+        ("Long", "MAX_VALUE") if args.is_empty() => return Ok(Some(b.const_i64(i64::MAX))),
+        ("Long", "MIN_VALUE") if args.is_empty() => return Ok(Some(b.const_i64(i64::MIN))),
+        ("Long", "SIZE") if args.is_empty() => return Ok(Some(b.const_i64(64))),
+        ("Long", "BYTES") if args.is_empty() => return Ok(Some(b.const_i64(8))),
         ("Integer", "signum") | ("Integer", "bitCount") if args.len() == 1 => {
             let a = emit_expr(em, b, &args[0])?;
             return Ok(Some(b.call_extern(&jvm_sym_type("java/lang/Integer", q, "(I)I"), &[a], Ty::I64)));
@@ -6102,6 +6148,10 @@ fn emit_host_jvm_static(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Exp
         ("Integer", "toString") if args.len() == 1 => {
             let a = emit_expr(em, b, &args[0])?;
             return Ok(Some(b.call_extern(&jvm_sym_type("java/lang/Integer", "toString", "(I)Ljava/lang/String;"), &[a], Ty::Str)));
+        }
+        ("Long", "toString") if args.len() == 1 => {
+            let a = emit_expr(em, b, &args[0])?;
+            return Ok(Some(b.call_extern(&jvm_sym_type("java/lang/Long", "toString", "(J)Ljava/lang/String;"), &[a], Ty::Str)));
         }
         ("Long", "parseLong") if args.len() == 1 => {
             let a = emit_expr(em, b, &args[0])?;
@@ -6203,20 +6253,46 @@ fn emit_host_jvm_static(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Exp
         }
         ("String", "join") if args.len() >= 2 => {
             let sep = emit_expr(em, b, &args[0])?;
-            let mut items: Vec<Expr> = Vec::new();
-            if args.len() == 2 {
-                match &args[1] {
-                    Expr::List(xs) => items.extend(xs.iter().cloned()),
-                    other => items.push(other.clone()),
+            // `String.join(sep, list)` — join the list's elements with `sep` (internal list value).
+            if args.len() == 2 && !matches!(&args[1], Expr::Str(_) | Expr::Int(_) | Expr::Bool(_)) {
+                let lst = emit_expr(em, b, &args[1])?;
+                // On the JVM target a Java `ArrayList`/`List` receiver is a real JDK list: call
+                // `java.lang.String.join(CharSequence, Iterable)` (Kotlin value-model lists and
+                // other targets join the internal list).
+                if em.host_jvm {
+                    let recv_cls = match &args[1] {
+                        Expr::Var(v) => em.var_types.borrow().get(v).cloned().unwrap_or_default(),
+                        Expr::Call(n, _) => n.strip_prefix("__new_").map(String::from).unwrap_or_default(),
+                        _ => String::new(),
+                    };
+                    let simple = recv_cls.rsplit('.').next().unwrap_or(recv_cls.as_str()).trim_end_matches("<>");
+                    let is_java_list = matches!(simple, "ArrayList" | "LinkedList" | "List" | "CopyOnWriteArrayList");
+                    if is_java_list && em.var_types.borrow().values().any(|_| false) { unreachable!(); }
+                    if is_java_list {
+                        let s = b.call_extern("ext/jvm/box-str(J)J", &[sep], Ty::I64);
+                        let sym = jvm_sym_type("java/lang/String", "join", "(Ljava/lang/CharSequence;Ljava/lang/Iterable;)Ljava/lang/String;");
+                        return Ok(Some(b.call_extern(&sym, &[s, lst], Ty::Str)));
+                    }
                 }
-            } else {
-                items.extend(args.iter().skip(1).cloned());
+                return Ok(Some(b.builtin(easy_lang_ir::B::Join, &[sep, lst], Ty::Str)));
             }
-            let regs: Vec<u32> = items.iter().map(|e| emit_expr(em, b, e).unwrap_or(0)).collect();
-            let mut r: Vec<u32> = Vec::new();
-            for (e, v) in items.iter().zip(regs) { r.push(boxed(b, e, v)); }
-            let sym = jvm_sym_type("java/lang/String", "join", "(Ljava/lang/CharSequence;[Ljava/lang/CharSequence;)Ljava/lang/String;");
-            return Ok(Some(b.call_extern(&sym, &[sep].into_iter().chain(r.into_iter()).collect::<Vec<u32>>(), Ty::Str)));
+            // `String.join(sep, a, b, ...)` — real `String.join(CharSequence, CharSequence...)`
+            // on the JVM target; build a list and join it elsewhere.
+            if em.host_jvm {
+                let mut r: Vec<u32> = Vec::new();
+                for a in args.iter().skip(1) {
+                    let v = emit_expr(em, b, a)?;
+                    r.push(boxed(b, a, v));
+                }
+                let sym = jvm_sym_type("java/lang/String", "join", "(Ljava/lang/CharSequence;[Ljava/lang/CharSequence;)Ljava/lang/String;");
+                let mut all = alloc::vec![sep];
+                all.extend(r);
+                return Ok(Some(b.call_extern(&sym, &all, Ty::Str)));
+            }
+            let mut regs: Vec<u32> = Vec::new();
+            for a in args.iter().skip(1) { regs.push(emit_expr(em, b, a)?); }
+            let lst = b.coll_op(easy_lang_ir::CollOp::NewList, &regs);
+            return Ok(Some(b.builtin(easy_lang_ir::B::Join, &[sep, lst], Ty::Str)));
         }
         ("Optional", m) if matches!(m, "of" | "ofNullable") && args.len() == 1 => {
             let a = emit_expr(em, b, &args[0])?; let av = obj_arg(b, &args[0], a);
@@ -6393,6 +6469,28 @@ fn emit_host_jvm_method(
         }
         _ => None,
     };
+    // Kotlin's own value-model objects (collections, atomics, flows, channels, threads) are not
+    // JDK host objects: keep them on the Kotlin shims even when `java.*` interop is enabled.
+    if em.kotlin {
+        // Kotlin value-model collections (`mapOf`/`mutableMapOf`/`listOf`/`mutableListOf`, literals)
+        // keep the internal representation; Java collection classes (`HashMap`, `ArrayList`,
+        // `LinkedHashMap`, ...) are real JDK host objects.
+        let rc0 = recv_class.as_deref().map(|c| c.rsplit('.').next().unwrap_or(c).trim_end_matches("<>"));
+        let kt_coll = match kind {
+            RecvKind::List | RecvKind::Dict => match rc0 {
+                None => true,
+                Some("Map" | "List" | "Set" | "mutableMapOf" | "mapOf" | "hashMapOf" | "linkedMapOf" | "mutableListOf" | "listOf" | "arrayListOf" | "mutableSetOf" | "setOf" | "hashSetOf" | "linkedSetOf" | "ArrayDeque" | "Deque" | "Queue") => true,
+                _ => false,
+            },
+            _ => false,
+        };
+        let kt_val = kt_coll
+            || matches!(recv_class.as_deref(), Some("Atomic" | "Lazy" | "Thread" | "KtThread" | "KtStateFlow" | "KtSharedFlow" | "CoroutineDispatcher" | "CoroutineName" | "KtChannel" | "Deferred"))
+            || matches!(recv_expr, Expr::Var(v) if em.kotlin_atomic_vars.borrow().contains(v) || em.kotlin_lazy_vars.borrow().contains(v) || em.kt_state_vars.borrow().contains(v) || em.kt_shared_vars.borrow().contains(v))
+            || matches!(recv_expr, Expr::List(_) | Expr::Dict(_))
+            || matches!(recv_expr, Expr::Var(v) if em.structs.contains_key(v) || is_lib_class(v));
+        if kt_val { return Ok(None); }
+    }
     // Hosted JDBC (`java.sql.Connection`/`Statement`/`PreparedStatement`/`ResultSet`).
     if em.host_jvm {
         if let Some(jc) = recv_class.as_deref().and_then(jamo_jdbc_simple) {
@@ -6471,7 +6569,7 @@ fn emit_host_jvm_method(
             _ => {}
         }
     }
-    if kind == RecvKind::List {
+    if kind == RecvKind::List && !em.kotlin {
         match name {
             "toString" => return Ok(Some(b.call_extern("ext/jvm/list-to-str(J)J", &[recv], Ty::Str))),
             _ => {}
@@ -6538,8 +6636,13 @@ fn emit_host_jvm_method(
                 _ => Ok(None),
             }
         }
-        RecvKind::Dict => {
-            let owner = "java/util/HashMap";
+        RecvKind::Dict if !em.kotlin || matches!(rc, "HashMap" | "LinkedHashMap" | "TreeMap" | "ConcurrentHashMap") => {
+            let owner = match rc {
+                "LinkedHashMap" => "java/util/LinkedHashMap",
+                "TreeMap" => "java/util/TreeMap",
+                "ConcurrentHashMap" => "java/util/concurrent/ConcurrentHashMap",
+                _ => "java/util/HashMap",
+            };
             match name {
                 "put" | "Put" => {
                     if av.len() != 2 { return Ok(None); }
@@ -12769,6 +12872,17 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 }
             }
             let name = name_full.as_str();
+            // Fully-qualified JDK static calls (`java.lang.Integer.parseInt`, `java.util.Objects.equals`,
+            // `java.time.LocalDate.of`, `java.nio.file.Paths.get`, ...) use the same simple-name
+            // dispatch as the imported forms.
+            let name = if em.host_jvm {
+                let mut n = name_full.clone();
+                for pfx in ["java.lang."] {
+                    if let Some(rest) = n.strip_prefix(pfx) { n = rest.to_string(); break; }
+                }
+                n
+            } else { name_full.clone() };
+            let name = name.as_str();
             // Java (jamo) JDK standard-library statics on the hosted JVM target: real JDK calls
             // (`Objects.*`, `Character.*`, `Integer/Long.*`, `Math.pow/sqrt/floor/ceil/round`,
             // `String.join`, `Optional.of/ofNullable/empty`, `Integer.valueOf`, `String.valueOf`).
@@ -14392,7 +14506,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         return Ok(b.call_extern(&sym, &[], Ty::Unit));
                     }
                 }
-                if matches!(tyname, "Map" | "WeakMap" | "Set" | "mutableMapOf" | "mapOf" | "hashMapOf" | "linkedMapOf") && !em.host_jvm && !em.host_clr {
+                if matches!(tyname, "Map" | "WeakMap" | "Set" | "mutableMapOf" | "mapOf" | "hashMapOf" | "linkedMapOf") && (!em.host_jvm || em.kotlin) && !em.host_clr {
                     let d = b.coll_op(easy_lang_ir::CollOp::NewDict, &[]);
                     // `#{k => v, ...}` / `__new_Map([k, v, ...])` initialiser list.
                     if let Some(Expr::List(kv)) = args.first() {
@@ -14969,6 +15083,17 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if target == "StringBuilder" && args.is_empty() && !em.host_jvm && !em.host_clr {
                 return Ok(b.const_str(""));
             }
+            if matches!(target.as_str(), "StringBuilder" | "StringBuffer") && em.host_jvm && !em.fns.contains_key(&target) {
+                let mut cargs = Vec::new();
+                for a in args { cargs.push(emit_expr(em, b, a)?); }
+                let desc = match args.first() {
+                    Some(Expr::Str(_)) => "(Ljava/lang/String;)V",
+                    Some(_) => "(I)V",
+                    None => "()V",
+                };
+                let sym = jvm_sym_new("java/lang/StringBuilder", desc);
+                return Ok(b.call_extern(&sym, &cargs, Ty::Unit));
+            }
             // Kotlin `repeat(n) { body }`: run the lambda n times.
             if target == "repeat" && args.len() == 2 {
                 use easy_lang_ir::BinOp as BO;
@@ -15006,8 +15131,24 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 if let Expr::Var(v) = &args[0] { b.define(v, sorted); }
                 return Ok(sorted);
             }
-            // Java `Collections.sort(xs)` / `List.sort(...)` — in-place ascending sort.
+            // Java `Collections.sort(xs)` / `List.sort(...)` — in-place ascending sort. On the
+            // hosted JVM target a `java.util.ArrayList`/`List` receiver is a real JDK list: call
+            // `java.util.Collections.sort(java.util.List)` (the interpreter sorts its list cell).
             if (target == "Collections.sort" || target == "java.util.Collections.sort") && !av.is_empty() {
+                if em.host_jvm && em.kotlin {
+                    let recv_cls = match &args[0] {
+                        Expr::Var(v) => em.var_types.borrow().get(v).cloned().unwrap_or_default(),
+                        Expr::Call(n, _) => n.strip_prefix("__new_").map(String::from).unwrap_or_default(),
+                        _ => String::new(),
+                    };
+                    let simple = recv_cls.rsplit('.').next().unwrap_or(recv_cls.as_str()).trim_end_matches("<>");
+                    let is_java_list = matches!(simple, "ArrayList" | "LinkedList" | "List" | "CopyOnWriteArrayList");
+                    if is_java_list {
+                        let sym = jvm_sym_type("java/util/Collections", "sort", "(Ljava/util/List;)V");
+                        b.call_extern(&sym, &[av[0]], Ty::Unit);
+                        return Ok(av[0]);
+                    }
+                }
                 let sorted = b.builtin(easy_lang_ir::B::Sorted, &[av[0]], Ty::Unit);
                 if let Expr::Var(v) = &args[0] { b.define(v, sorted); }
                 return Ok(sorted);
@@ -15318,7 +15459,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 return emit_array_method(em, b, which, av[0], av[1]);
             }
             if target == "stream" && av.len() == 1 {
-                if em.host_jvm {
+                if em.host_jvm && !em.kotlin {
                     let host_list = b.call_extern("ext/jvm/stream-list(J)J", &[av[0]], Ty::I64);
                     return Ok(b.call_extern(&jvm_sym_iface("java/util/Collection", "stream", "()Ljava/util/stream/Stream;"), &[host_list], Ty::I64));
                 }
@@ -15390,7 +15531,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                             let is_jdk_set = matches!(arg_e, Expr::Var(vn) if matches!(em.var_types.borrow().get(vn).map(|c| c.rsplit('/').next().unwrap_or(c).to_string()).as_deref(), Some("HashSet" | "LinkedHashSet" | "TreeSet" | "Set")))
                                 || matches!(arg_e, Expr::Call(n, _) if matches!(n.as_str(), "__new_HashSet" | "__new_LinkedHashSet" | "__new_TreeSet"));
                             let stream_scalar = jamo_stream_terminal_scalar(em, arg_e) || jamo_conc_call(em, arg_e);
-                            if !stream_scalar {
+                            if !stream_scalar && !em.kotlin {
                                 match recv_kind_of(em, arg_e) {
                                     RecvKind::List if is_jdk_set || jamo_conc_expr(em, arg_e) => { v = b.call_extern(&jvm_sym_obj("java/lang/Object", "toString", "()Ljava/lang/String;"), &[v], Ty::Str); }
                                     RecvKind::List => { v = b.call_extern("ext/jvm/list-to-str(J)J", &[v], Ty::Str); }
@@ -16744,7 +16885,8 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // static class is a JDK library type (Optional / Set / Deque / ...) dispatches to real
             // JDK calls first.
             if kind == RecvKind::Unknown {
-                if em.host_jvm {
+                let is_class_recv = matches!(&**recv, Expr::Var(v) if em.structs.contains_key(v) || is_lib_class(v));
+                if em.host_jvm && !is_class_recv {
                     let rv = emit_expr(em, b, recv)?;
                     let mut av = Vec::new();
                     for a in margs { av.push(emit_expr(em, b, a)?); }
@@ -16839,8 +16981,8 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     return Ok(b.arr_index_bounded(av, i1, l1));
                 }
             }
-            // Hosted dictionary read: `d[k]` -> get_Item / Map.get.
-            if em.host_clr || em.host_jvm {
+            // Hosted dictionary read: `d[k]` -> get_Item / Map.get (Kotlin keeps value-model dicts).
+            if em.host_clr || (em.host_jvm && !em.kotlin) {
                 if matches!(recv_kind_of(em, a), RecvKind::Dict) {
                     if em.host_clr {
                         let k = clr_box_arg(em, b, i, iv);
@@ -17009,9 +17151,31 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     }
                 }
             }
-            // Java `TimeUnit.MILLISECONDS` / `ThreadLocal` etc. static-field reads.
+            // Java `Integer.MAX_VALUE` / `Long.MIN_VALUE` etc. constant reads (also fully-qualified
+            // `java.lang.Integer.MAX_VALUE`).
             if em.host_jvm {
-                if let Expr::Var(base) = &**a {
+                let fq_base = match &**a {
+                    Expr::Field(_, _) => expr_qualified_name(a),
+                    Expr::Var(v) => Some(v.clone()),
+                    _ => None,
+                };
+                let base_fq = fq_base.as_deref().map(|b| {
+                    let mut x = b.to_string();
+                    for pfx in ["java.lang."] {
+                        if let Some(rest) = x.strip_prefix(pfx) { x = rest.to_string(); break; }
+                    }
+                    x
+                });
+                if let Some(base) = base_fq.as_deref() {
+                    match (base, fname.as_str()) {
+                        ("Integer", "MAX_VALUE") => return Ok(b.const_i64(i32::MAX as i64)),
+                        ("Integer", "MIN_VALUE") => return Ok(b.const_i64(i32::MIN as i64)),
+                        ("Integer", "SIZE") => return Ok(b.const_i64(32)),
+                        ("Long", "MAX_VALUE") => return Ok(b.const_i64(i64::MAX)),
+                        ("Long", "MIN_VALUE") => return Ok(b.const_i64(i64::MIN)),
+                        ("Long", "SIZE") => return Ok(b.const_i64(64)),
+                        _ => {}
+                    }
                     if base == "TimeUnit" {
                         let sym = alloc::format!("ext/jvm/static-field/java/util/concurrent/TimeUnit/{}|Ljava/util/concurrent/TimeUnit;", fname);
                         return Ok(b.call_extern(&sym, &[], Ty::I64));
@@ -17196,8 +17360,13 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     }
                 }
             }
-            // Hosted dictionary `.Count` / `.Keys` / `.Values` property access.
-            if (em.host_clr || em.host_jvm) && matches!(recv_kind_of(em, a), RecvKind::Dict)
+            // Hosted dictionary `.Count` / `.Keys` / `.Values` property access (also for Kotlin
+            // `java.util.HashMap` receivers; Kotlin value-model dicts keep `.size`/`.keys`).
+            let jdk_map_field = em.kotlin && matches!(&**a, Expr::Var(v) if {
+                let c = em.var_types.borrow().get(v).cloned().unwrap_or_default();
+                matches!(c.rsplit('.').next().unwrap_or(c.as_str()).trim_end_matches("<>"), "HashMap" | "LinkedHashMap" | "TreeMap" | "ConcurrentHashMap")
+            });
+            if (em.host_clr || (em.host_jvm && (!em.kotlin || jdk_map_field))) && matches!(recv_kind_of(em, a), RecvKind::Dict)
                 && matches!(fname.as_str(), "Count" | "count" | "size" | "Size" | "Keys" | "Values" | "keys" | "values") {
                 let base = emit_expr(em, b, a)?;
                 let clr = em.host_clr;
@@ -17456,6 +17625,13 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         return Ok(b.call_extern("ext/jvm/bytes-len(J)J", &[base], Ty::I64));
                     }
                 }
+            }
+            // StringBuilder `.length` property -> real `java.lang.StringBuilder.length()` on the
+            // hosted JVM target (the value-model builder keeps the generic length below).
+            if em.host_jvm && matches!(recv_kind_of(em, a), RecvKind::StrBuilder) && matches!(fname.as_str(), "length" | "Length") {
+                let base = emit_expr(em, b, a)?;
+                let sym = jvm_sym_obj("java/lang/StringBuilder", "length", "()I");
+                return Ok(b.call_extern(&sym, &[base], Ty::I64));
             }
             // Collection length as a property: `xs.Count` / `xs.Length` / `xs.size` -> Len.
             if matches!(fname.as_str(), "Count" | "count" | "Length" | "length" | "size") {

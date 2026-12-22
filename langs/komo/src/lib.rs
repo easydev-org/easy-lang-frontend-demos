@@ -8,7 +8,7 @@
 //! `newSingleThreadContext`, `withContext`, `CoroutineName` + `coroutineContext[CoroutineName]`
 //! inheritance, `CoroutineStart.LAZY` (`isActive`/`start()`/`join()`/`await()`), atomics
 //! (`AtomicInteger`/`AtomicBoolean`/`AtomicReference`), `synchronized`, `thread { }.join()`,
-//! `lazy { }.value`, `Thread.currentThread().name`, and `async` × `awaitAll()`.
+//! `lazy { }.value`, `Thread.currentThread().name`, and `async` × `awaitAll()`.\n//! `java.*` interop on the JVM target (real JDK calls, mirrored by the interpreter): `java.time`\n//! (`LocalDate`/`Duration`/`DateTimeFormatter`), `String.format`/`valueOf`/`join`/`repeat`, `Math`,\n//! `Character`, `Integer`/`Long`, `java.util` (`Objects`/`HashMap`/`ArrayList`/`Collections`),\n//! `java.nio.file.Paths`/`Files`, and `StringBuilder`.
 //! Advanced Flow surface: flow operators (`take`/`drop`/`first`/`last`/`single`/`fold`/`reduce`/
 //! `onEach`/`onStart`/`onCompletion`/`distinctUntilChanged`/`takeWhile`/`dropWhile`/`flatMapConcat`/
 //! `zip`/`chunked`/`scan`/`collectIndexed`/`count`), `emptyFlow`, `asFlow`, `MutableStateFlow`
@@ -32,7 +32,10 @@ const SYN: Syntax = Syntax {
     generics: demos_core::GenericsStrategy::Erasure,
     memory: MemoryModel::Tracing,
     implicit_return: false,
-    host_jvm: false,
+    // Kotlin on the JVM: `java.*` classes (`java.time`, `java.util`, `java.io`, `java.nio.file`,
+    // `java.lang.String.format`, ...) map to real JDK calls on the JVM target, with the same
+    // semantics mirrored by the reference interpreter.
+    host_jvm: true,
     host_clr: false,
     host_js: false,
     kotlin: true,
@@ -48,6 +51,11 @@ impl Plugin for Komo {
     fn lower_program(&self, src: &str) -> Option<Vec<u8>> {
         let ast = brace::parse(src, &SYN).ok()?;
         demos_core::emit_program(&ast).ok().and_then(|p| p.encode().ok())
+    }
+    /// Kotlin/JVM: the language targets the JVM (plus the portable backends for the pure-Kotlin
+    /// subset — `java.*` interop requires the JVM target and is rejected elsewhere).
+    fn targets(&self) -> u32 {
+        easy_lang_sdk::TARGET_ALL
     }
 }
 easy_lang_plugin!(Komo);
