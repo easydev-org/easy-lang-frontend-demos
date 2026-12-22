@@ -547,7 +547,46 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
                     if p.at_op(")") { if depth == 0 { p.i += 1; break; } depth -= 1; p.i += 1; continue; }
                     if p.at_op(",") && depth == 0 { params.push(cur.trim().to_string()); cur.clear(); p.i += 1; continue; }
                     match p.peek().clone() {
-                        Tk::Id(w) => { cur.push_str(&w); }
+                        Tk::Id(w) => {
+                            cur.push_str(&w);
+                            // Dart FFI variadic tuple `VarArgs<(Int32, Int32)>`: flatten into
+                            // `...Int32` parameter entries (the first marks the variadic start).
+                            if w == "VarArgs" && matches!(p.peek_n(1), Tk::Op("<")) {
+                                p.i += 1;
+                                let mut d = 0i32;
+                                let mut inner: Vec<Tk> = Vec::new();
+                                loop {
+                                    if p.at_op("<") { d += 1; if d > 1 { inner.push(Tk::Op("<")); } p.i += 1; continue; }
+                                    if p.at_op(">") { d -= 1; p.i += 1; if d == 0 { break; } inner.push(Tk::Op(">")); continue; }
+                                    if matches!(p.peek(), Tk::Eof) { break; }
+                                    // Parentheses of the tuple `(Int32, Int32)` are structural only.
+                                    if p.at_op("(") || p.at_op(")") { p.i += 1; continue; }
+                                    inner.push(p.peek().clone());
+                                    p.i += 1;
+                                }
+                                let mut parts: Vec<String> = Vec::new();
+                                let mut c2 = String::new();
+                                let mut dd = 0i32;
+                                for tk in &inner {
+                                    match tk {
+                                        Tk::Op("(") => dd += 1,
+                                        Tk::Op(")") => { if dd > 0 { dd -= 1; } }
+                                        Tk::Op(",") if dd == 0 => { parts.push(core::mem::take(&mut c2)); }
+                                        Tk::Id(x) => c2.push_str(x),
+                                        Tk::Op(o) => c2.push_str(o),
+                                        _ => {}
+                                    }
+                                }
+                                if !c2.is_empty() { parts.push(c2); }
+                                for (k, part) in parts.iter().enumerate() {
+                                    let t = part.trim();
+                                    if t.is_empty() { continue; }
+                                    params.push(if k == 0 { alloc::format!("...{}", t) } else { t.to_string() });
+                                }
+                                cur.clear();
+                                continue;
+                            }
+                        }
                         Tk::Op(o) => { cur.push_str(o); }
                         _ => {}
                     }
@@ -1604,10 +1643,18 @@ impl P {
                 if self.at_op("<") {
                     let mut depth = 0i32;
                     while !matches!(self.peek(), Tk::Eof) {
-                        if self.at_op("<") { depth += 1; }
-                        else if self.at_op(">") { depth -= 1; if depth == 0 { self.i += 1; break; } }
-                        else if depth == 1 {
-                            if let Tk::Id(x) = self.peek().clone() { targ.push_str(&x); }
+                        if self.at_op("<") {
+                            depth += 1;
+                            if depth > 1 { targ.push('<'); }
+                        } else if self.at_op(">") {
+                            depth -= 1;
+                            if depth == 0 { self.i += 1; break; }
+                            targ.push('>');
+                        } else if depth >= 1 {
+                            if let Tk::Id(x) = self.peek().clone() {
+                                if depth > 1 || targ.is_empty() || targ.ends_with('<') { targ.push_str(&x); }
+                                else { targ.push(' '); targ.push_str(&x); }
+                            }
                         }
                         self.i += 1;
                     }
@@ -1627,7 +1674,9 @@ impl P {
                     vals.iter().find_map(|(k, v)| if k == "value" { if let crate::AnnValue::Int(n) = v { Some(*n) } else { None } } else { None })
                 });
                 let kind = if let Some(n) = arr_n {
-                    let ek = prim(&targ).map(|s| s.to_string()).unwrap_or_else(|| alloc::format!("struct:{}", targ));
+                    let ek = if let Some(p) = targ.strip_prefix("Pointer<").and_then(|x| x.strip_suffix('>')) {
+                        if p.is_empty() { String::from("ptr") } else { alloc::format!("ptr:{}", p) }
+                    } else if let Some(s) = prim(&targ) { s.to_string() } else { alloc::format!("struct:{}", targ) };
                     alloc::format!("array:{}:{}", n.max(0), ek)
                 } else if tyn == "Pointer" {
                     // `external Pointer<T> next;` — a native pointer field (8 bytes); remember the

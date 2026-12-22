@@ -3584,7 +3584,7 @@ fn dart_prim_kind(ty: &str) -> Option<&'static str> {
     let t = ty.trim();
     if t.starts_with("Pointer") { return None; }
     Some(match t {
-        "Int8" | "int8_t" => "i8", "Uint8" | "uint8_t" => "u8",
+        "Int8" | "int8_t" | "Char" | "char" => "i8", "Uint8" | "uint8_t" => "u8",
         "Int16" | "int16_t" => "i16", "Uint16" | "uint16_t" => "u16",
         "Int32" | "int32_t" => "i32", "Uint32" | "uint32_t" => "u32",
         "Int64" | "int64_t" => "i64", "Uint64" | "uint64_t" => "u64",
@@ -3599,7 +3599,7 @@ fn dart_native_tag(ty: &str) -> &'static str {
     if t.starts_with("Pointer") || t == "Handle" || t == "Pointer" { return "ptr"; }
     match t {
         "Void" | "void" => "void",
-        "Int8" => "i8", "Uint8" => "u8", "Int16" => "i16", "Uint16" => "u16",
+        "Int8" => "i8", "Uint8" => "u8", "Char" | "char" => "i8", "Int16" => "i16", "Uint16" => "u16",
         "Int32" => "i32", "Uint32" => "u32", "Int64" | "IntPtr" | "Size" | "int" => "i64",
         "Uint64" => "u64", "Float" => "f32", "Double" | "double" => "f64",
         _ => "i64",
@@ -3623,13 +3623,19 @@ fn dart_ptr_kind(em: &Emitter, e: &Expr) -> Option<String> {
             _ => None,
         },
         Expr::Method(inner, m, _) if m == "elementAt" => dart_ptr_kind(em, inner),
+        Expr::Index(inner, _) => dart_ptr_kind(em, inner),
         Expr::Field(inner, f) => {
-            // A `Pointer<Int32>` field of a struct view: `p.ref.pval`.
+            // A `Pointer<Int32>` field of a struct view: `p.ref.pval` (also inside `p.ref.ptrs[i]`,
+            // where the field is `@Array(N) Array<Pointer<Int32>>`).
             let (_, _, kind) = dart_ffi_addr_noemit(em, inner)?;
             let sn = kind.strip_prefix("view:")?;
             let (_u, fields, _sz) = dart_struct_layout(em, sn)?;
             let (_n, fkind, _foff) = fields.into_iter().find(|(n, _, _)| n == f)?;
-            let pointee = fkind.strip_prefix("ptr:")?;
+            let pointee = match fkind.strip_prefix("array:") {
+                Some(rest) => rest.split_once(':').map(|(_, ek)| ek)?,
+                None => fkind.as_str(),
+            };
+            let pointee = pointee.strip_prefix("ptr:")?;
             dart_prim_kind(pointee).map(String::from)
         }
         _ => None,
@@ -3647,14 +3653,20 @@ fn dart_ffi_ptr_struct(em: &Emitter, e: &Expr) -> Option<String> {
             _ => None,
         },
         Expr::Method(inner, m, _) if m == "elementAt" => dart_ffi_ptr_struct(em, inner),
+        Expr::Index(inner, _) => dart_ffi_ptr_struct(em, inner),
         Expr::Field(inner, f) => {
-            // A pointer field of a struct view: `a.ref.next` -> struct `Node` for `ptr:Node`.
+            // A pointer field of a struct view: `a.ref.next` -> struct `Node` for `ptr:Node`
+            // (also `@Array(N) Array<Pointer<Node>>` fields).
             let (_, off, kind) = dart_ffi_addr_noemit(em, inner)?;
             let _ = off;
             let sn = kind.strip_prefix("view:")?;
             let (_u, fields, _sz) = dart_struct_layout(em, sn)?;
             let (_n, fkind, _foff) = fields.into_iter().find(|(n, _, _)| n == f)?;
-            fkind.strip_prefix("ptr:").map(String::from)
+            let pointee = match fkind.strip_prefix("array:") {
+                Some(rest) => rest.split_once(':').map(|(_, ek)| ek)?,
+                None => fkind.as_str(),
+            };
+            pointee.strip_prefix("ptr:").map(String::from)
         }
         _ => None,
     }
@@ -13570,6 +13582,11 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if name == "__null" {
                 return Ok(b.const_i64(0));
             }
+            // Dart `String.fromCharCode(code)` -> one-character string.
+            if name == "String.fromCharCode" && args.len() == 1 {
+                let v = emit_expr(em, b, &args[0])?;
+                return Ok(b.call_extern("ext/jvm/char-str(J)J", &[v], Ty::Str));
+            }
             // Java class literal `P.class` -> Class object `[id, name, annotationsRecord]`.
             if name == "__class_lit" && args.len() == 1 {
                 let cls = if let Expr::Str(c) = &args[0] { c.clone() } else { String::new() };
@@ -17362,6 +17379,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     Expr::Field(inner, f) if f == "nativeFunction" => true,
                     Expr::Method(_, m, _) if m == "elementAt" => true,
                     Expr::Field(_, _) => dart_ffi_ptr_struct(em, a).is_some() || dart_ptr_kind(em, a).is_some(),
+                    Expr::Index(_, _) => dart_ffi_ptr_struct(em, a).is_some() || dart_ptr_kind(em, a).is_some(),
                     _ => false,
                 };
                 if is_ptr { return emit_expr(em, b, a); }
