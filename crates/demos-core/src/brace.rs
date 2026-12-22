@@ -1320,16 +1320,21 @@ impl P {
                 // the type name is followed by `<...>` then the parameter name.
                 if self.syn.dart && self.at_op("<") {
                     let save2 = self.i;
-                    if self.scan_type_args_text().is_some() && matches!(self.peek(), Tk::Id(_)) {
-                        let pn = self.ident()?;
-                        let mut pt = type_of_keyword(&first).unwrap_or(Ty::I64);
-                        if matches!(first.as_str(), "List" | "Iterable" | "Set") { pt = Ty::Unit; }
-                        ps.push((pn, pt));
+                    if let Some(targs) = self.scan_type_args_text() {
+                        if matches!(self.peek(), Tk::Id(_)) {
+                            let pn = self.ident()?;
+                            let mut pt = type_of_keyword(&first).unwrap_or(Ty::I64);
+                            if matches!(first.as_str(), "List" | "Iterable" | "Set") { pt = Ty::Unit; }
+                            // Remember the full declared type text (e.g. `Pointer<Char>`,
+                            // `List<int>`) so the Dart emitter can track FFI pointer params.
+                            self.declared_var_types.insert(pn.clone(), alloc::format!("{}<{}>", first, targs));
+                            ps.push((pn, pt));
                         let mut def: Option<Expr> = None;
-                        if self.at_op("=") { self.i += 1; def = Some(self.expr()?); }
-                        self.cur_defaults.push(def);
-                        if self.at_op(",") { self.i += 1; } else { break; }
-                        continue;
+                            if self.at_op("=") { self.i += 1; def = Some(self.expr()?); }
+                            self.cur_defaults.push(def);
+                            if self.at_op(",") { self.i += 1; } else { break; }
+                            continue;
+                        }
                     }
                     self.i = save2;
                 }
@@ -4258,6 +4263,44 @@ impl P {
                             e = Expr::Call(String::from("__dart_ffi_cast"), all);
                             continue;
                         }
+                        if f == "lookup" {
+                            // Dart FFI `lib.lookup<NativeFunction<NativeSig>>('sym')`: a raw
+                            // pointer to the native function (used by `NativeFinalizer`).
+                            let mut targ = String::new();
+                            for k in (self.i + 1)..(j - 1) {
+                                match &self.t[k] {
+                                    Tk::Id(w) => targ.push_str(w),
+                                    Tk::Op(o) => targ.push_str(o),
+                                    _ => {}
+                                }
+                            }
+                            let native = if let Some(rest) = targ.strip_prefix("NativeFunction<") {
+                                rest.trim_end_matches('>').to_string()
+                            } else { String::new() };
+                            if !native.is_empty() {
+                                self.i = j + 1;
+                                let args = self.parse_call_args()?;
+                                let sym = args.first().cloned().unwrap_or(Expr::Str(String::new()));
+                                e = Expr::Call(String::from("__dart_lookup_raw"), alloc::vec![e, Expr::Str(native), sym]);
+                                continue;
+                            }
+                        }
+                        if f == "asFunction" {
+                            // Dart FFI `ptr.asFunction<DartSig>()`: wrap the native function
+                            // pointer as a callable value.
+                            let mut targ = String::new();
+                            for k in (self.i + 1)..(j - 1) {
+                                match &self.t[k] {
+                                    Tk::Id(w) => targ.push_str(w),
+                                    Tk::Op(o) => targ.push_str(o),
+                                    _ => {}
+                                }
+                            }
+                            self.i = j + 1;
+                            let _ = self.parse_call_args()?;
+                            e = Expr::Call(String::from("__dart_as_function"), alloc::vec![e, Expr::Str(targ)]);
+                            continue;
+                        }
                         if f == "lookupFunction" {
                             let mut targs: Vec<String> = Vec::new();
                             let mut cur = String::new();
@@ -4309,7 +4352,7 @@ impl P {
                         let lam = self.primary()?;
                         args.push(lam);
                     }
-                    let is_lib = (self.syn.dart && (matches!(recv_path.as_str(), "DateTime" | "Uri" | "RegExp" | "List" | "Directory" | "Platform" | "File" | "FileMode" | "Process" | "Socket" | "ServerSocket" | "HttpClient" | "HttpServer" | "InternetAddress" | "Isolate" | "RawReceivePort" | "DynamicLibrary")
+                    let is_lib = (self.syn.dart && (matches!(recv_path.as_str(), "DateTime" | "Uri" | "RegExp" | "List" | "Directory" | "Platform" | "File" | "FileMode" | "Process" | "Socket" | "ServerSocket" | "HttpClient" | "HttpServer" | "InternetAddress" | "Isolate" | "RawReceivePort" | "DynamicLibrary" | "Pointer")
                             || recv_path.starts_with("Directory.") || recv_path.starts_with("Platform.") || recv_path.starts_with("File.")
                             || recv_path.starts_with("Process.") || recv_path.starts_with("Isolate."))) || matches!(recv_path.as_str(), "Math" | "System.Math" | "Integer" | "Long" | "Int32" | "Console" | "String"
                         | "Arrays" | "Collections" | "Objects" | "Character" | "Boolean" | "Double" | "Float" | "Short" | "Byte" | "System"

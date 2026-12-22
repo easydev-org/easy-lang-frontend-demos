@@ -516,6 +516,8 @@ struct Emitter {
     ffi_ptr_pointee: core::cell::RefCell<BTreeMap<String, String>>,
     /// Dart FFI function variables with a full native signature (`lookupFunction`).
     ffi_fn_sig: core::cell::RefCell<BTreeMap<String, String>>,
+    /// Dart FFI: pointer variable (from `lib.lookup<NativeFunction<Sig>>`) -> native typedef name.
+    ffi_ptr_native: core::cell::RefCell<BTreeMap<String, String>>,
     kotlin_lazy_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
 }
 
@@ -628,6 +630,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         ffi_typed_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         ffi_ptr_pointee: core::cell::RefCell::new(BTreeMap::new()),
         ffi_fn_sig: core::cell::RefCell::new(BTreeMap::new()),
+        ffi_ptr_native: core::cell::RefCell::new(BTreeMap::new()),
         kotlin_lazy_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         enums: ast.enums.clone(),
         rec_fields: core::cell::RefCell::new(BTreeMap::new()),
@@ -3982,6 +3985,44 @@ fn record_dart_type(em: &Emitter, var: &str, rhs: &Expr) {
             em.dart_obj_vars.borrow_mut().insert(String::from(var), String::from("NativeCallable"));
             return;
         }
+        if n == "__dart_lookup_raw" && a.len() >= 3 {
+            em.dart_obj_vars.borrow_mut().insert(String::from(var), String::from("FfiPtr"));
+            if let Expr::Str(native) = &a[1] {
+                em.ffi_ptr_native.borrow_mut().insert(String::from(var), native.clone());
+            }
+            return;
+        }
+        if n == "__dart_as_function" && a.len() >= 1 {
+            em.dart_obj_vars.borrow_mut().insert(String::from(var), String::from("FfiFn"));
+            let native = match &a[0] {
+                Expr::Var(v) => em.ffi_ptr_native.borrow().get(v).cloned(),
+                Expr::Call(n2, a2) if n2 == "__dart_lookup_raw" && a2.len() >= 2 => match &a2[1] { Expr::Str(t) => Some(t.clone()), _ => None },
+                _ => None,
+            };
+            if let Some(nat) = native {
+                if let Some((r, ps)) = em.dart_typedefs.get(&nat).cloned() {
+                    let rc = if r.starts_with("Pointer") { "ptr" } else if r == "void" { "void" } else if r == "double" { "f64" } else { "i64" };
+                    em.ffi_fn_ret.borrow_mut().insert(String::from(var), String::from(rc));
+                    if let Some(sig) = dart_native_sig(em, &nat) {
+                        em.ffi_fn_sig.borrow_mut().insert(String::from(var), sig);
+                    }
+                    let _ = ps;
+                }
+            }
+            return;
+        }
+        if n == "Pointer.fromAddress" {
+            em.dart_obj_vars.borrow_mut().insert(String::from(var), String::from("FfiPtr"));
+            return;
+        }
+        if n == "Finalizer" || n == "__new_Finalizer" {
+            em.dart_obj_vars.borrow_mut().insert(String::from(var), String::from("Finalizer"));
+            return;
+        }
+        if n == "NativeFinalizer" || n == "__new_NativeFinalizer" {
+            em.dart_obj_vars.borrow_mut().insert(String::from(var), String::from("NativeFinalizer"));
+            return;
+        }
         if n == "__dart_lookup_function" && a.len() >= 4 {
             let dart_ret = if let Expr::Str(dt) = &a[2] {
                 em.dart_typedefs.get(dt).map(|(r, _)| r.clone()).unwrap_or_else(|| String::from("int"))
@@ -4100,7 +4141,11 @@ fn record_dart_type(em: &Emitter, var: &str, rhs: &Expr) {
             "Socket.connect" => Some("Socket"),
             "HttpClient" => Some("HttpClient"),
             "__dart_lookup_function" => Some("FfiFn"),
+            "__dart_lookup_raw" => Some("FfiPtr"),
+            "__dart_as_function" => Some("FfiFn"),
             "__dart_native_callable" => Some("NativeCallable"),
+            "Finalizer" | "__new_Finalizer" => Some("Finalizer"),
+            "NativeFinalizer" | "__new_NativeFinalizer" => Some("NativeFinalizer"),
             "ReceivePort" | "__new_ReceivePort" => Some("ReceivePort"),
             "InternetAddress.loopbackIPv4" => Some("InternetAddress"),
             _ => None,
@@ -8267,6 +8312,26 @@ fn emit_func(em: &Emitter, f: &Func) -> Result<easy_lang_ir::Func, String> {
     for (pn, pt) in &f.params {
         if *pt == Ty::Str { em.var_kinds.borrow_mut().insert(pn.clone(), RecvKind::Str); }
     }
+    // Dart FFI pointer/list parameters: propagate declared type tracking into the function body
+    // so `p[i] = v` on a `Pointer<T>` parameter stores native memory and `List<int>` params index
+    // as integer lists.
+    if em.dart {
+        for (pn, _) in &f.params {
+            if let Some(dt) = em.var_type_names.get(pn) {
+                if let Some(rest) = dt.strip_prefix("Pointer<") {
+                    let inner = rest.trim_end_matches('>');
+                    em.dart_obj_vars.borrow_mut().insert(pn.clone(), String::from("FfiPtr"));
+                    if em.dart_structs.contains_key(inner) {
+                        em.ffi_struct_vars.borrow_mut().insert(pn.clone(), inner.to_string());
+                    } else if let Some(k) = dart_prim_kind(inner) {
+                        em.ffi_ptr_pointee.borrow_mut().insert(pn.clone(), String::from(k));
+                    }
+                } else if dt.starts_with("List<") || dt.starts_with("Iterable<") {
+                    em.list_elem.borrow_mut().insert(pn.clone(), Ty::I64);
+                }
+            }
+        }
+    }
     // Enclosing class for `super(...)` calls: the `Class__method` / `Class____ctor` prefix.
     if let Some((cls, _)) = f.name.split_once("__") {
         if em.structs.contains_key(cls) {
@@ -11901,6 +11966,60 @@ fn emit_dart_call(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Expr]) ->
         let z2 = b.const_i64(0);
         return Ok(Some(b.coll_op(CollOp::NewList, &[st, rs, z2])));
     }
+    if name == "Pointer.fromAddress" && args.len() == 1 {
+        return Ok(Some(emit_expr(em, b, &args[0])?));
+    }
+    if name == "__dart_lookup_raw" && args.len() >= 3 {
+        // `lib.lookup<NativeFunction<Sig>>('sym')`: resolve the real host symbol, return the
+        // pointer word; the native typedef name is recorded by `record_dart_type`.
+        let lib = emit_expr(em, b, &args[0])?;
+        let libh = b.obj_get(lib, "__lib");
+        let sym = emit_expr(em, b, &args[2])?;
+        let addr = b.builtin(B::IoDlLookup, &[libh, sym], Ty::I64);
+        return Ok(Some(addr));
+    }
+    if name == "__dart_as_function" && !args.is_empty() {
+        // `ptr.asFunction<DartSig>()`: wrap the pointer as an FFI callable closure object.
+        let addr = emit_expr(em, b, &args[0])?;
+        let native = match &args[0] {
+            Expr::Var(v) => em.ffi_ptr_native.borrow().get(v).cloned(),
+            Expr::Call(n2, a2) if n2 == "__dart_lookup_raw" && a2.len() >= 2 => match &a2[1] { Expr::Str(t) => Some(t.clone()), _ => None },
+            _ => None,
+        };
+        let sig = native.as_ref().and_then(|n| dart_native_sig(em, n)).unwrap_or_else(|| String::from("i64()"));
+        let z = b.const_i64(0);
+        let obj = b.new_obj(&["__is_ffi_fn", "__addr", "__ret", "__p0", "__p1", "__sig"]);
+        b.obj_set(obj, "__is_ffi_fn", z);
+        b.obj_set(obj, "__addr", addr);
+        let sigs = b.const_str(&sig);
+        b.obj_set(obj, "__sig", sigs);
+        let ret = sig.split('(').next().unwrap_or("i64");
+        let rts = b.const_str(if ret == "f64" || ret == "f32" { "f64" } else { "i64" });
+        b.obj_set(obj, "__ret", rts);
+        let p0 = b.const_str("i64");
+        b.obj_set(obj, "__p0", p0);
+        b.obj_set(obj, "__p1", p0);
+        return Ok(Some(obj));
+    }
+    if (name == "Finalizer" || name == "__new_Finalizer") && args.len() == 1 {
+        let cb = emit_expr(em, b, &args[0])?;
+        let z = b.const_i64(0);
+        let obj = b.new_obj(&["__fin_kind", "__fin_cb"]);
+        b.obj_set(obj, "__fin_kind", z);
+        b.obj_set(obj, "__fin_cb", cb);
+        let _ = b.builtin(B::DartFinalizer, &[z, obj, z, cb, z, z], Ty::I64);
+        return Ok(Some(obj));
+    }
+    if (name == "NativeFinalizer" || name == "__new_NativeFinalizer") && args.len() == 1 {
+        let cb = emit_expr(em, b, &args[0])?;
+        let kind = b.const_i64(1);
+        let z = b.const_i64(0);
+        let obj = b.new_obj(&["__fin_kind", "__fin_cb"]);
+        b.obj_set(obj, "__fin_kind", kind);
+        b.obj_set(obj, "__fin_cb", cb);
+        let _ = b.builtin(B::DartFinalizer, &[z, obj, kind, cb, z, z], Ty::I64);
+        return Ok(Some(obj));
+    }
     if name == "DynamicLibrary.open" && args.len() == 1 {
         let n = emit_expr(em, b, &args[0])?;
         let lib = b.builtin(B::IoDlOpen, &[n], Ty::I64);
@@ -12667,6 +12786,37 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
             if mname == "close" && margs.is_empty() {
                 let rv = emit_expr(em, b, recv)?;
                 let _ = b.builtin(B::IoSocketClose, &[rv], Ty::I64);
+                return Ok(Some(b.const_i64(0)));
+            }
+            return Ok(None);
+        }
+        "Finalizer" | "NativeFinalizer" => {
+            if mname == "attach" && margs.len() >= 2 {
+                let rv = emit_expr(em, b, recv)?;
+                let token = emit_expr(em, b, &margs[1])?;
+                let mut detach_e: Option<&Expr> = None;
+                for extra in &margs[2..] {
+                    if let Expr::Call(n2, a2) = extra {
+                        if n2 == "__named" && a2.len() == 2 {
+                            if let Expr::Str(k) = &a2[0] { if k == "detach" { detach_e = Some(&a2[1]); } }
+                        }
+                    }
+                }
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                let (has_det, det_v) = match detach_e {
+                    Some(de) => (one, emit_expr(em, b, de)?),
+                    None => (zero, zero),
+                };
+                let _ = b.builtin(B::DartFinalizer, &[one, rv, zero, token, has_det, det_v], Ty::I64);
+                return Ok(Some(b.const_i64(0)));
+            }
+            if mname == "detach" && margs.len() == 1 {
+                let rv = emit_expr(em, b, recv)?;
+                let key = emit_expr(em, b, &margs[0])?;
+                let two = b.const_i64(2);
+                let zero = b.const_i64(0);
+                let _ = b.builtin(B::DartFinalizer, &[two, rv, key, zero, zero, zero], Ty::I64);
                 return Ok(Some(b.const_i64(0)));
             }
             return Ok(None);
@@ -17796,6 +17946,13 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
         }
         Expr::Field(a, fname) => {
+            // Dart `NativeFinalizer.callback`: the native function pointer word.
+            if em.dart && fname == "callback" {
+                if recv_cls_of(em, a).as_deref() == Some("NativeFinalizer") {
+                    let rv = emit_expr(em, b, a)?;
+                    return Ok(b.obj_get(rv, "__fin_cb"));
+                }
+            }
             // Dart FFI `NativeCallable.nativeFunction`: the native function pointer.
             if em.dart && fname == "nativeFunction" {
                 if let Some(cls) = recv_cls_of(em, a) {
@@ -17900,6 +18057,8 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         || em.ffi_typed_vars.borrow().contains(v),
                     Expr::Call(n, _) if n == "__dart_ffi_cast" => true,
                     Expr::Field(inner, f) if f == "nativeFunction" => true,
+                    Expr::Field(inner, f) if f == "callback" && recv_cls_of(em, inner).as_deref() == Some("NativeFinalizer") => true,
+                    Expr::Method(_, m, _) if m == "cast" => true,
                     Expr::Method(_, m, _) if m == "elementAt" => true,
                     Expr::Field(_, _) => dart_ffi_ptr_struct(em, a).is_some() || dart_ptr_kind(em, a).is_some(),
                     Expr::Index(_, _) => dart_ffi_ptr_struct(em, a).is_some() || dart_ptr_kind(em, a).is_some(),
