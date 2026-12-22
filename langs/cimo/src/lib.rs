@@ -27,7 +27,7 @@
 //!     declarations (`export module`/`module`/`import`/`export { ... }`/`export namespace`);
 //!     pointer/reference semantics (`&x`, `*p`, `int& r = x`, `new`/`delete`, pointer arithmetic,
 //!     `->`, pointer/reference parameters) and constexpr evaluation of local arrays/pointer writes;
-//!     concept conjunction/disjunction, leading/trailing `requires` clauses and constraint subsumption.
+//!     concept conjunction/disjunction, leading/trailing `requires` clauses and constraint subsumption;\n//!     heap structs (`new T()`), linked native structures (`Node* next`), `new int[n]`/`new T[n]`,\n//!     pointer arithmetic (`p + k`, `*(q - 1)`, writes through `*q`) in both runtime and `constexpr`\n//!     evaluation (`static_assert`), and `consteval` constant contexts.
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
 
@@ -771,7 +771,7 @@ fn ptr_collect(body: &[Stmt], params: &alloc::collections::BTreeMap<String, u8>,
         match st {
             Stmt::Let(n, _, e) => {
                 scan_e(e, out_boxed);
-                if matches!(e, Expr::Call(cn, _) if matches!(cn.as_str(), "__ptr_new" | "__ptr_from" | "__arr_new")) {
+                if matches!(e, Expr::Call(cn, _) if matches!(cn.as_str(), "__ptr_new" | "__ptr_from" | "__arr_new") || cn.starts_with("__heap_new_") || cn.starts_with("__heap_arr_new_")) {
                     out_ptrs.insert(n.clone());
                 }
             }
@@ -882,6 +882,69 @@ fn mark_ref_call_args(body: &mut Vec<Stmt>, order: &alloc::collections::BTreeMap
     ms(body, order);
 }
 
+fn ptr_off_index(base: &str, off: i64, idx: Expr) -> Expr {
+    match idx {
+        Expr::Int(i) => Expr::Index(Box::new(Expr::Var(base.to_string())), Box::new(Expr::Int(i + off))),
+        other => {
+            let adj = if off == 0 { other } else if off > 0 {
+                Expr::Bin(BinOp::Add, Box::new(other), Box::new(Expr::Int(off)))
+            } else {
+                Expr::Bin(BinOp::Sub, Box::new(other), Box::new(Expr::Int(-off)))
+            };
+            Expr::Index(Box::new(Expr::Var(base.to_string())), Box::new(adj))
+        }
+    }
+}
+
+fn subst_ptr_off_expr(e: &mut Expr, off_alias: &alloc::collections::BTreeMap<String, (String, i64)>) {
+    match e {
+        Expr::Index(a, i) => {
+            subst_ptr_off_expr(a, off_alias);
+            subst_ptr_off_expr(i, off_alias);
+            if let Expr::Var(v) = &**a {
+                if let Some((base, off)) = off_alias.get(v) {
+                    let idx = (**i).clone();
+                    *e = ptr_off_index(base, *off, idx);
+                }
+            }
+        }
+        Expr::Bin(_, a, b) => { subst_ptr_off_expr(a, off_alias); subst_ptr_off_expr(b, off_alias); }
+        Expr::Neg(a) | Expr::Not(a) => subst_ptr_off_expr(a, off_alias),
+        Expr::Call(_, a) => for x in a { subst_ptr_off_expr(x, off_alias); },
+        Expr::Method(r, _, a) => { subst_ptr_off_expr(r, off_alias); for x in a { subst_ptr_off_expr(x, off_alias); } }
+        Expr::Field(a, _) => subst_ptr_off_expr(a, off_alias),
+        Expr::List(xs) => for x in xs { subst_ptr_off_expr(x, off_alias); },
+        Expr::Record(fs) => for (_, x) in fs { subst_ptr_off_expr(x, off_alias); },
+        Expr::Dict(kv) => for (k, v) in kv { subst_ptr_off_expr(k, off_alias); subst_ptr_off_expr(v, off_alias); },
+        _ => {}
+    }
+}
+
+fn subst_ptr_off_stmt(st: &mut Stmt, off_alias: &alloc::collections::BTreeMap<String, (String, i64)>) {
+    match st {
+        Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => subst_ptr_off_expr(e, off_alias),
+        Stmt::IndexAssign(a, i, v) => {
+            subst_ptr_off_expr(a, off_alias);
+            subst_ptr_off_expr(i, off_alias);
+            subst_ptr_off_expr(v, off_alias);
+            if let Expr::Var(v0) = &*a {
+                if let Some((base, off)) = off_alias.get(v0) {
+                    let idx = (*i).clone();
+                    *a = Expr::Var(base.clone());
+                    *i = match idx { Expr::Int(k) => Expr::Int(k + *off), other => Expr::Bin(BinOp::Add, Box::new(other), Box::new(Expr::Int(*off))) };
+                }
+            }
+        }
+        Stmt::FieldAssign(a, _, v) => { subst_ptr_off_expr(a, off_alias); subst_ptr_off_expr(v, off_alias); }
+        Stmt::If(c, t, e) => { subst_ptr_off_expr(c, off_alias); for s in t { subst_ptr_off_stmt(s, off_alias); } for s in e { subst_ptr_off_stmt(s, off_alias); } }
+        Stmt::While(c, b) | Stmt::ForEach(_, c, b) => { subst_ptr_off_expr(c, off_alias); for s in b { subst_ptr_off_stmt(s, off_alias); } }
+        Stmt::Block(b) => for s in b { subst_ptr_off_stmt(s, off_alias); },
+        Stmt::Try(t, _, _, h, fin) => { for s in t { subst_ptr_off_stmt(s, off_alias); } for s in h { subst_ptr_off_stmt(s, off_alias); } for s in fin { subst_ptr_off_stmt(s, off_alias); } }
+        Stmt::Labeled(_, inner) => subst_ptr_off_stmt(inner, off_alias),
+        _ => {}
+    }
+}
+
 fn lower_pointers_stmts(body: &mut Vec<Stmt>, params: &alloc::collections::BTreeMap<String, u8>, all_kinds: &alloc::collections::BTreeMap<String, Vec<u8>>) {
     let mut ptrs: alloc::collections::BTreeSet<String> = alloc::collections::BTreeSet::new();
     let mut boxed: alloc::collections::BTreeSet<String> = alloc::collections::BTreeSet::new();
@@ -937,6 +1000,35 @@ fn lower_pointers_stmts(body: &mut Vec<Stmt>, params: &alloc::collections::BTree
         lower_stmt(st, &ptrs, &boxed, &mut out);
     }
     *body = out;
+    // Pointer arithmetic aliases: `int* q = p + 2` lowered to `q = __ptr_alias(ty, p + 2)`.
+    // Resolve them symbolically so uses `q[i]` / `*q` / `q->f` index the base array at
+    // `i + offset` (writes through the pointer mutate the base array, as in C).
+    {
+        let mut off_alias: alloc::collections::BTreeMap<String, (String, i64)> = alloc::collections::BTreeMap::new();
+        for st in body.iter() {
+            if let Stmt::Let(n, _, Expr::Call(cn, a)) = st {
+                if (cn == "__ptr_alias" || cn == "__ptr_from") && a.len() == 2 {
+                    if let Expr::Bin(op @ (BinOp::Add | BinOp::Sub), base, k) = &a[1] {
+                        if let (Expr::Var(b), Expr::Int(kv)) = (&**base, &**k) {
+                            let delta = if matches!(op, BinOp::Add) { *kv } else { -*kv };
+                            if let Some((bb, bo)) = off_alias.get(b) {
+                                off_alias.insert(n.clone(), (bb.clone(), bo + delta));
+                            } else if arr_locals.contains(b) || ptrs.contains(b) {
+                                off_alias.insert(n.clone(), (b.clone(), delta));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !off_alias.is_empty() {
+            body.retain(|st| match st {
+                Stmt::Let(n, _, Expr::Call(cn, _)) => !((cn == "__ptr_alias" || cn == "__ptr_from") && off_alias.contains_key(n)),
+                _ => true,
+            });
+            for st in body.iter_mut() { subst_ptr_off_stmt(st, &off_alias); }
+        }
+    }
 }
 
 fn collect_ref_aliases(body: &[Stmt], out: &mut alloc::collections::BTreeMap<String, String>) {
@@ -1014,6 +1106,20 @@ fn lower_stmt(st: Stmt, ptrs: &alloc::collections::BTreeSet<String>, boxed: &all
                     out.push(Stmt::Let(n, None, Expr::List(alloc::vec![init2])));
                     return;
                 }
+                Expr::Call(cn, a) if cn.starts_with("__heap_new_") => {
+                    // Heap struct: `let p = [T(args)]` (boxed object pointer).
+                    let cls = cn.strip_prefix("__heap_new_").unwrap_or("").to_string();
+                    let mut a2 = Vec::new();
+                    for x in a { a2.push(lower_expr(x.clone(), ptrs, boxed)); }
+                    out.push(Stmt::Let(n, None, Expr::List(alloc::vec![Expr::Call(alloc::format!("__new_{}", cls), a2)])));
+                    return;
+                }
+                Expr::Call(cn, a) if cn.starts_with("__heap_arr_new_") => {
+                    let cls = cn.strip_prefix("__heap_arr_new_").unwrap_or("").to_string();
+                    let n2 = lower_expr(a.first().cloned().unwrap_or(Expr::Int(0)), ptrs, boxed);
+                    out.push(Stmt::Let(n, None, Expr::Call(String::from("__arr_new_obj"), alloc::vec![Expr::Str(cls), n2])));
+                    return;
+                }
                 Expr::Call(cn, a) if cn == "__ptr_from" => {
                     let (ty, target_expr) = if a.len() >= 2 { (a[0].clone(), Some(&a[1])) } else { (Expr::Str(String::from("int")), a.first()) };
                     let target = target_expr.map(|x| lower_addr_of(x, boxed)).unwrap_or(Expr::Int(0));
@@ -1061,7 +1167,7 @@ fn lower_stmt(st: Stmt, ptrs: &alloc::collections::BTreeSet<String>, boxed: &all
                 if cn == "__deref_set" && a.len() == 2 {
                     let is_ptr = match &a[0] {
                         Expr::Var(v) => ptrs.contains(v) || boxed.contains(v),
-                        Expr::Call(c2, _) => matches!(c2.as_str(), "__addr_of" | "__ptr_from" | "__ptr_new" | "__ptr_alias" | "__ref_bind"),
+                        Expr::Call(c2, _) => matches!(c2.as_str(), "__addr_of" | "__ptr_from" | "__ptr_new" | "__ptr_alias" | "__ref_bind") || c2.starts_with("__heap_new_"),
                         _ => false,
                     };
                     if is_ptr {
@@ -1167,13 +1273,27 @@ fn lower_expr(e: Expr, ptrs: &alloc::collections::BTreeSet<String>, boxed: &allo
                 let init = lower_expr(a.into_iter().next().unwrap_or(Expr::Int(0)), ptrs, boxed);
                 return Expr::List(alloc::vec![init]);
             }
+            if let Some(cls) = n.strip_prefix("__heap_new_") {
+                // `new T(args)`: heap allocation of a struct object; lowered to a boxed object
+                // pointer `[T(args)]` (runtime) and evaluated as a const-heap object in constexpr.
+                let cls = cls.to_string();
+                let mut args2 = Vec::new();
+                for x in a { args2.push(lower_expr(x, ptrs, boxed)); }
+                return Expr::List(alloc::vec![Expr::Call(alloc::format!("__new_{}", cls), args2)]);
+            }
+            if let Some(cls) = n.strip_prefix("__heap_arr_new_") {
+                let cls = cls.to_string();
+                let n2 = lower_expr(a.into_iter().next().unwrap_or(Expr::Int(0)), ptrs, boxed);
+                return Expr::Call(String::from("__arr_new_obj"), alloc::vec![Expr::Str(cls), n2]);
+            }
             if n == "__deref" && a.len() == 1 {
                 // Pointer dereference `*p` -> `p[0]`; `*(p + k)` -> `p[k]`. Non-pointer operands
                 // (e.g. C++ iterator/index values in `*it`) keep the identity `__deref`.
                 let is_ptr = match &a[0] {
                     Expr::Var(v) => ptrs.contains(v) || boxed.contains(v),
-                    Expr::Call(cn, _) => matches!(cn.as_str(), "__addr_of" | "__ptr_from" | "__ptr_new" | "__ptr_alias" | "__ref_bind"),
+                    Expr::Call(cn, _) => matches!(cn.as_str(), "__addr_of" | "__ptr_from" | "__ptr_new" | "__ptr_alias" | "__ref_bind") || cn.starts_with("__heap_new_"),
                     Expr::Bin(BinOp::Add, base, _) => matches!(&**base, Expr::Var(v) if ptrs.contains(v) || boxed.contains(v)),
+                    Expr::Bin(BinOp::Sub, base, _) => matches!(&**base, Expr::Var(v) if ptrs.contains(v) || boxed.contains(v)),
                     _ => false,
                 };
                 if is_ptr {
@@ -1181,6 +1301,11 @@ fn lower_expr(e: Expr, ptrs: &alloc::collections::BTreeSet<String>, boxed: &allo
                         let pv = lower_ptr_value(*base, ptrs, boxed);
                         let iv = lower_expr(*idx, ptrs, boxed);
                         return Expr::Index(Box::new(pv), Box::new(iv));
+                    }
+                    if let Expr::Bin(BinOp::Sub, base, idx) = a[0].clone() {
+                        let pv = lower_ptr_value(*base, ptrs, boxed);
+                        let iv = lower_expr(*idx, ptrs, boxed);
+                        return Expr::Index(Box::new(pv), Box::new(Expr::Neg(Box::new(iv))));
                     }
                     let pv = lower_ptr_value(a[0].clone(), ptrs, boxed);
                     return Expr::Index(Box::new(pv), Box::new(Expr::Int(0)));
@@ -1375,12 +1500,29 @@ struct MetaHeader {
 }
 
 #[derive(Clone)]
+struct MetaObj {
+    /// Struct/class type name.
+    cls: String,
+    /// Field name -> const value (integer; pointer fields hold an integer address id).
+    fields: alloc::collections::BTreeMap<String, i64>,
+}
+
 struct MetaEnv {
     vals: alloc::collections::BTreeMap<String, i64>,
     /// Const-eval heap arrays (`int a[N] = {...}` / `new int[n]`): name -> elements.
     arrays: alloc::collections::BTreeMap<String, Vec<i64>>,
     /// Const-eval pointer aliases (`int* p = &x` lowered to `let p = x`): alias -> array name.
     aliases: alloc::collections::BTreeMap<String, String>,
+    /// Const-eval heap memory blocks (`new T`, `new int`, `new int[n]`): address id -> block.
+    /// `block[0]` is the value of a scalar/struct allocation; `block[1..]` are array elements.
+    heap: core::cell::RefCell<alloc::collections::BTreeMap<i64, Vec<i64>>>,
+    /// Const-eval struct objects (`new T()` / `T t;`): address id -> object (fields).
+    objs: core::cell::RefCell<alloc::collections::BTreeMap<i64, MetaObj>>,
+    /// Const-eval pointer values: pointer variable -> (base array/address id, element offset).
+    ptr_vals: core::cell::RefCell<alloc::collections::BTreeMap<String, (i64, i64)>>,
+    ptr_names: core::cell::RefCell<alloc::collections::BTreeMap<String, String>>,
+    /// Address ids already allocated on the const heap (shared across calls in one evaluation).
+    heap_next: core::cell::Cell<i64>,
     types: alloc::collections::BTreeMap<String, String>,
     bools: alloc::collections::BTreeSet<String>,
     /// Variadic parameter packs bound to expanded element variable names (`xs` -> xs_0, xs_1, ...).
@@ -1391,8 +1533,25 @@ struct MetaEnv {
     tt: alloc::collections::BTreeMap<String, String>,
 }
 
+impl Clone for MetaEnv {
+    fn clone(&self) -> Self {
+        MetaEnv {
+            vals: self.vals.clone(), arrays: self.arrays.clone(), aliases: self.aliases.clone(),
+            heap: core::cell::RefCell::new(self.heap.borrow().clone()),
+            objs: core::cell::RefCell::new(self.objs.borrow().clone()),
+            ptr_vals: core::cell::RefCell::new(self.ptr_vals.borrow().clone()),
+            ptr_names: core::cell::RefCell::new(self.ptr_names.borrow().clone()),
+            heap_next: core::cell::Cell::new(self.heap_next.get()), types: self.types.clone(),
+            bools: self.bools.clone(), packs: self.packs.clone(), type_packs: self.type_packs.clone(),
+            tt: self.tt.clone(),
+        }
+    }
+}
+
 impl MetaEnv {
-    fn new() -> Self { MetaEnv { vals: alloc::collections::BTreeMap::new(), arrays: alloc::collections::BTreeMap::new(), aliases: alloc::collections::BTreeMap::new(), types: alloc::collections::BTreeMap::new(), bools: alloc::collections::BTreeSet::new(), packs: alloc::collections::BTreeMap::new(), type_packs: alloc::collections::BTreeMap::new(), tt: alloc::collections::BTreeMap::new() } }
+    fn new() -> Self { MetaEnv { vals: alloc::collections::BTreeMap::new(), arrays: alloc::collections::BTreeMap::new(), aliases: alloc::collections::BTreeMap::new(), heap: core::cell::RefCell::new(alloc::collections::BTreeMap::new()), objs: core::cell::RefCell::new(alloc::collections::BTreeMap::new()), ptr_vals: core::cell::RefCell::new(alloc::collections::BTreeMap::new()), ptr_names: core::cell::RefCell::new(alloc::collections::BTreeMap::new()), heap_next: core::cell::Cell::new(1), types: alloc::collections::BTreeMap::new(), bools: alloc::collections::BTreeSet::new(), packs: alloc::collections::BTreeMap::new(), type_packs: alloc::collections::BTreeMap::new(), tt: alloc::collections::BTreeMap::new() } }
+    /// Allocate a fresh const-heap address id.
+    fn alloc_addr(&self) -> i64 { let a = self.heap_next.get(); self.heap_next.set(a + 1); a }
 }
 
 fn tokens_text(toks: &[Tk]) -> String {
@@ -4296,13 +4455,29 @@ impl P {
                         tyname = alloc::format!("{}<{}>", tyname, targs.join(","));
                     }
                 }
+                // `new T[n]`: heap array of structs (constexpr evaluator models the elements).
+                if self.at_op("[") {
+                    self.i += 1;
+                    let n = self.expr()?;
+                    self.eat_op("]")?;
+                    if tyname.starts_with("__") || tyname.contains('<') {
+                        return Ok(Expr::Call(String::from("__arr_new"), alloc::vec![n]));
+                    }
+                    return Ok(Expr::Call(alloc::format!("__heap_arr_new_{}", tyname), alloc::vec![n]));
+                }
                 let mut args = Vec::new();
                 if self.at_op("(") {
                     self.i += 1;
                     if !self.at_op(")") { loop { args.push(self.expr()?); if self.at_op(",") { self.i += 1; } else { break; } } }
                     self.eat_op(")")?;
                 }
-                Ok(Expr::Call(alloc::format!("__new_{}", tyname), args))
+                // `new T(...)` allocates a heap object; keep the explicit allocation marker so
+                // the constexpr evaluator can model heap objects (`__heap_new_T(args)`).
+                if tyname.starts_with("__") || tyname.contains('<') {
+                    Ok(Expr::Call(alloc::format!("__new_{}", tyname), args))
+                } else {
+                    Ok(Expr::Call(alloc::format!("__heap_new_{}", tyname), args))
+                }
             }
             Tk::Id(name) => {
                 // Value class-template static member `Fact<5>::value` / `Box<7>::size`.
@@ -5503,6 +5678,55 @@ impl P {
         Some(v)
     }
 
+    /// Resolve an expression to a const-heap object address (struct lvalues in constexpr).
+    /// Handles `p->x` after lowering: `Index(Var(p), 0)` where `p` is a 1-element pointer box
+    /// holding the object address, and direct `Var(p)` for a pointer box.
+    fn const_ptr_addr(&mut self, e: &Expr, env: &MetaEnv, depth: usize) -> Option<i64> {
+        match e {
+            Expr::Var(v) => {
+                if let Some(arr) = env.arrays.get(v) {
+                    if arr.len() == 1 { return Some(arr[0]); }
+                }
+                env.vals.get(v).copied()
+            }
+            Expr::Index(base, idx) => {
+                let i = self.eval_const_ast(idx, env, depth + 1)?;
+                if i < 0 { return None; }
+                // `arr[i]` of a constexpr array of struct addresses (`new T[n]`).
+                if let Expr::Var(v) = &**base {
+                    if let Some(arr) = env.arrays.get(v) {
+                        if arr.len() > 1 || i != 0 {
+                            return arr.get(i as usize).copied();
+                        }
+                    }
+                }
+                if i != 0 { return None; }
+                self.const_ptr_addr(base, env, depth + 1)
+            }
+            Expr::Call(n, args) if (n == "__addr_of" || n == "__ptr_from" || n == "__ptr_alias" || n == "__ref_bind") && !args.is_empty() => {
+                self.const_ptr_addr(args.last()?, env, depth + 1)
+            }
+            Expr::Call(n, _) if n.starts_with("__new_") || n.starts_with("__heap_new_") => self.eval_const_ast(e, env, depth + 1),
+            // Pointer field (`a->next`): the field value is the pointee address id.
+            Expr::Field(_, _) | Expr::Call(_, _) if matches!(e, Expr::Field(..)) || matches!(e, Expr::Call(n, _) if n == "__arrow") => self.eval_const_ast(e, env, depth + 1),
+            _ => None,
+        }
+    }
+
+    /// Resolve a constexpr expression to the address id of the cell it denotes (for `*p = v`).
+    /// A pointer box (`let p = __ptr_alias("int", [init])` / `let p = [init]`) holds a heap cell;
+    /// an array local resolves to a synthetic id derived from `heap`? Instead: for pointer-box
+    /// scalar writes we mutate `arrays[v][0]` directly, and for heap addresses we mutate `heap`.
+    fn const_ptr_target(&mut self, e: &Expr, env: &MetaEnv, depth: usize) -> Option<(Option<String>, i64)> {
+        // Returns (Some(var_name) if the pointer value is a local array/box, else None for heap id)
+        if let Expr::Var(v) = e {
+            if env.arrays.get(v).map(|a| a.len() == 1).unwrap_or(false) { return Some((Some(v.clone()), 0)); }
+            if let Some(arr) = env.arrays.get(v) { if arr.len() > 1 { return Some((Some(v.clone()), 0)); } }
+        }
+        let addr = self.const_ptr_addr(e, env, depth + 1)?;
+        Some((None, addr))
+    }
+
     /// AST-level constant evaluation (used inside template bodies and constexpr functions).
     fn eval_const_ast(&mut self, e: &Expr, env: &MetaEnv, depth: usize) -> Option<i64> {
         if depth > 1024 { return None; }
@@ -5514,6 +5738,11 @@ impl P {
             Expr::Not(a) => Some(if ev(self, a, env)? == 0 { 1 } else { 0 }),
             Expr::Var(n) => {
                 if let Some(v) = env.vals.get(n) { return Some(*v); }
+                // A boxed pointer variable (`P* p = new P()` lowered to `let p = [P()]`) evaluates
+                // to the object/array address it holds when used as a value (`a->next = b`).
+                if let Some(arr) = env.arrays.get(n) {
+                    if arr.len() == 1 { return Some(arr[0]); }
+                }
                 if let Some(v) = env.types.get(n) { let _ = v; return None; }
                 // A concept-id used as a boolean value (`if constexpr (Integral<T>)`,
                 // `static_assert(Integral<T>)`, `Integral<T> ? a : b`).
@@ -5550,14 +5779,75 @@ impl P {
             Expr::Call(n, args) if n == "__ternary" && args.len() == 3 => {
                 Some(if ev(self, &args[0], env)? != 0 { ev(self, &args[1], env)? } else { ev(self, &args[2], env)? })
             }
+            Expr::Field(a, f) => {
+                // Constexpr struct field read (`p.x`, or `p[0].x` after pointer lowering).
+                let addr = self.const_ptr_addr(a, env, depth + 1)?;
+                let obj = env.objs.borrow();
+                let o = obj.get(&addr)?;
+                o.fields.get(f).copied().or(Some(0))
+            }
+            Expr::Call(n, args) if n == "__arrow" && args.len() == 2 => {
+                let addr = self.const_ptr_addr(&args[0], env, depth + 1)?;
+                let obj = env.objs.borrow();
+                let o = obj.get(&addr)?;
+                let f = if let Expr::Str(s) = &args[1] { s.clone() } else { return None };
+                o.fields.get(&f).copied().or(Some(0))
+            }
+            Expr::Call(n, args) if (n == "__addr_of" || n == "__ptr_from" || n == "__ptr_alias" || n == "__ref_bind") && !args.is_empty() => {
+                let inner = args.last()?;
+                if let Expr::Var(v) = inner {
+                    if let Some(arr) = env.arrays.get(v) {
+                        if arr.len() == 1 { return Some(arr[0]); }
+                    }
+                }
+                self.const_ptr_addr(inner, env, depth + 1)
+            }
+            Expr::Call(n, args) if n == "__ptr_new" && args.len() == 1 => {
+                // `new int(v)` / `new int` in constexpr: a heap cell holding the initial value.
+                let v = ev(self, &args[0], env)?;
+                let addr = env.alloc_addr();
+                env.heap.borrow_mut().insert(addr, alloc::vec![v]);
+                Some(addr)
+            }
+            Expr::Call(n, args) if n == "__arr_new" && args.len() == 1 => {
+                // `new int[n]` in constexpr: a zeroed heap array; pointer value = its address.
+                let n = ev(self, &args[0], env)?;
+                let len = n.max(0) as usize;
+                let addr = env.alloc_addr();
+                env.heap.borrow_mut().insert(addr, alloc::vec![0i64; len]);
+                Some(addr)
+            }
+            Expr::Call(n, args) if n == "__deref" && args.len() == 1 => {
+                // `*p` where p is a boxed pointer variable (`let p = [init]`) -> p[0].
+                if let Expr::Var(v) = &args[0] {
+                    if let Some(arr) = env.arrays.get(v) { return arr.first().copied(); }
+                }
+                let pv = ev(self, &args[0], env)?;
+                if let Some(block) = env.heap.borrow().get(&pv) { return block.first().copied(); }
+                None
+            }
+            Expr::Call(n, _) if n == "__delete" => Some(0),
             Expr::Index(a, i) => {
+                let idx = ev(self, i, env)?;
+                if idx < 0 { return None; }
                 if let Expr::Var(name0) = &**a {
+                    // pointer variable: follow `ptr_vals` (heap block / array + offset)
+                    let pv = env.ptr_vals.borrow().get(name0).cloned();
+                    if let Some((addr, off)) = pv {
+                        if addr >= 0 {
+                            if let Some(block) = env.heap.borrow().get(&addr) {
+                                return block.get((off + idx) as usize).copied();
+                            }
+                        }
+                    }
                     let name = env.aliases.get(name0).unwrap_or(name0);
                     let arr = env.arrays.get(name)?;
-                    let idx = ev(self, i, env)?;
-                    if idx < 0 { return None; }
                     return arr.get(idx as usize).copied();
                 }
+                // `p[i]` where `p` is a pointer value expression (e.g. `(p + 2)[0]`, `a->next[0]`).
+                let base = ev(self, a, env)?;
+                if idx == 0 && env.objs.borrow().contains_key(&base) { return Some(base); }
+                if let Some(block) = env.heap.borrow().get(&base) { return block.get(idx as usize).copied(); }
                 None
             }
             Expr::List(_) => None,
@@ -5591,6 +5881,13 @@ impl P {
                 None
             }
             Expr::Call(n, args) if n == "__if_constexpr" => { if let Some(a) = args.first() { ev(self, a, env) } else { None } }
+            Expr::Call(n, _) if n.starts_with("__new_") || n.starts_with("__heap_new_") => {
+                // Constexpr struct construction: allocate a const-heap object (address id).
+                let cls = n.strip_prefix("__heap_new_").or_else(|| n.strip_prefix("__new_"))?.to_string();
+                let addr = env.alloc_addr();
+                env.objs.borrow_mut().insert(addr, MetaObj { cls, fields: alloc::collections::BTreeMap::new() });
+                Some(addr)
+            }
             Expr::Call(n, _) if n == "__if_consteval" => Some(if self.cur_consteval { 1 } else { 0 }),
             Expr::Call(n, args) if n == "__tmpl_call" => {
                 if args.len() == 3 {
@@ -5672,7 +5969,11 @@ impl P {
                 env.vals.insert(pn.clone(), *vals.get(i).unwrap_or(&0));
             }
             let body = f.body.clone();
-            if let Ok(Some(v)) = self.eval_stmts_const(&body, &mut env, depth + 1) { return Some(v); }
+            // A `consteval` function is always evaluated in a constant context (`if consteval`).
+            let prev_ce = core::mem::replace(&mut self.cur_consteval, self.consteval_funcs.contains(name));
+            let r = self.eval_stmts_const(&body, &mut env, depth + 1);
+            self.cur_consteval = prev_ce;
+            if let Ok(Some(v)) = r { return Some(v); }
         }
         None
     }
@@ -5694,6 +5995,58 @@ impl P {
                     let v = self.eval_const_ast(a.first().ok_or(())?, env, depth + 1).ok_or(())?;
                     env.vals.insert(n.clone(), v);
                 }
+                Stmt::Let(n, _, Expr::Call(cn, a)) if cn == "__arr_new_obj" && a.len() == 2 => {
+                    // `new T[n]` in constexpr: n zeroed struct objects; the pointer variable holds
+                    // the heap array (array of address ids).
+                    let cls = if let Expr::Str(s) = &a[0] { s.clone() } else { String::from("") };
+                    let len = self.eval_const_ast(&a[1], env, depth + 1).ok_or(())?.max(0) as usize;
+                    let mut addrs = Vec::new();
+                    for _ in 0..len {
+                        let addr = env.alloc_addr();
+                        env.objs.borrow_mut().insert(addr, MetaObj { cls: cls.clone(), fields: alloc::collections::BTreeMap::new() });
+                        addrs.push(addr);
+                    }
+                    env.arrays.insert(n.clone(), addrs);
+                }
+                Stmt::Let(n, _, Expr::Call(cn, a)) if cn == "__addr_of" && a.len() == 1 => {
+                    if let Expr::List(xs) = &a[0] {
+                        let mut vals = Vec::new();
+                        for x in xs { vals.push(self.eval_const_ast(x, env, depth + 1).ok_or(())?); }
+                        env.arrays.insert(n.clone(), vals);
+                    } else {
+                        let v = self.eval_const_ast(&a[0], env, depth + 1).ok_or(())?;
+                        env.vals.insert(n.clone(), v);
+                    }
+                }
+                Stmt::Let(n, _, Expr::Call(cn, a)) if (cn == "__ptr_alias" || cn == "__ptr_from") && a.len() == 2 => {
+                    // `let p = __ptr_alias("int", <target>)`: if the target is a literal box `[init]`
+                    // keep it as a 1-element array (so `*p`/`p[0]` read/write the cell); if it is an
+                    // array name record the alias; if it is a pointer expression record its address.
+                    let target = &a[1];
+                    if let Expr::Call(cn2, ca2) = target {
+                        if cn2 == "__arr_new" {
+                            let len = self.eval_const_ast(ca2.first().ok_or(())?, env, depth + 1).ok_or(())?.max(0) as usize;
+                            env.arrays.insert(n.clone(), alloc::vec![0i64; len]);
+                            continue;
+                        }
+                    }
+                    if let Expr::List(xs) = target {
+                        let mut vals = Vec::new();
+                        for x in xs { vals.push(self.eval_const_ast(x, env, depth + 1).ok_or(())?); }
+                        env.arrays.insert(n.clone(), vals);
+                    } else if let Expr::Var(src) = target {
+                        if env.arrays.contains_key(src) || env.aliases.contains_key(src) {
+                            let canon = env.aliases.get(src).cloned().unwrap_or_else(|| src.clone());
+                            env.aliases.insert(n.clone(), canon);
+                        } else {
+                            let v = self.eval_const_ast(target, env, depth + 1).ok_or(())?;
+                            env.vals.insert(n.clone(), v);
+                        }
+                    } else {
+                        let v = self.eval_const_ast(target, env, depth + 1).ok_or(())?;
+                        env.vals.insert(n.clone(), v);
+                    }
+                }
                 Stmt::Let(n, _, Expr::Var(src)) if env.arrays.contains_key(src) || env.aliases.contains_key(src) => {
                     let canon = env.aliases.get(src).cloned().unwrap_or_else(|| src.clone());
                     env.aliases.insert(n.clone(), canon);
@@ -5705,12 +6058,30 @@ impl P {
                     let val = self.eval_const_ast(v, env, depth + 1).ok_or(())?;
                     if idx < 0 { return Err(()); }
                     if let Expr::Var(name0) = a {
+                        // Heap pointer (`new int` / `new int[n]`) indexed through its address.
+                        if let Some((addr, off)) = env.ptr_vals.borrow().get(name0).cloned() {
+                            if addr >= 0 {
+                                let mut heap = env.heap.borrow_mut();
+                                let block = heap.get_mut(&addr).ok_or(())?;
+                                let u = (off + idx) as usize;
+                                if u >= block.len() { block.resize(u + 1, 0); }
+                                block[u] = val;
+                                continue;
+                            }
+                        }
                         let canon = env.aliases.get(name0).cloned().unwrap_or_else(|| name0.clone());
                         let arr = env.arrays.get_mut(&canon).ok_or(())?;
                         let u = idx as usize;
                         if u >= arr.len() { arr.resize(u + 1, 0); }
                         arr[u] = val;
                     } else { return Err(()); }
+                }
+                Stmt::FieldAssign(a, f, v) => {
+                    let val = self.eval_const_ast(v, env, depth + 1).ok_or(())?;
+                    let addr = self.const_ptr_addr(a, env, depth + 1).ok_or(())?;
+                    let mut objs = env.objs.borrow_mut();
+                    let obj = objs.get_mut(&addr).ok_or(())?;
+                    obj.fields.insert(f.clone(), val);
                 }
                 Stmt::ExprStmt(Expr::Call(cn, a)) if cn == "__deref_set" && a.len() == 2 => {
                     // pointer-to-scalar write lowered to a box: handled by lower_pointers already.
@@ -6652,15 +7023,16 @@ impl P {
                 // Non-template constexpr function call with constant arguments: fold at compile time
                 // when inside a template instantiation (calls to generated meta funcs are folded by
                 // the const evaluator only when required by a const context).
-                if !env.vals.is_empty() || !env.types.is_empty() {
-                    if let Some(f) = self.const_funcs.get(&n).cloned() {
-                        if f.tparams.is_empty() {
-                            let mut vals = Vec::new();
-                            let mut all_const = true;
-                            for a in &o { if let Some(v) = self.eval_const_ast(a, env, depth + 1) { vals.push(v); } else { all_const = false; break; } }
-                            if all_const && vals.len() == f.params.len() {
-                                if let Some(v) = self.eval_named_func_const(&n, &vals, depth + 1) { return Some(Expr::Int(v)); }
-                            }
+                // Non-template constexpr / consteval function call with constant arguments:
+                // fold at compile time (required in constant contexts like `static_assert`,
+                // `if constexpr` and array bounds, and mirrors C++ constant evaluation).
+                if let Some(f) = self.const_funcs.get(&n).cloned() {
+                    if f.tparams.is_empty() && !f.body.is_empty() {
+                        let mut vals = Vec::new();
+                        let mut all_const = true;
+                        for a in &o { if let Some(v) = self.eval_const_ast(a, env, depth + 1) { vals.push(v); } else { all_const = false; break; } }
+                        if all_const && vals.len() == f.params.len() {
+                            if let Some(v) = self.eval_named_func_const(&n, &vals, depth + 1) { return Some(Expr::Int(v)); }
                         }
                     }
                 }
@@ -6695,12 +7067,57 @@ impl P {
                 self.meta_classes.push(MetaClass { base: sd.name.clone(), params: Vec::new(), pattern: Vec::new(), sd: sd.clone(), consts: Vec::new(), aliases: Vec::new(), ftypes: self.struct_field_types.get(&sd.name).cloned().unwrap_or_default() });
             }
         }
+        // Keep the constexpr function table in sync with the pointer-lowered AST bodies so
+        // constant evaluation (`static_assert(f() == ..)`, `if constexpr`) sees lowered forms.
+        for f in ast.funcs.iter() {
+            if self.const_funcs.contains_key(&f.name) {
+                self.const_funcs.insert(f.name.clone(), f.clone());
+            }
+        }
         // TOP-LEVEL static_asserts (keys starting with "__sa_").
         let sa_keys: Vec<String> = self.meta_consts.keys().filter(|k| k.starts_with("__sa_")).cloned().collect();
         for k in sa_keys {
             let toks = self.meta_consts.get(&k).and_then(|v| v.last()).map(|(_, t)| t.clone()).unwrap_or_default();
             let pieces = Self::split_commas(&toks);
-            match pieces.first().and_then(|p| self.eval_const_tokens(p, &env, 0)) {
+            // Evaluate the assertion condition as a full expression (tokens -> AST), so constexpr
+            // function calls, struct/pointer constant evaluation and templates all apply.
+            let cond_val = pieces.first().and_then(|p| {
+                // `f() == 9`: split at a top-level comparison operator and evaluate both sides.
+                let mut parts: Vec<(usize, BinOp)> = Vec::new();
+                let mut d = 0i32;
+                for (i, tk) in p.iter().enumerate() {
+                    match tk {
+                        Tk::Op("(") | Tk::Op("[") | Tk::Op("{") => d += 1,
+                        Tk::Op(")") | Tk::Op("]") | Tk::Op("}") => d -= 1,
+                        Tk::Op("==") if d == 0 => parts.push((i, BinOp::Eq)),
+                        Tk::Op("!=") if d == 0 => parts.push((i, BinOp::Ne)),
+                        Tk::Op("<=") if d == 0 => parts.push((i, BinOp::Le)),
+                        Tk::Op(">=") if d == 0 => parts.push((i, BinOp::Ge)),
+                        Tk::Op("<") if d == 0 => parts.push((i, BinOp::Lt)),
+                        Tk::Op(">") if d == 0 => parts.push((i, BinOp::Gt)),
+                        _ => {}
+                    }
+                }
+                if let Some((i, op)) = parts.into_iter().last() {
+                    let side = |slf: &mut Self, toks: &[Tk]| -> Option<i64> {
+                        let mut ep = EP { t: toks.to_vec(), i: 0 };
+                        let e = ep.expr().ok().filter(|_| matches!(ep.peek(), Tk::Eof))?;
+                        slf.eval_const_ast(&e, &env, 0)
+                    };
+                    let lhs = side(self, &p[..i])?;
+                    let rhs = side(self, &p[i + 1..])?;
+                    let r = match op {
+                        BinOp::Eq => lhs == rhs, BinOp::Ne => lhs != rhs, BinOp::Le => lhs <= rhs,
+                        BinOp::Ge => lhs >= rhs, BinOp::Lt => lhs < rhs, BinOp::Gt => lhs > rhs,
+                        _ => false,
+                    };
+                    return Some(if r { 1 } else { 0 });
+                }
+                let mut ep = EP { t: p.to_vec(), i: 0 };
+                ep.expr().ok().filter(|_| matches!(ep.peek(), Tk::Eof))
+                    .and_then(|e| self.eval_const_ast(&e, &env, 0))
+            });
+            match cond_val {
                 Some(v) if v != 0 => {}
                 Some(_) => return Err(alloc::format!("static_assert failed: {}", pieces.get(1).map(|p| tokens_text(p)).unwrap_or_default())),
                 None => return Err(String::from("static_assert failed")),

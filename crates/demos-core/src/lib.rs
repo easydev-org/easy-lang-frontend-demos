@@ -13608,6 +13608,50 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if name == "__ptr_alias" && args.len() == 2 {
                 return emit_expr(em, b, &args[1]);
             }
+            // C/C++ `new T[n]`: a fresh list of n default-constructed struct objects.
+            if name == "__arr_new_obj" && args.len() == 2 {
+                let cls = if let Expr::Str(c) = &args[0] { c.clone() } else { String::new() };
+                let n = emit_expr(em, b, &args[1])?;
+                let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                let nv = alloc::format!("__ao_n_{}", b.block_count());
+                let outv = alloc::format!("__ao_o_{}", b.block_count());
+                b.define(&nv, n);
+                b.define(&outv, out);
+                b.define("__ao_i", zero);
+                let nvc = nv.clone();
+                let outvc = outv.clone();
+                let cls_c = cls.clone();
+                b.while_loop(
+                    |bb| {
+                        let i = bb.load("__ao_i").map_err(|e| alloc::format!("{}", e))?;
+                        let n = bb.load(&nvc).map_err(|e| alloc::format!("{}", e))?;
+                        Ok(bb.bin(BinOp::Lt, i, n))
+                    },
+                    |bb| {
+                        let cur = bb.load(&outvc).map_err(|e| alloc::format!("{}", e))?;
+                        let obj = if let Some(&fi) = em.fns.get(&alloc::format!("__new_{}", cls_c)) {
+                            let rt = ret_ty_of(em, fi);
+                            bb.call(fi, &[], rt)
+                        } else {
+                            let ns = em.structs.get(&cls_c).map(|sd| sd.fields.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>()).unwrap_or_default();
+                            let refs: Vec<&str> = ns.iter().map(|x| x.as_str()).collect();
+                            let o = bb.new_obj(&refs);
+                            let z = bb.const_i64(0);
+                            for f in &ns { bb.obj_set(o, f, z); }
+                            o
+                        };
+                        let pushed = bb.builtin(easy_lang_ir::B::Append, &[cur, obj], Ty::Unit);
+                        bb.define(&outvc, pushed);
+                        let i = bb.load("__ao_i").map_err(|e| alloc::format!("{}", e))?;
+                        let i2 = bb.bin(BinOp::Add, i, one);
+                        bb.define("__ao_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return Ok(b.load(&outvc).map_err(|e| alloc::format!("{}", e))?);
+            }
             // C/C++ zeroed array allocation `int a[N]` / `new int[N]`: a fresh list of N zeros.
             if name == "__arr_new" && args.len() == 1 {
                 let n = emit_expr(em, b, &args[0])?;
