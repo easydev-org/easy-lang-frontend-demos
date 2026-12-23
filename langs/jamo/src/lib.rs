@@ -17,7 +17,9 @@
 //! method results and loop variables, and `semantic::emit_lambda_param_hints` propagates inferred
 //! lambda parameter classes onto lifted `__lambda_N` bodies (receiver dispatch in stream lambdas);
 //! `Stream.of`, comparator lambdas in `sorted(...)` and stream terminals (`Collectors.joining`,
-//! `count`, `reduce`) lower to real JDK calls on the JVM target.
+//! `count`, `reduce`) lower to real JDK calls on the JVM target; hosted JDK collections support
+//! `Iterator` (`iterator()`/`hasNext()`/`next()`/`remove()`), enhanced-for over `Set`/`Deque`,
+//! `List.removeIf`/`replaceAll`/`sort(cmp)`/`subList`/copy-constructor and `Map.forEach`.
 //! Standard library: hosted JDK calls for `List`/`Map`/`StringBuilder`/`String.format`/`Arrays`,
 //! plus `HashSet`/`ArrayDeque`/`Optional`/`Objects`/`Character`/`Integer`/`Long`/`Math`/`String.join`,
 //! `java.time` (`LocalDate`/`LocalTime`/`LocalDateTime`/`Instant`/`Duration`/`Period`,

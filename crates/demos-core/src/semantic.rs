@@ -1634,14 +1634,29 @@ pub fn emit_lambda_param_hints(ast: &Ast) -> BTreeMap<String, Vec<(String, Strin
     for f in &a.functions {
         push(f.name.clone(), &f.lambdas);
     }
+    let mut extras: Vec<(String, Vec<(String, String)>)> = Vec::new();
     for c in &a.classes {
         for m in &c.methods {
             let key = if m.name == "__ctor" { alloc::format!("{}____ctor", c.name) }
                 else if m.name == "__fieldinit" { alloc::format!("{}____fieldinit", c.name) }
                 else { alloc::format!("{}__{}", c.name, m.name) };
-            push(key, &m.lambdas);
+            push(key.clone(), &m.lambdas);
+            // The emitter renames the entry static `main` method to `main` (or `Main`): share the
+            // lambda parameter hints under that key as well so lifted lambdas from main resolve.
+            if m.name == "main" || m.name == "Main" {
+                let mut v: Vec<(String, String)> = Vec::new();
+                for lam in &m.lambdas {
+                    for p in lam {
+                        if let Some(c) = emitter_class_of(&p.ty) {
+                            if !v.iter().any(|(n, _)| n == &p.name) { v.push((p.name.clone(), c)); }
+                        }
+                    }
+                }
+                if !v.is_empty() { extras.push((m.name.clone(), v)); }
+            }
         }
     }
+    for (k, v) in extras { out.entry(k).or_insert(v); }
     out
 }
 
@@ -1664,14 +1679,28 @@ pub fn emit_type_hints(ast: &Ast) -> BTreeMap<String, Vec<(String, String)>> {
     for f in &a.functions {
         push(f.name.clone(), &f.params, &f.locals);
     }
+    let mut extras: Vec<(String, Vec<(String, String)>)> = Vec::new();
     for c in &a.classes {
         for m in &c.methods {
             let key = if m.name == "__ctor" { alloc::format!("{}____ctor", c.name) }
                 else if m.name == "__fieldinit" { alloc::format!("{}____fieldinit", c.name) }
                 else { alloc::format!("{}__{}", c.name, m.name) };
             push(key, &m.params, &m.locals);
+            // The emitter renames the entry static `main` method to `main` (or `Main`): share the
+            // inferred local/parameter type hints under that key too so `var` locals and generic
+            // results in main get their inferred JDK classes.
+            if m.name == "main" || m.name == "Main" {
+                let mut v: Vec<(String, String)> = Vec::new();
+                for d in m.params.iter().chain(m.locals.iter()) {
+                    if let Some(c) = emitter_class_of(&d.ty) {
+                        if !v.iter().any(|(n, _)| n == &d.name) { v.push((d.name.clone(), c)); }
+                    }
+                }
+                if !v.is_empty() { extras.push((m.name.clone(), v)); }
+            }
         }
     }
+    for (k, v) in extras { out.entry(k).or_insert(v); }
     out
 }
 

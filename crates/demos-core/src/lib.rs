@@ -501,6 +501,9 @@ struct Emitter {
     sem_lambda_hints: BTreeMap<String, Vec<(String, String)>>,
     /// Lifted lambda function name -> enclosing source function key (for semantic hints).
     lambda_origin: BTreeMap<String, String>,
+    /// jamo iterator variable -> source collection variable (`var it = xs.iterator()`), so
+    /// `it.remove()` can rebuild the source list variable.
+    jamo_iter_src: core::cell::RefCell<BTreeMap<String, String>>,
     /// Nested struct field types (struct -> field -> class name), for `o.inner.member`.
     struct_field_classes: BTreeMap<String, BTreeMap<String, String>>,
     /// Kotlin: whether a coroutine scheduler is present (for Thread.currentThread/coroutineContext).
@@ -633,6 +636,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         sem_hints: BTreeMap::new(),
         sem_lambda_hints: BTreeMap::new(),
         lambda_origin: BTreeMap::new(),
+        jamo_iter_src: core::cell::RefCell::new(BTreeMap::new()),
         struct_field_classes: ast.struct_field_classes.clone(),
         kotlin_sched_used: core::cell::Cell::new(false),
         kotlin_atomic_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
@@ -2013,10 +2017,17 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                     }
                 }
                 // Remember the source function that syntactically contains these lifted lambdas
-                // so they inherit its semantic lambda-parameter hints.
+                // so they inherit its semantic lambda-parameter hints. Also type String-typed
+                // lambda parameters as Ty::Str so `k + "=" + v` lowers as string concatenation.
                 let origin = f.name.clone();
-                for lf in lifted.iter().skip(before_lift) {
+                let lhints = em.sem_lambda_hints.get(&origin).cloned().unwrap_or_default();
+                for lf in lifted.iter_mut().skip(before_lift) {
                     em.lambda_origin.entry(lf.name.clone()).or_insert_with(|| origin.clone());
+                    for (pn, pt) in lf.params.iter_mut() {
+                        if let Some((_, cls)) = lhints.iter().find(|(n, _)| n == pn) {
+                            if cls == "String" { *pt = Ty::Str; }
+                        }
+                    }
                 }
                 f.body = body;
                 ordered[idx] = f;
@@ -4346,7 +4357,12 @@ fn record_dart_type(em: &Emitter, var: &str, rhs: &Expr) {
         return;
     }
     let lib_cls = match rhs {
-        Expr::Call(n, _) => match n.as_str() {
+        Expr::Call(n0, _) => {
+            // `var s = new HashSet<String>()` arrives as `__new_HashSet<String>`: strip generic
+            // arguments before matching the known library constructors.
+            let n_owned = n0.split('<').next().unwrap_or(n0).to_string();
+            let n = &n_owned;
+            match n.as_str() {
             "MutableStateFlow" | "__new_MutableStateFlow" | "StateFlow" | "__new_StateFlow" => Some("KtStateFlow"),
             "MutableSharedFlow" | "__new_MutableSharedFlow" | "SharedFlow" | "__new_SharedFlow" => Some("KtSharedFlow"),
             "StreamController" | "__new_StreamController" => Some("StreamController"),
@@ -4383,6 +4399,7 @@ fn record_dart_type(em: &Emitter, var: &str, rhs: &Expr) {
             "ReceivePort" | "__new_ReceivePort" => Some("ReceivePort"),
             "InternetAddress.loopbackIPv4" => Some("InternetAddress"),
             _ => None,
+            }
         },
         Expr::Method(r, m, _) if m == "withIndent" && matches!(&**r, Expr::Var(v) if v == "JsonEncoder") => Some("JsonEncoder"),
         Expr::Method(_, m, _) if matches!(m.as_str(), "getUrl" | "postUrl" | "openUrl" | "open" | "get" | "post") => Some("HttpClientRequest"),
@@ -4729,6 +4746,17 @@ fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
         }
     }
     if em.host_jvm {
+        // `var s = new HashSet<String>()` / `new ArrayList<>()`: record the simple constructed
+        // class (generic args stripped) so collection dispatch (iterator, Set/Deque handling)
+        // sees the concrete type.
+        if let Expr::Call(cn, _) = rhs {
+            if let Some(raw) = cn.strip_prefix("__new_") {
+                let a0 = raw.split('<').next().unwrap_or(raw).rsplit('.').next().unwrap_or(raw).trim_end_matches("<>").to_string();
+                if matches!(a0.as_str(), "HashSet" | "LinkedHashSet" | "TreeSet" | "ArrayDeque" | "Deque" | "ArrayList" | "LinkedList" | "HashMap" | "LinkedHashMap" | "TreeMap" | "StringBuilder" | "StringBuffer") {
+                    em.var_types.borrow_mut().entry(var.to_string()).or_insert(a0);
+                }
+            }
+        }
         // Declared JDK types the emitter dispatches on (`Optional<T>`, `Map.Entry<K,V>`,
         // `List<...>`, `Thread`, ...): record the simple class name from the declared type text.
         if !em.var_types.borrow().contains_key(var) {
@@ -4824,6 +4852,18 @@ fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
             em.var_types.borrow_mut().insert(var.to_string(), String::from(cls));
             return;
         }
+        // jamo iterator variable: `var it = xs.iterator()` / `List.of(..).iterator()`. Iterators
+        // lower to a mutable 2-element list `[list, nextIndex]` and dispatch hasNext/next/remove
+        // through the `Iterator` class path.
+        if let Expr::Method(rcv, m, _) = rhs {
+            if m == "iterator" {
+                em.var_types.borrow_mut().insert(var.to_string(), String::from("Iterator"));
+                if let Expr::Var(src) = &**rcv {
+                    em.jamo_iter_src.borrow_mut().insert(var.to_string(), src.clone());
+                }
+                return;
+            }
+        }
     }
     // java.util.stream pipelines: track Stream / IntStream / Optional results for chained dispatch.
     if let Some(cls) = jamo_stream_class_of(em, rhs) {
@@ -4901,7 +4941,7 @@ fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
             "Optional.of" | "Optional.ofNullable" | "Optional.empty" => { em.var_types.borrow_mut().insert(var.to_string(), String::from("Optional")); return; }
             "Arrays.asList" | "List.of" | "Collections.emptyList" | "Collections.singletonList" => { em.var_types.borrow_mut().insert(var.to_string(), String::from("java/util/ArrayList")); return; }
             "Collections.emptySet" | "Collections.singleton" => { em.var_types.borrow_mut().insert(var.to_string(), String::from("Set")); return; }
-            "Collections.emptyMap" | "Collections.singletonMap" => { em.var_types.borrow_mut().insert(var.to_string(), String::from("Map")); return; }
+            "Collections.emptyMap" | "Collections.singletonMap" | "Map.of" | "java.util.Map.of" => { em.var_types.borrow_mut().insert(var.to_string(), String::from("Map")); return; }
             "atomic" | "AtomicInteger" | "AtomicBoolean" | "AtomicReference" | "AtomicLong" => { em.var_types.borrow_mut().insert(var.to_string(), String::from("Atomic")); em.kotlin_atomic_vars.borrow_mut().insert(var.to_string()); return; }
             "lazy" => { em.var_types.borrow_mut().insert(var.to_string(), String::from("Lazy")); em.kotlin_lazy_vars.borrow_mut().insert(var.to_string()); return; }
             "thread" => { em.var_types.borrow_mut().insert(var.to_string(), String::from("Thread")); return; }
@@ -5122,7 +5162,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             "toString" | "toUpperCase" | "toLowerCase" | "trim" | "substring" | "replace"
             | "charAt" | "upper" | "lower" | "strip" | "concat" | "uppercase" | "lowercase" | "replaceAll" => RecvKind::Str,
             "keys" | "Keys" | "instanceMembers" => RecvKind::Dict,
-            "keySet" | "values" | "entrySet" | "toArray" | "asList" => RecvKind::List,
+            "keySet" | "values" | "entrySet" | "toArray" | "asList" | "subList" => RecvKind::List,
             "stream" | "filter" | "map" | "mapToInt" | "mapToLong" | "mapToDouble" | "sorted"
             | "reversed" | "toList" | "toSet" | "where" | "every" | "any" | "count" | "fold" | "joinToString"
             | "first" | "last" | "take" | "drop" | "distinct" | "OrderBy" | "orderBy" | "sortedBy" | "OrderByDescending" | "orderByDescending"
@@ -5932,7 +5972,9 @@ fn jamo_conc_class_of(em: &Emitter, e: &Expr) -> Option<&'static str> {
             else if n.starts_with("Executors.") { String::from("ExecutorService") }
             else {
                 let raw = n.strip_prefix("__new_").unwrap_or(n);
-                raw.rsplit('.').next().unwrap_or(raw).trim_end_matches("<>").to_string()
+                let base = raw.rsplit('.').next().unwrap_or(raw);
+                // Strip generic arguments (`HashSet<String>` -> `HashSet`) so class dispatch works.
+                base.split('<').next().unwrap_or(base).trim_end_matches("<>").to_string()
             }
         }
         Expr::Method(r, m, _) if m == "withInitial" => {
@@ -7312,13 +7354,82 @@ fn emit_host_jvm_method(
         }
         _ => None,
     };
+    // jamo iterator objects: 2-element internal list `[list, nextIndex]` over an internal list.
+    if !em.kotlin && recv_class.as_deref().map(|c| { let b = c.rsplit('.').next().unwrap_or(c); b.split('<').next().unwrap_or(b).trim_end_matches("<>") }) == Some("Iterator") {
+        match name {
+            "hasNext" if av.is_empty() => {
+                let z0 = b.const_i64(0);
+                let lst = b.coll_op(easy_lang_ir::CollOp::ListGet, &[recv, z0]);
+                let o0 = b.const_i64(1);
+                let idx = b.coll_op(easy_lang_ir::CollOp::ListGet, &[recv, o0]);
+                let len = b.coll_op(easy_lang_ir::CollOp::Len, &[lst]);
+                return Ok(Some(b.bin(BinOp::Lt, idx, len)));
+            }
+            "next" if av.is_empty() => {
+                let z0 = b.const_i64(0);
+                let lst = b.coll_op(easy_lang_ir::CollOp::ListGet, &[recv, z0]);
+                let o0 = b.const_i64(1);
+                let idx = b.coll_op(easy_lang_ir::CollOp::ListGet, &[recv, o0]);
+                let elem = b.coll_op(easy_lang_ir::CollOp::ListGet, &[lst, idx]);
+                let one = b.const_i64(1);
+                let nxt = b.bin(BinOp::Add, idx, one);
+                let o1 = b.const_i64(1);
+                b.coll_op(easy_lang_ir::CollOp::ListSet, &[recv, o1, nxt]);
+                return Ok(Some(elem));
+            }
+            "remove" if av.is_empty() => {
+                let it_var = match recv_expr { Expr::Var(v) => Some(v.clone()), _ => None };
+                let src_var = it_var.as_ref().and_then(|v| em.jamo_iter_src.borrow().get(v).cloned());
+                let z0 = b.const_i64(0);
+                let lst = b.coll_op(easy_lang_ir::CollOp::ListGet, &[recv, z0]);
+                let o0 = b.const_i64(1);
+                let idx = b.coll_op(easy_lang_ir::CollOp::ListGet, &[recv, o0]);
+                let one = b.const_i64(1);
+                let zero = b.const_i64(0);
+                let pos = b.bin(BinOp::Sub, idx, one);
+                let len = b.coll_op(easy_lang_ir::CollOp::Len, &[lst]);
+                // Rebuild the source list without the element at `pos` (loop-based: portable).
+                let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                b.define("__ir_out", out);
+                b.define("__ir_j", zero);
+                b.while_loop(
+                    |bb| { let j = bb.load("__ir_j").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, j, len)) },
+                    |bb| {
+                        let j = bb.load("__ir_j").map_err(|e| alloc::format!("{}", e))?;
+                        let neq = bb.bin(BinOp::Ne, j, pos);
+                        let xj = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[lst, j]);
+                        let cur = bb.load("__ir_out").map_err(|e| alloc::format!("{}", e))?;
+                        let nxt = bb.if_else_value(neq,
+                            |bb2| Ok(bb2.builtin(easy_lang_ir::B::Append, &[cur, xj], Ty::Unit)),
+                            |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                        bb.define("__ir_out", nxt);
+                        let j1 = bb.bin(BinOp::Add, j, one);
+                        bb.define("__ir_j", j1);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                let rebuilt = b.load("__ir_out").map_err(|e| alloc::format!("{}", e))?;
+                if let Some(src) = &src_var {
+                    if !src.is_empty() { b.define(src, rebuilt); }
+                }
+                let z0 = b.const_i64(0);
+                b.coll_op(easy_lang_ir::CollOp::ListSet, &[recv, z0, rebuilt]);
+                let pos_gt = b.bin(BinOp::Gt, pos, zero);
+                let newpos = b.if_else_value(pos_gt, |_| Ok(pos), |_| Ok(zero)).map_err(|e| alloc::format!("{}", e))?;
+                let o1 = b.const_i64(1);
+                b.coll_op(easy_lang_ir::CollOp::ListSet, &[recv, o1, newpos]);
+                return Ok(Some(b.const_i64(0)));
+            }
+            _ => {}
+        }
+    }
     // Kotlin's own value-model objects (collections, atomics, flows, channels, threads) are not
     // JDK host objects: keep them on the Kotlin shims even when `java.*` interop is enabled.
     if em.kotlin {
         // Kotlin value-model collections (`mapOf`/`mutableMapOf`/`listOf`/`mutableListOf`, literals)
         // keep the internal representation; Java collection classes (`HashMap`, `ArrayList`,
         // `LinkedHashMap`, ...) are real JDK host objects.
-        let rc0 = recv_class.as_deref().map(|c| c.rsplit('.').next().unwrap_or(c).trim_end_matches("<>"));
+        let rc0 = recv_class.as_deref().map(|c| { let b = c.rsplit('.').next().unwrap_or(c); b.split('<').next().unwrap_or(b).trim_end_matches("<>") });
         let kt_coll = match kind {
             RecvKind::List | RecvKind::Dict => match rc0 {
                 None => true,
@@ -7355,7 +7466,7 @@ fn emit_host_jvm_method(
     if name == "stream" && av.is_empty() {
         // List/Set/Collection.stream() -> real java.util.Collection.stream().
         let rv = recv;
-        let rc0 = recv_class.as_deref().map(|c| c.rsplit('.').next().unwrap_or(c).trim_end_matches("<>")).unwrap_or("");
+        let rc0 = recv_class.as_deref().map(|c| { let b = c.rsplit('.').next().unwrap_or(c); b.split('<').next().unwrap_or(b).trim_end_matches("<>") }).unwrap_or("");
         let simple = recv_expr_var_simple(em, recv_expr);
         let is_coll = matches!(rc0, "List" | "Set" | "Collection" | "ArrayList" | "LinkedList" | "HashSet" | "LinkedHashSet" | "TreeSet")
             || matches!(simple.as_deref(), Some("List" | "Set" | "Collection" | "ArrayList" | "LinkedList" | "HashSet" | "LinkedHashSet" | "TreeSet"))
@@ -7369,7 +7480,7 @@ fn emit_host_jvm_method(
     if let Some(tc) = time_cls.as_deref() {
         if let Some(v) = jamo_time_method(em, b, tc, name, recv, av, margs)? { return Ok(Some(v)); }
     }
-    let rc = recv_class.as_deref().map(|c| c.rsplit('.').next().unwrap_or(c).trim_end_matches("<>")).unwrap_or("");
+    let rc = recv_class.as_deref().map(|c| { let b = c.rsplit('.').next().unwrap_or(c); b.split('<').next().unwrap_or(b).trim_end_matches("<>") }).unwrap_or("");
     if rc == "MapEntry" {
         match name {
             "getKey" => { let z = b.const_i64(0); let v = b.coll_op(easy_lang_ir::CollOp::ListGet, &[recv, z]); return Ok(Some(b.as_str(v))); }
@@ -7605,6 +7716,40 @@ fn emit_host_jvm_method(
                     let sym = jvm_sym_obj(owner, "clear", "()V");
                     return Ok(Some(b.call_extern(&sym, &[recv], Ty::Unit)));
                 }
+                "forEach" if av.len() == 1 => {
+                    // Map.forEach((k, v) -> ...): iterate keySet()/values() and invoke the closure.
+                    let ksym = jvm_sym_obj(owner, "keySet", "()Ljava/util/Set;");
+                    let kraw = b.call_extern(&ksym, &[recv], Ty::Unit);
+                    let keys = b.call_extern("ext/jvm/list-from-obj(J)J", &[kraw], Ty::Unit);
+                    let vsym = jvm_sym_obj(owner, "values", "()Ljava/util/Collection;");
+                    let vraw = b.call_extern(&vsym, &[recv], Ty::Unit);
+                    let vals = b.call_extern("ext/jvm/list-from-obj(J)J", &[vraw], Ty::Unit);
+                    let n = b.coll_op(easy_lang_ir::CollOp::Len, &[keys]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let kn = alloc::format!("__mf_k_{}", b.block_count());
+                    let vn = alloc::format!("__mf_v_{}", b.block_count());
+                    b.define(&kn, keys);
+                    b.define(&vn, vals);
+                    b.define("__mf_i", zero);
+                    let f = av[0];
+                    let (knc, vnc) = (kn.clone(), vn.clone());
+                    b.while_loop(
+                        |bb| { let i = bb.load("__mf_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__mf_i").map_err(|e| alloc::format!("{}", e))?;
+                            let kv = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[bb.load(&knc)?, i]);
+                            let vv = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[bb.load(&vnc)?, i]);
+                            let kv2 = bb.call_extern("ext/jvm/unbox(J)J", &[kv], Ty::I64);
+                            let vv2 = bb.call_extern("ext/jvm/unbox(J)J", &[vv], Ty::I64);
+                            let _ = bb.call_ind2(f, kv2, vv2);
+                            let i2 = bb.bin(BinOp::Add, i, one);
+                            bb.define("__mf_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.const_i64(0)));
+                }
                 "toString" | "ToString" => {
                     let sym = jvm_sym_obj("java/lang/Object", "toString", "()Ljava/lang/String;");
                     return Ok(Some(b.call_extern(&sym, &[recv], Ty::Str)));
@@ -7614,6 +7759,81 @@ fn emit_host_jvm_method(
         }
         _ => Ok(None),
     }
+}
+
+/// Insertion sort of a list value using a comparator closure `(a, b) -> int` (`< 0` means `a`
+/// before `b`), returning a new list.
+fn emit_list_sort_cmp(em: &Emitter, b: &mut FnBuilder, list: u32, cmp: u32) -> Result<u32, String> {
+    let _ = em;
+    let n = b.coll_op(easy_lang_ir::CollOp::Len, &[list]);
+    let zero = b.const_i64(0);
+    let one = b.const_i64(1);
+    b.define("__lsc_n", n);
+    b.define("__lsc_i", zero);
+    b.while_loop(
+        |bb| { let i = bb.load("__lsc_i").map_err(|e| alloc::format!("{}", e))?; let n = bb.load("__lsc_n")?; Ok(bb.bin(BinOp::Lt, i, n)) },
+        |bb| {
+            let i = bb.load("__lsc_i")?;
+            let n = bb.load("__lsc_n")?;
+            let lim = bb.bin(BinOp::Sub, n, i);
+            let lim1 = bb.bin(BinOp::Sub, lim, one);
+            bb.define("__lsc_lim", lim1);
+            bb.define("__lsc_j", zero);
+            bb.while_loop(
+                |bbb| { let j = bbb.load("__lsc_j")?; let lim = bbb.load("__lsc_lim")?; Ok(bbb.bin(BinOp::Lt, j, lim)) },
+                |bbb| {
+                    let j = bbb.load("__lsc_j")?;
+                    let a = bbb.coll_op(easy_lang_ir::CollOp::ListGet, &[list, j]);
+                    let j1 = bbb.bin(BinOp::Add, j, one);
+                    let bv = bbb.coll_op(easy_lang_ir::CollOp::ListGet, &[list, j1]);
+                    let r = bbb.call_ind2(cmp, a, bv);
+                    let z = bbb.const_i64(0);
+                    let gt = bbb.bin(BinOp::Gt, r, z);
+                    bbb.if_else(gt,
+                        |c| {
+                            let _ = c.coll_op(easy_lang_ir::CollOp::ListSet, &[list, j, bv]);
+                            let _ = c.coll_op(easy_lang_ir::CollOp::ListSet, &[list, j1, a]);
+                            Ok(())
+                        },
+                        |_| Ok(())).map_err(|e| alloc::format!("{}", e))?;
+                    let j2 = bbb.bin(BinOp::Add, j, one);
+                    bbb.define("__lsc_j", j2);
+                    Ok(())
+                },
+            ).map_err(|e| alloc::format!("{}", e))?;
+            let i2 = bb.bin(BinOp::Add, i, one);
+            bb.define("__lsc_i", i2);
+            Ok(())
+        },
+    ).map_err(|e| alloc::format!("{}", e))?;
+    Ok(list)
+}
+
+/// Copy elements `[from, to)` of a list value into a new list.
+fn emit_list_slice(em: &Emitter, b: &mut FnBuilder, list: u32, from: u32, to: u32) -> Result<u32, String> {
+    let _ = em;
+    let zero = b.const_i64(0);
+    let one = b.const_i64(1);
+    let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+    b.define("__lsl_out", out);
+    b.define("__lsl_i", from);
+    b.while_loop(
+        |bb| { let i = bb.load("__lsl_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, to)) },
+        |bb| {
+            let i = bb.load("__lsl_i").map_err(|e| alloc::format!("{}", e))?;
+            let ok = bb.bin(BinOp::Ge, i, zero);
+            let elem = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[list, i]);
+            let cur = bb.load("__lsl_out").map_err(|e| alloc::format!("{}", e))?;
+            let nxt = bb.if_else_value(ok,
+                |bb2| Ok(bb2.builtin(easy_lang_ir::B::Append, &[cur, elem], Ty::Unit)),
+                |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+            bb.define("__lsl_out", nxt);
+            let i2 = bb.bin(BinOp::Add, i, one);
+            bb.define("__lsl_i", i2);
+            Ok(())
+        },
+    ).map_err(|e| alloc::format!("{}", e))?;
+    b.load("__lsl_out").map_err(|e| alloc::format!("{}", e))
 }
 
 /// Builtin methods on a receiver of a known kind (`Str` / `List` / `Dict` / `StrBuilder`).
@@ -7805,6 +8025,75 @@ fn emit_builtin_method(
         }
         RecvKind::List => {
             match name {
+                // jamo: List.removeIf(predicate) — keep elements where the predicate is false.
+                "removeIf" if av.len() == 1 && em.host_jvm && !em.kotlin => {
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    b.define("__rif_i", zero);
+                    b.define("__rif_out", out);
+                    let pred = av[0];
+                    b.while_loop(
+                        |bb| { let i = bb.load("__rif_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__rif_i").map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[recv, i]);
+                            let drop = bb.call_ind(pred, x);
+                            let z = bb.const_i64(0);
+                            let keep = bb.bin(BinOp::Eq, drop, z);
+                            let cur = bb.load("__rif_out").map_err(|e| alloc::format!("{}", e))?;
+                            let nxt = bb.if_else_value(keep,
+                                |bb2| Ok(bb2.builtin(easy_lang_ir::B::Append, &[cur, x], Ty::Unit)),
+                                |_| Ok(cur),
+                            ).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define("__rif_out", nxt);
+                            let i2 = bb.bin(BinOp::Add, i, one);
+                            bb.define("__rif_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let res = b.load("__rif_out").map_err(|e| alloc::format!("{}", e))?;
+                    if let Expr::Var(v) = recv_expr { b.define(v, res); }
+                    return Ok(Some(b.const_bool(true)));
+                }
+                // jamo: List.replaceAll(unary) — replace each element with fn(element).
+                "replaceAll" if av.len() == 1 && em.host_jvm && !em.kotlin => {
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    b.define("__ral_i", zero);
+                    b.define("__ral_out", out);
+                    let f = av[0];
+                    b.while_loop(
+                        |bb| { let i = bb.load("__ral_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__ral_i").map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[recv, i]);
+                            let y = bb.call_ind(f, x);
+                            let cur = bb.load("__ral_out").map_err(|e| alloc::format!("{}", e))?;
+                            let nxt = bb.builtin(easy_lang_ir::B::Append, &[cur, y], Ty::Unit);
+                            bb.define("__ral_out", nxt);
+                            let i2 = bb.bin(BinOp::Add, i, one);
+                            bb.define("__ral_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let res = b.load("__ral_out").map_err(|e| alloc::format!("{}", e))?;
+                    if let Expr::Var(v) = recv_expr { b.define(v, res); }
+                    return Ok(Some(b.const_i64(0)));
+                }
+                // jamo: List.sort(comparator) — insertion sort using the comparator closure.
+                "sort" if av.len() == 1 && em.host_jvm && !em.kotlin && matches!(margs.first(), Some(Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_))) => {
+                    let sorted = emit_list_sort_cmp(em, b, recv, av[0])?;
+                    if let Expr::Var(v) = recv_expr { b.define(v, sorted); }
+                    return Ok(Some(sorted));
+                }
+                // jamo: List.subList(from, to) -> copy of the range [from, to).
+                "subList" if av.len() == 2 && em.host_jvm && !em.kotlin => {
+                    return Ok(Some(emit_list_slice(em, b, recv, av[0], av[1])?));
+                }
                 "add" | "push" | "append" | "Add" | "push_back" | "pushBack" | "AddLast" | "addLast" => {
                     if av.len() != 1 { return Ok(None); }
                     return Ok(Some(b.builtin(B::Append, &[recv, av[0]], Ty::Unit)));
@@ -7833,7 +8122,7 @@ fn emit_builtin_method(
                                 let cur = bb.load("__ql_out").map_err(|e| alloc::format!("{}", e))?;
                                 let nxt = bb.builtin(B::Append, &[cur, x], Ty::Unit);
                                 bb.define("__ql_out", nxt);
-                                let i2 = bb.bin(BO::Add, i, one);
+                                let i2 = bb.bin(BinOp::Add, i, one);
                                 bb.define("__ql_i", i2);
                                 Ok(())
                             },
@@ -7853,7 +8142,7 @@ fn emit_builtin_method(
                     b.define("__af_out", out);
                     b.define("__af_i", zero);
                     b.while_loop(
-                        |bb| { let i = bb.load("__af_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| { let i = bb.load("__af_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
                         |bb| {
                             let i = bb.load("__af_i").map_err(|e| alloc::format!("{}", e))?;
                             let x = bb.coll_op(CollOp::ListGet, &[recv, i]);
@@ -7861,7 +8150,7 @@ fn emit_builtin_method(
                             let nxt = bb.builtin(B::Append, &[cur, x], Ty::Unit);
                             bb.define("__af_out", nxt);
                             let one = bb.const_i64(1);
-                            let i2 = bb.bin(BO::Add, i, one);
+                            let i2 = bb.bin(BinOp::Add, i, one);
                             bb.define("__af_i", i2);
                             Ok(())
                         },
@@ -7882,7 +8171,7 @@ fn emit_builtin_method(
                     b.define("__rm_i", zero);
                     b.define("__rm_out", out);
                     b.while_loop(
-                        |bb| { let i = bb.load("__rm_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| { let i = bb.load("__rm_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
                         |bb| {
                             let i = bb.load("__rm_i").map_err(|e| alloc::format!("{}", e))?;
                             let x = bb.coll_op(CollOp::ListGet, &[recv, i]);
@@ -7893,7 +8182,7 @@ fn emit_builtin_method(
                                 |_| Ok(cur),
                             ).map_err(|e| alloc::format!("{}", e))?;
                             bb.define("__rm_out", nxt);
-                            let i2 = bb.bin(BO::Add, i, one);
+                            let i2 = bb.bin(BinOp::Add, i, one);
                             bb.define("__rm_i", i2);
                             Ok(())
                         },
@@ -7920,7 +8209,7 @@ fn emit_builtin_method(
                             let cur = bb.load("__pp_out").map_err(|e| alloc::format!("{}", e))?;
                             let nxt = bb.builtin(B::Append, &[cur, x], Ty::Unit);
                             bb.define("__pp_out", nxt);
-                            let i2 = bb.bin(BO::Add, i, one);
+                            let i2 = bb.bin(BinOp::Add, i, one);
                             bb.define("__pp_i", i2);
                             Ok(())
                         },
@@ -7981,12 +8270,12 @@ fn emit_builtin_method(
                         let one = b.const_i64(1);
                         b.define("__fe_i", z);
                         b.while_loop(
-                            |bb| { let i = bb.load("__fe_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                            |bb| { let i = bb.load("__fe_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
                             |bb| {
                                 let i = bb.load("__fe_i").map_err(|e| alloc::format!("{}", e))?;
                                 let x = bb.coll_op(CollOp::ListGet, &[recv, i]);
                                 let _ = bb.call_ind(av[0], x);
-                                let i2 = bb.bin(BO::Add, i, one);
+                                let i2 = bb.bin(BinOp::Add, i, one);
                                 bb.define("__fe_i", i2);
                                 Ok(())
                             },
@@ -8028,7 +8317,7 @@ fn emit_builtin_method(
                     b.define("__ob_out", res);
                     b.define("__ob_i", zero);
                     b.while_loop(
-                        |bb| { let i = bb.load("__ob_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| { let i = bb.load("__ob_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
                         |bb| {
                             let i = bb.load("__ob_i").map_err(|e| alloc::format!("{}", e))?;
                             let src = bb.load("__ob_src").map_err(|e| alloc::format!("{}", e))?;
@@ -8071,7 +8360,7 @@ fn emit_builtin_method(
                                     ).map_err(|e| alloc::format!("{}", e))?;
                                     bbb.define("__ob_new", with_after);
                                     bbb.define("__ob_placed", placed2);
-                                    let j2 = bbb.bin(BO::Add, j, one);
+                                    let j2 = bbb.bin(BinOp::Add, j, one);
                                     bbb.define("__ob_j", j2);
                                     Ok(())
                                 },
@@ -8083,7 +8372,7 @@ fn emit_builtin_method(
                                 |bb2| Ok(bb2.load("__ob_new")?),
                             ).map_err(|e| alloc::format!("{}", e))?;
                             bb.define("__ob_out", final_out);
-                            let i2 = bb.bin(BO::Add, i, one);
+                            let i2 = bb.bin(BinOp::Add, i, one);
                             bb.define("__ob_i", i2);
                             Ok(())
                         },
@@ -8161,7 +8450,7 @@ fn emit_builtin_method(
                     b.define("__fn_i", zero);
                     b.define("__fn_out", not_in);
                     b.while_loop(
-                        |bb| { let i = bb.load("__fn_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| { let i = bb.load("__fn_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
                         |bb| {
                             let i = bb.load("__fn_i").map_err(|e| alloc::format!("{}", e))?;
                             let x = bb.coll_op(CollOp::ListGet, &[recv, i]);
@@ -8173,7 +8462,7 @@ fn emit_builtin_method(
                                 |_| Ok(cur),
                             ).map_err(|e| alloc::format!("{}", e))?;
                             bb.define("__fn_out", nxt);
-                            let i2 = bb.bin(BO::Add, i, one);
+                            let i2 = bb.bin(BinOp::Add, i, one);
                             bb.define("__fn_i", i2);
                             Ok(())
                         },
@@ -8229,14 +8518,14 @@ fn emit_builtin_method(
                         b.define(&alloc::format!("__cat_i{}", _k), zero);
                         b.define("__cat_out", out);
                         b.while_loop(
-                            |bb| { let i = bb.load(&alloc::format!("__cat_i{}", _k)).map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                            |bb| { let i = bb.load(&alloc::format!("__cat_i{}", _k)).map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
                             |bb| {
                                 let i = bb.load(&alloc::format!("__cat_i{}", _k)).map_err(|e| alloc::format!("{}", e))?;
                                 let x = bb.coll_op(CollOp::ListGet, &[src, i]);
                                 let cur = bb.load("__cat_out").map_err(|e| alloc::format!("{}", e))?;
                                 let nxt = bb.builtin(B::Append, &[cur, x], Ty::Unit);
                                 bb.define("__cat_out", nxt);
-                                let i2 = bb.bin(BO::Add, i, one);
+                                let i2 = bb.bin(BinOp::Add, i, one);
                                 bb.define(&alloc::format!("__cat_i{}", _k), i2);
                                 Ok(())
                             },
@@ -8253,7 +8542,7 @@ fn emit_builtin_method(
                     b.define("__ix_i", zero);
                     b.define("__ix_res", neg);
                     b.while_loop(
-                        |bb| { let i = bb.load("__ix_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| { let i = bb.load("__ix_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
                         |bb| {
                             let i = bb.load("__ix_i").map_err(|e| alloc::format!("{}", e))?;
                             let x = bb.coll_op(CollOp::ListGet, &[recv, i]);
@@ -8263,7 +8552,7 @@ fn emit_builtin_method(
                             let first = bb.bin(BO::And, eq, not_found);
                             let res2 = bb.if_else_value(first, |_| Ok(i), |_| Ok(res)).map_err(|e| alloc::format!("{}", e))?;
                             bb.define("__ix_res", res2);
-                            let i2 = bb.bin(BO::Add, i, one);
+                            let i2 = bb.bin(BinOp::Add, i, one);
                             bb.define("__ix_i", i2);
                             Ok(())
                         },
@@ -8303,7 +8592,7 @@ fn emit_builtin_method(
                         b.define("__cnt_i", zero);
                         b.define("__cnt_acc", zero);
                         b.while_loop(
-                            |bb| { let i = bb.load("__cnt_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                            |bb| { let i = bb.load("__cnt_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
                             |bb| {
                                 let i = bb.load("__cnt_i").map_err(|e| alloc::format!("{}", e))?;
                                 let x = bb.coll_op(CollOp::ListGet, &[recv, i]);
@@ -8311,7 +8600,7 @@ fn emit_builtin_method(
                                 let acc = bb.load("__cnt_acc").map_err(|e| alloc::format!("{}", e))?;
                                 let acc2 = bb.if_else_value(eq, |b2| Ok(b2.bin(BO::Add, acc, one)), |_| Ok(acc)).map_err(|e| alloc::format!("{}", e))?;
                                 bb.define("__cnt_acc", acc2);
-                                let i2 = bb.bin(BO::Add, i, one);
+                                let i2 = bb.bin(BinOp::Add, i, one);
                                 bb.define("__cnt_i", i2);
                                 Ok(())
                             },
@@ -8331,14 +8620,14 @@ fn emit_builtin_method(
                         b.define("__fold_acc", first);
                         b.define("__fold_i", one);
                         b.while_loop(
-                            |bb| { let i = bb.load("__fold_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                            |bb| { let i = bb.load("__fold_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
                             |bb| {
                                 let i = bb.load("__fold_i").map_err(|e| alloc::format!("{}", e))?;
                                 let x = bb.coll_op(CollOp::ListGet, &[recv, i]);
                                 let acc = bb.load("__fold_acc").map_err(|e| alloc::format!("{}", e))?;
                                 let r = bb.call_ind2(f, acc, x);
                                 bb.define("__fold_acc", r);
-                                let i2 = bb.bin(BO::Add, i, one);
+                                let i2 = bb.bin(BinOp::Add, i, one);
                                 bb.define("__fold_i", i2);
                                 Ok(())
                             },
@@ -8355,14 +8644,14 @@ fn emit_builtin_method(
                         b.define("__fold_acc", init);
                         b.define("__fold_i", zero);
                         b.while_loop(
-                            |bb| { let i = bb.load("__fold_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                            |bb| { let i = bb.load("__fold_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
                             |bb| {
                                 let i = bb.load("__fold_i").map_err(|e| alloc::format!("{}", e))?;
                                 let x = bb.coll_op(CollOp::ListGet, &[recv, i]);
                                 let acc = bb.load("__fold_acc").map_err(|e| alloc::format!("{}", e))?;
                                 let r = bb.call_ind2(f, acc, x);
                                 bb.define("__fold_acc", r);
-                                let i2 = bb.bin(BO::Add, i, one);
+                                let i2 = bb.bin(BinOp::Add, i, one);
                                 bb.define("__fold_i", i2);
                                 Ok(())
                             },
@@ -8384,7 +8673,7 @@ fn emit_builtin_method(
                         b.while_loop(
                             |bb| {
                                 let i = bb.load("__fold_i").map_err(|e| alloc::format!("{}", e))?;
-                                Ok(bb.bin(BO::Lt, i, n))
+                                Ok(bb.bin(BinOp::Lt, i, n))
                             },
                             |bb| {
                                 let i = bb.load("__fold_i").map_err(|e| alloc::format!("{}", e))?;
@@ -8392,7 +8681,7 @@ fn emit_builtin_method(
                                 let acc = bb.load("__fold_acc").map_err(|e| alloc::format!("{}", e))?;
                                 let r = bb.call_ind2(f, acc, x);
                                 bb.define("__fold_acc", r);
-                                let i2 = bb.bin(BO::Add, i, one);
+                                let i2 = bb.bin(BinOp::Add, i, one);
                                 bb.define("__fold_i", i2);
                                 Ok(())
                             },
@@ -9615,6 +9904,17 @@ fn emit_foreach(em: &Emitter, b: &mut FnBuilder, var: &str, coll: &Expr, body: &
         }
     }
     let mut list = emit_expr(em, b, coll)?;
+    // jamo: iterating a hosted JDK Set/Deque (host collection handle) marshals it into an
+    // internal list first so element iteration works on both interpreter and JVM target.
+    if em.host_jvm && !em.kotlin {
+        if let Expr::Var(v) = coll {
+            let cls = em.var_types.borrow().get(v).cloned().unwrap_or_default();
+            let simple = { let b0 = cls.rsplit('.').next().unwrap_or(&cls); b0.split('<').next().unwrap_or(b0).trim_end_matches("<>").to_string() };
+            if matches!(simple.as_str(), "Set" | "HashSet" | "LinkedHashSet" | "TreeSet" | "Deque" | "ArrayDeque") {
+                list = b.call_extern("ext/jvm/list-from-obj(J)J", &[list], Ty::Unit);
+            }
+        }
+    }
     if matches!(recv_kind_of(em, coll), RecvKind::Dict) {
         // Iterate a dict as a list of [key, value] pair lists. Use the dict's Keys/Values
         // property lowering so hosted .NET/JVM dictionaries go through the real host calls.
@@ -12312,14 +12612,14 @@ fn emit_dart_call(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Expr]) ->
         b.define("__lg_i", zero);
         b.define("__lg_out", out);
         b.while_loop(
-            |bb| { let i = bb.load("__lg_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+            |bb| { let i = bb.load("__lg_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
             |bb| {
                 let i = bb.load("__lg_i").map_err(|e| alloc::format!("{}", e))?;
                 let v = bb.call_ind(f, i);
                 let cur = bb.load("__lg_out").map_err(|e| alloc::format!("{}", e))?;
                 let nxt = bb.builtin(B::Append, &[cur, v], Ty::Unit);
                 bb.define("__lg_out", nxt);
-                let i2 = bb.bin(BO::Add, i, one);
+                let i2 = bb.bin(BinOp::Add, i, one);
                 bb.define("__lg_i", i2);
                 Ok(())
             },
@@ -12693,7 +12993,7 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
                     let one = b.const_i64(1);
                     b.define(&src, rv); b.define(&msn, ms); b.define(&fs, f); b.define(&bi, zero); b.define(&bo, out); b.define(&bl, zero);
                     b.while_loop(
-                        |bb| { let i = bb.load(&bi).map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| { let i = bb.load(&bi).map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
                         |bb| {
                             let i = bb.load(&bi).map_err(|e| alloc::format!("{}", e))?;
                             let m = bb.coll_op(CollOp::ListGet, &[bb.load(&msn)?, i]);
@@ -12710,7 +13010,7 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
                             let cur3 = bb.bin(BO::Add, cur2, repl_s);
                             bb.define(&bo, cur3);
                             bb.define(&bl, en);
-                            let i2 = bb.bin(BO::Add, i, one);
+                            let i2 = bb.bin(BinOp::Add, i, one);
                             bb.define(&bi, i2);
                             Ok(())
                         },
@@ -12819,7 +13119,7 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
                             let cur = bb.load(&res_c).map_err(|e| alloc::format!("{}", e))?;
                             let nv = bb.if_else_value(hit, |_| Ok(v), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
                             bb.define(&res_c, nv);
-                            let i2 = bb.bin(BO::Add, i, one);
+                            let i2 = bb.bin(BinOp::Add, i, one);
                             bb.define(&i_c, i2);
                             Ok(())
                         },
@@ -15919,6 +16219,20 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     return Ok(b.call_extern(&sym, &[], Ty::Unit));
                 }
                 if matches!(tyname, "ArrayList" | "LinkedList") {
+                    // `new ArrayList<>(collection)` copies the given collection; `new ArrayList<>(n)`
+                    // is empty; `new ArrayList<>()` is empty.
+                    if args.len() == 1 {
+                        let a0 = &args[0];
+                        let init_from_coll = matches!(a0, Expr::Call(n2, _) if matches!(n2.as_str(), "List.of" | "Arrays.asList" | "Collections.singletonList" | "Collections.emptyList")
+                            || n2.starts_with("__new_"))
+                            || matches!(a0, Expr::Method(r2, m2, _) if matches!(m2.as_str(), "of" | "asList" | "singletonList" | "emptyList") && matches!(&**r2, Expr::Var(v) if matches!(v.as_str(), "List" | "Arrays" | "Collections")))
+                            || matches!(a0, Expr::Var(v) if matches!(em.var_types.borrow().get(v).map(|c| c.rsplit('/').next().unwrap_or(c).to_string().trim_end_matches("<>").to_string()).as_deref(), Some("List" | "ArrayList" | "LinkedList" | "Set" | "Collection")) || recv_kind_of(em, a0) == RecvKind::List);
+                        if init_from_coll {
+                            let src = emit_expr(em, b, a0)?;
+                            let empty = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                            return Ok(b.coll_op(easy_lang_ir::CollOp::Concat, &[empty, src]));
+                        }
+                    }
                     return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[]));
                 }
                 // java.net URI/URL and java.sql Date/Time/Timestamp constructors.
@@ -16664,11 +16978,11 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let one = b.const_i64(1);
                 b.define("__rep_i", zero);
                 b.while_loop(
-                    |bb| { let i = bb.load("__rep_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                    |bb| { let i = bb.load("__rep_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
                     |bb| {
                         let i = bb.load("__rep_i").map_err(|e| alloc::format!("{}", e))?;
                         let _ = bb.call_ind(f, i);
-                        let i2 = bb.bin(BO::Add, i, one);
+                        let i2 = bb.bin(BinOp::Add, i, one);
                         bb.define("__rep_i", i2);
                         Ok(())
                     },
@@ -16718,8 +17032,22 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if matches!(target.as_str(), "Arrays.asList" | "java.util.Arrays.asList" | "List.of" | "java.util.List.of" | "Set.of" | "java.util.Set.of" | "Collections.singletonList" | "Collections.emptyList") {
                 return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &av));
             }
-            // Java `Map.of(k1, v1, k2, v2, ...)` / `Map.entry(k, v)` -> dict cell / pair list.
+            // Java `Map.of(k1, v1, k2, v2, ...)` -> a real JDK HashMap on hosted-JVM targets (so
+            // typed `Map.of(...)` receivers dispatch through the hosted Map methods), or an
+            // internal dict cell elsewhere.
             if (target == "Map.of" || target == "java.util.Map.of") && av.len() % 2 == 0 {
+                if em.host_jvm && !em.kotlin {
+                    let map = b.call_extern(&jvm_sym_new("java/util/HashMap", "()V"), &[], Ty::I64);
+                    let mut i = 0;
+                    while i + 1 < args.len() {
+                        let k = jvm_box_arg(em, b, &args[i], av[i]);
+                        let v = jvm_box_arg(em, b, &args[i + 1], av[i + 1]);
+                        let sym = jvm_sym_obj("java/util/HashMap", "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
+                        let _ = b.call_extern(&sym, &[map, k, v], Ty::I64);
+                        i += 2;
+                    }
+                    return Ok(map);
+                }
                 return Ok(b.coll_op(easy_lang_ir::CollOp::NewDict, &av));
             }
             if (target == "Map.entry" || target == "java.util.Map.entry") && av.len() == 2 {
@@ -18485,6 +18813,21 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 if let Some(v) = emit_host_jvm_method(em, b, RecvKind::Unknown, mname, rv, recv, &[], &[])? { return Ok(v); }
                 let host_list = b.call_extern("ext/jvm/stream-list(J)J", &[rv], Ty::I64);
                 return Ok(b.call_extern(&jvm_sym_iface("java/util/Collection", "stream", "()Ljava/util/stream/Stream;"), &[host_list], Ty::I64));
+            }
+            // Java `.iterator()`: any collection (internal list, List/Set/Deque host object, or
+            // `List.of(...)` result) yields a mutable 2-element iterator `[internalList, 0]`.
+            if em.host_jvm && !em.kotlin && mname == "iterator" && margs.is_empty() {
+                let rv = emit_expr(em, b, recv)?;
+                let cls = match &**recv {
+                    Expr::Var(v) => em.var_types.borrow().get(v).cloned().unwrap_or_else(|| recv_cls_of(em, recv).unwrap_or_default()),
+                    _ => recv_cls_of(em, recv).unwrap_or_default(),
+                };
+                let simple = { let c0 = cls.rsplit('.').next().unwrap_or(&cls); let c1 = c0.split('<').next().unwrap_or(c0); c1.trim_end_matches("<>").to_string() };
+                let inner = if matches!(simple.as_str(), "Set" | "HashSet" | "LinkedHashSet" | "TreeSet" | "Deque" | "ArrayDeque") {
+                    b.call_extern("ext/jvm/list-from-obj(J)J", &[rv], Ty::Unit)
+                } else { rv };
+                let z = b.const_i64(0);
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[inner, z]));
             }
             // User class receiver: resolve methods on the class chain FIRST (a user method may
             // legitimately share a name with a container builtin, e.g. `class X { int get() }`).
