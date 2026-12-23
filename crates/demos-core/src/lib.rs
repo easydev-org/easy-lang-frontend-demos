@@ -4423,7 +4423,12 @@ fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
                 for c in caps.iter() {
                     if let Some(cls) = vt.get(c) {
                         let simple = cls.rsplit('/').next().unwrap_or(cls);
-                        if is_lib_class(simple) || cls.contains('/') {
+                        // Kotlin runtime shim classes captured by a lifted lambda (e.g. an
+                        // `AtomicInteger` captured by `thread { n.incrementAndGet() }`) must keep
+                        // their class inside the lambda body so their ops lower correctly.
+                        let kt_shim = matches!(simple, "Atomic" | "Lazy" | "Thread" | "KtThread" | "ThreadLocal"
+                            | "KtStateFlow" | "KtSharedFlow" | "KtChannel" | "Deferred" | "CoroutineDispatcher" | "CoroutineName");
+                        if is_lib_class(simple) || cls.contains('/') || kt_shim {
                             captured.push(alloc::format!("{}:{}", c, cls));
                         }
                     }
@@ -10794,16 +10799,34 @@ static mut KT_STATE_VARS: Vec<String> = Vec::new();
 static mut KT_SHARED_VARS: Vec<String> = Vec::new();
 
 fn kotlin_rewrite_coro_stmts_flows(body: &mut Vec<Stmt>, suspend_names: &[String], st: &[String], sh: &[String]) {
+    let mut tv: Vec<String> = Vec::new();
+    collect_kt_thread_vars(body, &mut tv);
     unsafe {
         KT_STATE_VARS = st.to_vec();
         KT_SHARED_VARS = sh.to_vec();
+        KT_THREAD_VARS = tv;
     }
     kotlin_rewrite_coro_stmts(body, suspend_names);
     unsafe {
         KT_STATE_VARS.clear();
         KT_SHARED_VARS.clear();
+        KT_THREAD_VARS.clear();
     }
 }
+/// Kotlin `val t = thread { ... }` local variables: `.join()` / `.start()` / `.isAlive` on these
+/// are real host-thread operations, not coroutine Job operations.
+fn collect_kt_thread_vars(stmts: &[Stmt], out: &mut Vec<String>) {
+    for s in stmts {
+        match s {
+            Stmt::Let(n, _, Expr::Call(c, _)) if c == "thread" => { if !out.contains(n) { out.push(n.clone()); } }
+            Stmt::If(_, t, e) => { collect_kt_thread_vars(t, out); collect_kt_thread_vars(e, out); }
+            Stmt::While(_, b) | Stmt::Block(b) => collect_kt_thread_vars(b, out),
+            Stmt::Try(t, _, _, h, fin) => { collect_kt_thread_vars(t, out); collect_kt_thread_vars(h, out); collect_kt_thread_vars(fin, out); }
+            _ => {}
+        }
+    }
+}
+static mut KT_THREAD_VARS: Vec<String> = Vec::new();
 
 fn kotlin_rewrite_coro_stmts(body: &mut Vec<Stmt>, suspend_names: &[String]) {
     let mut ctr = 0usize;
@@ -11168,20 +11191,24 @@ fn kotlin_rewrite_coro_expr(e: &mut Expr, suspend_names: &[String], ctr: &mut us
         }
         Expr::Method(recv, mname, margs) if margs.is_empty() => {
             let m = mname.clone();
-            if m == "await" || m == "join" {
+            // `.join()` / `.start()` on a real OS thread handle (`[handle, alive]`) vs a
+            // coroutine Job box (`[state, value, ...]`): dispatch at runtime via helpers.
+            if m == "await" {
                 let r = (**recv).clone();
-                // join()/await() on a LAZY coroutine starts it first.
                 let started = Expr::Call(String::from("__coro_start_box"), alloc::vec![
                     Expr::Call(String::from("__kt_sched"), Vec::new()), r,
                 ]);
                 *e = Expr::Call(String::from("__await"), alloc::vec![started]);
                 return;
             }
+            if m == "join" {
+                let r = (**recv).clone();
+                *e = Expr::Call(String::from("__await"), alloc::vec![Expr::Call(String::from("__kt_join_box"), alloc::vec![r])]);
+                return;
+            }
             if m == "start" {
                 let r = (**recv).clone();
-                *e = Expr::Call(String::from("__coro_start_box"), alloc::vec![
-                    Expr::Call(String::from("__kt_sched"), Vec::new()), r,
-                ]);
+                *e = Expr::Call(String::from("__kt_start_box"), alloc::vec![r]);
                 return;
             }
             if m == "cancel" {
@@ -11194,6 +11221,11 @@ fn kotlin_rewrite_coro_expr(e: &mut Expr, suspend_names: &[String], ctr: &mut us
                 *e = Expr::Call(String::from("__await"), alloc::vec![Expr::Call(String::from("__kt_await_all_box"), alloc::vec![r])]);
                 return;
             }
+        }
+        Expr::Field(recv, fname) if fname == "isAlive" && matches!(&**recv, Expr::Var(vn) if unsafe { KT_THREAD_VARS.iter().any(|x| x == vn) }) => {
+            let r = (**recv).clone();
+            *e = Expr::Call(String::from("__kt_thread_alive_any"), alloc::vec![r]);
+            return;
         }
         Expr::Field(recv, fname) if fname == "isActive" => {
             let r = (**recv).clone();
@@ -13466,7 +13498,9 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 for c in caps {
                     if let Some(cls) = vt.get(c) {
                         let simple = cls.rsplit('/').next().unwrap_or(cls);
-                        if is_lib_class(simple) || cls.contains('/') {
+                        let kt_shim = matches!(simple, "Atomic" | "Lazy" | "Thread" | "KtThread" | "ThreadLocal"
+                            | "KtStateFlow" | "KtSharedFlow" | "KtChannel" | "Deferred" | "CoroutineDispatcher" | "CoroutineName");
+                        if is_lib_class(simple) || cls.contains('/') || kt_shim {
                             hints.push(alloc::format!("{}:{}", c, cls));
                         }
                     }
@@ -13503,8 +13537,15 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 match name.as_str() {
                     "Object" if args.is_empty() => return Ok(b.const_i64(0)),
                     "Thread.currentThread" if args.is_empty() => {
+                        // Inside a coroutine scheduler the logical dispatcher thread name wins;
+                        // outside one (plain functions, `thread { }` workers) report the real host
+                        // OS thread name (B::KtThreadName).
                         let sched = b.load("__sched").unwrap_or_else(|_| b.const_i64(0));
-                        let nm = b.call(helper_index(em, "__cur_thread"), &[sched], Ty::Str);
+                        let logical = b.call(helper_index(em, "__cur_thread"), &[sched], Ty::Str);
+                        let host = b.builtin(easy_lang_ir::B::KtThreadName, &[], Ty::Str);
+                        let z = b.const_i64(0);
+                        let has_sched = b.bin(BinOp::Ne, sched, z);
+                        let nm = b.if_else_value(has_sched, |_| Ok(logical), |_| Ok(host)).map_err(|e| alloc::format!("{}", e))?;
                         return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[nm]));
                     }
                     "CoroutineName" if args.len() == 1 => {
@@ -13546,26 +13587,49 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         return Ok(obj);
                     }
                     "thread" if !args.is_empty() => {
-                        // Kotlin `thread { body }` returns a joinable Thread; the body runs eagerly
-                        // in this cooperative single-VM model (real OS threads are out of scope).
-                        let is_fn = matches!(&args[0], Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_));
-                        let fv = emit_expr(em, b, &args[0])?;
-                        if is_fn { let _ = b.apply(fv, &[]); }
-                        let z = b.const_i64(0);
-                        return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[z]));
+                        // Kotlin `thread { body }` (and `thread(start = false, name = "w") { }`):
+                        // a real host OS thread over the shared identity heaps (B::KtThreadSpawn).
+                        // The returned handle is an internal cell `[handle, is_alive]`.
+                        let mut start = b.const_i64(1);
+                        let mut name = b.const_str("");
+                        let mut body: Option<Expr> = None;
+                        for a in args.iter() {
+                            if let Expr::Call(nm, na) = a {
+                                if nm == "__named" && na.len() == 2 {
+                                    if let Expr::Str(key) = &na[0] {
+                                        if key == "start" {
+                                            start = emit_expr(em, b, &na[1])?;
+                                        } else if key == "name" {
+                                            name = emit_expr(em, b, &na[1])?;
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                            if matches!(a, Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_)) {
+                                body = Some(a.clone());
+                            }
+                        }
+                        let Some(body) = body else { return Ok(b.const_i64(0)); };
+                        let fv = emit_expr(em, b, &body)?;
+                        let h = b.builtin(easy_lang_ir::B::KtThreadSpawn, &[fv, start, name], Ty::I64);
+                        let alive = b.builtin(easy_lang_ir::B::KtThreadIsAlive, &[h], Ty::Bool);
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[h, alive]));
                     }
                     "synchronized" if args.len() == 2 => {
-                        // `synchronized(lock) { body }`: exclusive in the single-VM model; run the
-                        // block and return its value (the block has no argument).
-                        let _ = emit_expr(em, b, &args[0])?;
+                        // `synchronized(lock) { body }`: real reentrant monitor (B::KtMonitorEnter /
+                        // KtMonitorExit) across OS threads; the block's value is returned.
+                        let lock = emit_expr(em, b, &args[0])?;
+                        let _ = b.builtin(easy_lang_ir::B::KtMonitorEnter, &[lock], Ty::I64);
                         let body_expr = match &args[1] {
                             Expr::Lambda(ps, body) if ps.len() == 1 && ps[0] == "it" => Expr::Lambda(Vec::new(), body.clone()),
                             other => other.clone(),
                         };
                         let is_fn = matches!(&body_expr, Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_));
                         let fv = emit_expr(em, b, &body_expr)?;
-                        if is_fn { return Ok(b.apply(fv, &[])); }
-                        return Ok(fv);
+                        let out = if is_fn { b.apply(fv, &[]) } else { fv };
+                        let _ = b.builtin(easy_lang_ir::B::KtMonitorExit, &[lock], Ty::I64);
+                        return Ok(out);
                     }
                     "runBlocking" if args.len() >= 1 => {
                         // A non-rewritten runBlocking (e.g. called outside a coroutine body).
@@ -14547,6 +14611,42 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 }
                 let _ = v;
                 return Ok(v);
+            }
+            // Runtime-dispatched `.join()` / `.start()` / `.isAlive` on a Kotlin value: a real
+            // OS thread handle is a 2-slot `[handle, alive]` list, while a coroutine Job/Deferred
+            // box is a 7-8 slot promise box. Dispatch on the length at runtime.
+            if (name == "__kt_join_box" || name == "__kt_start_box" || name == "__kt_thread_alive_any") && args.len() == 1 {
+                let rv = emit_expr(em, b, &args[0])?;
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[rv]);
+                let two = b.const_i64(2);
+                let is_thr = b.bin(BinOp::Eq, n, two);
+                let z0 = b.const_i64(0);
+                let h = b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, z0]);
+                if name == "__kt_join_box" {
+                    // Thread handle `[handle, alive]`: join the OS thread now, then return an
+                    // already-settled 3-slot promise box `[1, 0, []]` (so the surrounding `__await`
+                    // resumes immediately). Otherwise: a coroutine Job/Deferred box (start + await).
+                    return Ok(b.if_else_value(is_thr, |bb| {
+                        let _ = bb.builtin(easy_lang_ir::B::KtThreadJoin, &[h], Ty::I64);
+                        let one = bb.const_i64(1);
+                        let empty = bb.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                        Ok(bb.coll_op(easy_lang_ir::CollOp::NewList, &[one, z0, empty]))
+                    }, |bb| {
+                        let sched = bb.load("__sched").unwrap_or_else(|_| bb.const_i64(0));
+                        Ok(bb.call(helper_index(em, "__coro_start_box"), &[sched, rv], Ty::I64))
+                    }).map_err(|e| alloc::format!("{}", e))?);
+                }
+                if name == "__kt_start_box" {
+                    return Ok(b.if_else_value(is_thr, |bb| {
+                        let _ = bb.builtin(easy_lang_ir::B::KtThreadStart, &[h], Ty::I64);
+                        Ok(rv)
+                    }, |bb| {
+                        let sched = bb.load("__sched").unwrap_or_else(|_| bb.const_i64(0));
+                        Ok(bb.call(helper_index(em, "__coro_start_box"), &[sched, rv], Ty::I64))
+                    }).map_err(|e| alloc::format!("{}", e))?);
+                }
+                let alive = b.builtin(easy_lang_ir::B::KtThreadIsAlive, &[h], Ty::Bool);
+                return Ok(b.if_else_value(is_thr, |_| Ok(alive), |bb| Ok(bb.const_bool(false))).map_err(|e| alloc::format!("{}", e))?);
             }
             // `await e` — in the demo subset a Promise is its resolved value, so await is identity.
             if name == "__await" && args.len() == 1 {
@@ -16930,42 +17030,42 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             //      CoroutineDispatcher.close, CoroutineName.name ----------
             if em.kotlin {
                 if is_kotlin_atomic(em, recv) {
+                    // AtomicInteger/Long/Boolean/Reference: linearizable read-modify-write
+                    // (B::KtAtomicOp) so concurrent host OS threads observe consistent values.
                     let rv = emit_expr(em, b, recv)?;
-                    let zero = b.const_i64(0);
                     let one = b.const_i64(1);
-                    let cur = b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, zero]);
+                    let zero = b.const_i64(0);
+                    let atom = |b: &mut FnBuilder, op: i64, a: u32, c: u32| -> u32 {
+                        let opv = b.const_i64(op);
+                        b.builtin(easy_lang_ir::B::KtAtomicOp, &[rv, opv, a, c], Ty::I64)
+                    };
                     match mname.as_str() {
-                        "get" => return Ok(cur),
+                        "get" => return Ok(atom(b, 0, zero, zero)),
                         "set" if margs.len() == 1 => {
                             let v = emit_expr(em, b, &margs[0])?;
-                            let _ = b.coll_op(easy_lang_ir::CollOp::ListSet, &[rv, zero, v]);
+                            let _ = atom(b, 1, v, zero);
                             return Ok(b.const_i64(0));
                         }
-                        "incrementAndGet" => {
-                            let nv = b.bin(BinOp::Add, cur, one);
-                            let _ = b.coll_op(easy_lang_ir::CollOp::ListSet, &[rv, zero, nv]);
-                            return Ok(nv);
-                        }
-                        "decrementAndGet" => {
-                            let nv = b.bin(BinOp::Sub, cur, one);
-                            let _ = b.coll_op(easy_lang_ir::CollOp::ListSet, &[rv, zero, nv]);
-                            return Ok(nv);
-                        }
-                        "getAndIncrement" | "getAndAdd" | "addAndGet" => {
+                        "incrementAndGet" => return Ok(atom(b, 2, one, zero)),
+                        "decrementAndGet" => { let m1 = b.const_i64(-1); return Ok(atom(b, 2, m1, zero)); }
+                        "addAndGet" => {
                             let d = if margs.is_empty() { one } else { emit_expr(em, b, &margs[0])? };
-                            let nv = b.bin(BinOp::Add, cur, d);
-                            let _ = b.coll_op(easy_lang_ir::CollOp::ListSet, &[rv, zero, nv]);
-                            return Ok(if mname == "addAndGet" { nv } else { cur });
+                            return Ok(atom(b, 2, d, zero));
+                        }
+                        "getAndIncrement" => return Ok(atom(b, 3, one, zero)),
+                        "getAndAdd" => {
+                            let d = if margs.is_empty() { one } else { emit_expr(em, b, &margs[0])? };
+                            return Ok(atom(b, 3, d, zero));
+                        }
+                        "getAndSet" if margs.len() == 1 => {
+                            let v = emit_expr(em, b, &margs[0])?;
+                            return Ok(atom(b, 5, v, zero));
                         }
                         "compareAndSet" if margs.len() == 2 => {
                             let exp = emit_expr(em, b, &margs[0])?;
                             let upd = emit_expr(em, b, &margs[1])?;
-                            let ok = b.bin(BinOp::Eq, cur, exp);
-                            let res = b.if_else_value(ok, |bb| {
-                                let _ = bb.coll_op(easy_lang_ir::CollOp::ListSet, &[rv, zero, upd]);
-                                Ok(bb.const_bool(true))
-                            }, |bb| Ok(bb.const_bool(false))).map_err(|e| alloc::format!("{}", e))?;
-                            return Ok(res);
+                            let r = atom(b, 4, exp, upd);
+                            return Ok(b.bin(BinOp::Ne, r, zero));
                         }
                         "isAlive" => return Ok(b.const_bool(false)),
                         _ => {}
@@ -16991,6 +17091,15 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // `Thread.join()` / `CoroutineDispatcher.close()` / `CoroutineName.name`.
                 match mname.as_str() {
                     "join" if margs.is_empty() && matches!(&**recv, Expr::Var(v) if em.var_types.borrow().get(v).map(|c| c == "Thread").unwrap_or(false)) => {
+                        let rv = emit_expr(em, b, recv)?;
+                        let z0 = b.const_i64(0); let h = b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, z0]);
+                        let _ = b.builtin(easy_lang_ir::B::KtThreadJoin, &[h], Ty::I64);
+                        return Ok(b.const_i64(0));
+                    }
+                    "start" if margs.is_empty() && matches!(&**recv, Expr::Var(v) if em.var_types.borrow().get(v).map(|c| c == "Thread").unwrap_or(false)) => {
+                        let rv = emit_expr(em, b, recv)?;
+                        let z0 = b.const_i64(0); let h = b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, z0]);
+                        let _ = b.builtin(easy_lang_ir::B::KtThreadStart, &[h], Ty::I64);
                         return Ok(b.const_i64(0));
                     }
                     "close" if margs.is_empty() => {
@@ -18415,6 +18524,17 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 if fname == "value" && is_kotlin_lazy(em, a) {
                     let rv = emit_expr(em, b, a)?;
                     return Ok(b.call(helper_index(em, "__kt_lazy_get"), &[rv], Ty::I64));
+                }
+                // `thread { }.isAlive`: live flag of the real OS thread.
+                if fname == "isAlive" {
+                    if let Expr::Var(v) = &**a {
+                        if em.var_types.borrow().get(v).map(|c| c == "Thread").unwrap_or(false) {
+                            let tv = emit_expr(em, b, a)?;
+                            let one = b.const_i64(1);
+                            let z0 = b.const_i64(0); let h = b.coll_op(easy_lang_ir::CollOp::ListGet, &[tv, z0]);
+                            return Ok(b.builtin(easy_lang_ir::B::KtThreadIsAlive, &[h], Ty::Bool));
+                        }
+                    }
                 }
                 // `Thread.currentThread().name` (current thread object is `[name]`).
                 if fname == "name" {

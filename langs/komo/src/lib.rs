@@ -7,8 +7,11 @@
 //! on cancellation. Dispatcher/coroutine-context parity: `Dispatchers.Default`/`IO`/`Unconfined`,
 //! `newSingleThreadContext`, `withContext`, `CoroutineName` + `coroutineContext[CoroutineName]`
 //! inheritance, `CoroutineStart.LAZY` (`isActive`/`start()`/`join()`/`await()`), atomics
-//! (`AtomicInteger`/`AtomicBoolean`/`AtomicReference`), `synchronized`, `thread { }.join()`,
-//! `lazy { }.value`, `Thread.currentThread().name`, and `async` × `awaitAll()`.\n//! `java.*` interop on the JVM target (real JDK calls, mirrored by the interpreter): `java.time`\n//! (`LocalDate`/`Duration`/`DateTimeFormatter`), `String.format`/`valueOf`/`join`/`repeat`, `Math`,\n//! `Character`, `Integer`/`Long`, `java.util` (`Objects`/`HashMap`/`ArrayList`/`Collections`),\n//! `java.nio.file.Paths`/`Files`, and `StringBuilder`.
+//! (`AtomicInteger`/`AtomicBoolean`/`AtomicReference`), `synchronized`, `thread { }.join()`
+//! (real host OS threads sharing the identity heaps: captured mutable locals, atomics as
+//! linearizable read-modify-write ops, reentrant `synchronized` monitors, `start = false` /
+//! `start()` / `name = "w"` / `isAlive`, `Thread.sleep` and `Thread.currentThread().name`),
+//! `lazy { }.value`, and `async` × `awaitAll()`.\n//! `java.*` interop on the JVM target (real JDK calls, mirrored by the interpreter): `java.time`\n//! (`LocalDate`/`Duration`/`DateTimeFormatter`), `String.format`/`valueOf`/`join`/`repeat`, `Math`,\n//! `Character`, `Integer`/`Long`, `java.util` (`Objects`/`HashMap`/`ArrayList`/`Collections`),\n//! `java.nio.file.Paths`/`Files`, and `StringBuilder`.
 //! Advanced Flow surface: flow operators (`take`/`drop`/`first`/`last`/`single`/`fold`/`reduce`/
 //! `onEach`/`onStart`/`onCompletion`/`distinctUntilChanged`/`takeWhile`/`dropWhile`/`flatMapConcat`/
 //! `zip`/`chunked`/`scan`/`collectIndexed`/`count`), `emptyFlow`, `asFlow`, `MutableStateFlow`
