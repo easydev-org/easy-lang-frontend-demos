@@ -27,7 +27,7 @@
 //!     declarations (`export module`/`module`/`import`/`export { ... }`/`export namespace`);
 //!     pointer/reference semantics (`&x`, `*p`, `int& r = x`, `new`/`delete`, pointer arithmetic,
 //!     `->`, pointer/reference parameters) and constexpr evaluation of local arrays/pointer writes;
-//!     concept conjunction/disjunction, leading/trailing `requires` clauses and constraint subsumption;\n//!     heap structs (`new T()`), linked native structures (`Node* next`), `new int[n]`/`new T[n]`,\n//!     pointer arithmetic (`p + k`, `*(q - 1)`, writes through `*q`; pointer reassignment `q = q + k` / `q++` loops and effective-address pointer comparisons; pointer returns from constexpr functions) in both runtime and `constexpr`\n//!     evaluation (`static_assert`), `constexpr` constructors and C++11 brace initialization (`new P{3, 4}`, `P p{3, 4}`), user-defined numeric literals (`operator""_k` suffix literals such as `5_k`) and overloaded operators (free-function and member `operator+`/`operator==`/`operator<<`, chained and constexpr), and `consteval` constant contexts; single-TU
+//!     concept conjunction/disjunction, leading/trailing `requires` clauses and constraint subsumption;\n//!     heap structs (`new T()`), linked native structures (`Node* next`), `new int[n]`/`new T[n]`,\n//!     pointer arithmetic (`p + k`, `*(q - 1)`, writes through `*q`; pointer reassignment `q = q + k` / `q++` loops and effective-address pointer comparisons; pointer returns from constexpr functions) in both runtime and `constexpr`\n//!     evaluation (`static_assert`), `constexpr` constructors and C++11 brace initialization (`new P{3, 4}`, `P p{3, 4}`), user-defined numeric and string literal operators (`operator""_k` such as `5_k`; `operator""_len(const char*, size_t)` such as `"hello"_len` at runtime and in `constexpr`/`static_assert`), overloaded operators (free-function and member `operator+`/`operator==`/`operator<<`, chained and constexpr) and operator function templates (`template<typename T> T operator+(T, T)`, implicit instantiation per operand struct and explicit specialization `operator+<V>`), fold concepts over parameter packs (`concept AllNum = (Num<T> && ...)` / `template<AllNum... T>`), and `consteval` constant contexts; single-TU
 //!     separate-compilation constructs: function/template prototypes merged with definitions,
 //!     `export module`/`export` declarations, out-of-line member definitions (`int Box::get()`),
 //!     header-unit `import "..."` lines, and ambiguous unrelated-constraint rejection; multi-file
@@ -778,9 +778,21 @@ fn apply_operator_overloads(ast: &mut Ast) {
     use alloc::collections::{BTreeMap, BTreeSet};
     // (symbol, arity) -> free function name
     let mut free_ops: BTreeMap<(String, usize), String> = BTreeMap::new();
+    // Concrete specializations (`operator+__V`) and generic operator function templates
+    // (`template<typename T> T operator+(T a, T b)` -> instantiations per operand type).
+    let mut free_op_specs: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut free_op_templates: BTreeMap<(String, usize), Func> = BTreeMap::new();
     for f in ast.funcs.iter() {
         if let Some(sym) = f.name.strip_prefix("operator") {
-            if !sym.is_empty() && !sym.starts_with('"') { free_ops.insert((sym.to_string(), f.params.len()), f.name.clone()); }
+            if !sym.is_empty() && !sym.starts_with('"') {
+                if let Some((base_sym, targ)) = sym.split_once("__") {
+                    free_op_specs.insert((base_sym.to_string(), targ.to_string()), f.name.clone());
+                } else if !f.tparams.is_empty() {
+                    free_op_templates.insert((sym.to_string(), f.params.len()), f.clone());
+                } else {
+                    free_ops.insert((sym.to_string(), f.params.len()), f.name.clone());
+                }
+            }
         }
     }
     let mut member_ops: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -791,7 +803,7 @@ fn apply_operator_overloads(ast: &mut Ast) {
             }
         }
     }
-    if free_ops.is_empty() && member_ops.is_empty() { return; }
+    if free_ops.is_empty() && member_ops.is_empty() && free_op_specs.is_empty() && free_op_templates.is_empty() { return; }
     // Operator function -> struct return type (from a `Return(__new_T(..))` in the body or a
     // declared `method:` type), for chained operator expressions like `(a + b) * 4`.
     let mut op_ret: BTreeMap<String, String> = BTreeMap::new();
@@ -849,19 +861,52 @@ fn apply_operator_overloads(ast: &mut Ast) {
         }
     }
     fn rw_expr(e: &mut Expr, vars: &BTreeMap<String, String>, free_ops: &BTreeMap<(String, usize), String>,
-               member_ops: &BTreeMap<String, BTreeSet<String>>, op_ret: &BTreeMap<String, String>) {
+               member_ops: &BTreeMap<String, BTreeSet<String>>, op_ret: &mut BTreeMap<String, String>,
+               free_op_specs: &mut BTreeMap<(String, String), String>, free_op_templates: &BTreeMap<(String, usize), Func>,
+               struct_names: &BTreeSet<String>, global_insts: &mut Vec<Func>) {
         match e {
             Expr::Bin(op, a, b) => {
-                rw_expr(a, vars, free_ops, member_ops, op_ret);
-                rw_expr(b, vars, free_ops, member_ops, op_ret);
+                rw_expr(a, vars, free_ops, member_ops, op_ret, free_op_specs, free_op_templates, struct_names, global_insts);
+                rw_expr(b, vars, free_ops, member_ops, op_ret, free_op_specs, free_op_templates, struct_names, global_insts);
                 if let Some(sym) = cimo_op_symbol(*op) {
                     let lt = expr_ty(a, vars, op_ret);
                     // A member operator's right operand is the partner struct (same type as the
                     // receiver); a mixed free operator (`V * int`) still resolves by left type.
                     let has_member = lt.as_ref().map(|t| member_ops.get(t).map(|s| s.contains(sym)).unwrap_or(false)).unwrap_or(false);
-                    let free_arities = [(2usize, free_ops.get(&(sym.to_string(), 2))), (3, None)];
-                    let _ = free_arities;
                     let free = free_ops.get(&(sym.to_string(), 2)).cloned();
+                    let spec = lt.as_ref().and_then(|t| free_op_specs.get(&(sym.to_string(), t.clone())).cloned());
+                    let tmpl = free_op_templates.get(&(sym.to_string(), 2)).cloned();
+                    if spec.is_some() {
+                        let aa = (**a).clone();
+                        let bb = (**b).clone();
+                        *e = Expr::Call(spec.unwrap(), alloc::vec![aa, bb]);
+                        return;
+                    }
+                    if let (Some(t), Some(tmpl)) = (lt.clone(), tmpl) {
+                        if struct_names.contains(&t) {
+                            // Instantiate the operator function template for the operand type `t`
+                            // (C++ implicit instantiation of an operator template).
+                            let mangled = alloc::format!("operator{}__{}", sym, t);
+                            if let Some(existing) = free_op_specs.get(&(sym.to_string(), t.clone())).cloned() {
+                                let aa = (**a).clone();
+                                let bb = (**b).clone();
+                                *e = Expr::Call(existing, alloc::vec![aa, bb]);
+                                return;
+                            }
+                            let inst = instantiate_op_template(&tmpl, &t, &mangled);
+                            free_op_specs.insert((sym.to_string(), t.clone()), mangled.clone());
+                            // Register the instantiated operator's return type so chained expressions
+                            // like `(a + b) + b` resolve on the second operator application.
+                            if let Some(rt) = ret_struct(&inst.body).filter(|rt| struct_names.contains(rt)) {
+                                op_ret.insert(mangled.clone(), rt);
+                            }
+                            global_insts.push(inst);
+                            let aa = (**a).clone();
+                            let bb = (**b).clone();
+                            *e = Expr::Call(mangled, alloc::vec![aa, bb]);
+                            return;
+                        }
+                    }
                     if has_member || (free.is_some() && lt.is_some()) {
                         let aa = (**a).clone();
                         let bb = (**b).clone();
@@ -870,49 +915,104 @@ fn apply_operator_overloads(ast: &mut Ast) {
                     }
                 }
             }
-            Expr::Neg(a) | Expr::Not(a) => rw_expr(a, vars, free_ops, member_ops, op_ret),
-            Expr::Call(_, a) => for x in a { rw_expr(x, vars, free_ops, member_ops, op_ret); },
-            Expr::Method(r, _, a) => { rw_expr(r, vars, free_ops, member_ops, op_ret); for x in a { rw_expr(x, vars, free_ops, member_ops, op_ret); } }
-            Expr::Index(a, b) => { rw_expr(a, vars, free_ops, member_ops, op_ret); rw_expr(b, vars, free_ops, member_ops, op_ret); }
-            Expr::Field(a, _) => rw_expr(a, vars, free_ops, member_ops, op_ret),
-            Expr::List(xs) => for x in xs { rw_expr(x, vars, free_ops, member_ops, op_ret); },
-            Expr::Record(fs) => for (_, x) in fs { rw_expr(x, vars, free_ops, member_ops, op_ret); },
-            Expr::Dict(kv) => for (k, v) in kv { rw_expr(k, vars, free_ops, member_ops, op_ret); rw_expr(v, vars, free_ops, member_ops, op_ret); },
-            Expr::Lambda(_, b) => rw_stmts(b, vars, free_ops, member_ops, op_ret),
-            Expr::NamedLambda(_, _, b) => rw_stmts(b, vars, free_ops, member_ops, op_ret),
+            Expr::Neg(a) | Expr::Not(a) => rw_expr(a, vars, free_ops, member_ops, op_ret, free_op_specs, free_op_templates, struct_names, global_insts),
+            Expr::Call(_, a) => for x in a { rw_expr(x, vars, free_ops, member_ops, op_ret, free_op_specs, free_op_templates, struct_names, global_insts); },
+            Expr::Method(r, _, a) => { rw_expr(r, vars, free_ops, member_ops, op_ret, free_op_specs, free_op_templates, struct_names, global_insts); for x in a { rw_expr(x, vars, free_ops, member_ops, op_ret, free_op_specs, free_op_templates, struct_names, global_insts); } }
+            Expr::Index(a, b) => { rw_expr(a, vars, free_ops, member_ops, op_ret, free_op_specs, free_op_templates, struct_names, global_insts); rw_expr(b, vars, free_ops, member_ops, op_ret, free_op_specs, free_op_templates, struct_names, global_insts); }
+            Expr::Field(a, _) => rw_expr(a, vars, free_ops, member_ops, op_ret, free_op_specs, free_op_templates, struct_names, global_insts),
+            Expr::List(xs) => for x in xs { rw_expr(x, vars, free_ops, member_ops, op_ret, free_op_specs, free_op_templates, struct_names, global_insts); },
+            Expr::Record(fs) => for (_, x) in fs { rw_expr(x, vars, free_ops, member_ops, op_ret, free_op_specs, free_op_templates, struct_names, global_insts); },
+            Expr::Dict(kv) => for (k, v) in kv { rw_expr(k, vars, free_ops, member_ops, op_ret, free_op_specs, free_op_templates, struct_names, global_insts); rw_expr(v, vars, free_ops, member_ops, op_ret, free_op_specs, free_op_templates, struct_names, global_insts); },
+            Expr::Lambda(_, b) => rw_stmts(b, vars, free_ops, member_ops, op_ret, free_op_specs, free_op_templates, struct_names, global_insts),
+            Expr::NamedLambda(_, _, b) => rw_stmts(b, vars, free_ops, member_ops, op_ret, free_op_specs, free_op_templates, struct_names, global_insts),
             _ => {}
         }
     }
     fn rw_stmts(body: &mut [Stmt], vars: &BTreeMap<String, String>, free_ops: &BTreeMap<(String, usize), String>,
-                member_ops: &BTreeMap<String, BTreeSet<String>>, op_ret: &BTreeMap<String, String>) {
+                member_ops: &BTreeMap<String, BTreeSet<String>>, op_ret: &mut BTreeMap<String, String>,
+                free_op_specs: &mut BTreeMap<(String, String), String>, free_op_templates: &BTreeMap<(String, usize), Func>,
+                struct_names: &BTreeSet<String>, global_insts: &mut Vec<Func>) {
         let mut vars = vars.clone();
         for st in body {
             match st {
                 Stmt::Let(n, _, e) => {
-                    rw_expr(e, &vars, free_ops, member_ops, op_ret);
+                    rw_expr(e, &vars, free_ops, member_ops, op_ret, free_op_specs, free_op_templates, struct_names, global_insts);
                     if let Some(t) = expr_ty(e, &vars, op_ret) { vars.insert(n.clone(), t); }
                 }
-                Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => rw_expr(e, &vars, free_ops, member_ops, op_ret),
-                Stmt::IndexAssign(a, i, v) => { rw_expr(a, &vars, free_ops, member_ops, op_ret); rw_expr(i, &vars, free_ops, member_ops, op_ret); rw_expr(v, &vars, free_ops, member_ops, op_ret); }
-                Stmt::FieldAssign(a, _, v) => { rw_expr(a, &vars, free_ops, member_ops, op_ret); rw_expr(v, &vars, free_ops, member_ops, op_ret); }
+                Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => rw_expr(e, &vars, free_ops, member_ops, op_ret, free_op_specs, free_op_templates, struct_names, global_insts),
+                Stmt::IndexAssign(a, i, v) => { rw_expr(a, &vars, free_ops, member_ops, op_ret, free_op_specs, free_op_templates, struct_names, global_insts); rw_expr(i, &vars, free_ops, member_ops, op_ret, free_op_specs, free_op_templates, struct_names, global_insts); rw_expr(v, &vars, free_ops, member_ops, op_ret, free_op_specs, free_op_templates, struct_names, global_insts); }
+                Stmt::FieldAssign(a, _, v) => { rw_expr(a, &vars, free_ops, member_ops, op_ret, free_op_specs, free_op_templates, struct_names, global_insts); rw_expr(v, &vars, free_ops, member_ops, op_ret, free_op_specs, free_op_templates, struct_names, global_insts); }
                 Stmt::If(c, t, e) => {
-                    rw_expr(c, &vars, free_ops, member_ops, op_ret);
-                    rw_stmts(t, &vars, free_ops, member_ops, op_ret);
-                    rw_stmts(e, &vars, free_ops, member_ops, op_ret);
+                    rw_expr(c, &vars, free_ops, member_ops, op_ret, free_op_specs, free_op_templates, struct_names, global_insts);
+                    rw_stmts(t, &vars, free_ops, member_ops, op_ret, free_op_specs, free_op_templates, struct_names, global_insts);
+                    rw_stmts(e, &vars, free_ops, member_ops, op_ret, free_op_specs, free_op_templates, struct_names, global_insts);
                 }
-                Stmt::While(c, b) | Stmt::ForEach(_, c, b) => { rw_expr(c, &vars, free_ops, member_ops, op_ret); rw_stmts(b, &vars, free_ops, member_ops, op_ret); }
-                Stmt::Block(b) => rw_stmts(b, &vars, free_ops, member_ops, op_ret),
-                Stmt::Try(t, _, _, h, fin) => { rw_stmts(t, &vars, free_ops, member_ops, op_ret); rw_stmts(h, &vars, free_ops, member_ops, op_ret); rw_stmts(fin, &vars, free_ops, member_ops, op_ret); }
-                Stmt::Labeled(_, inner) => rw_stmts(core::slice::from_mut(&mut **inner), &vars, free_ops, member_ops, op_ret),
+                Stmt::While(c, b) | Stmt::ForEach(_, c, b) => { rw_expr(c, &vars, free_ops, member_ops, op_ret, free_op_specs, free_op_templates, struct_names, global_insts); rw_stmts(b, &vars, free_ops, member_ops, op_ret, free_op_specs, free_op_templates, struct_names, global_insts); }
+                Stmt::Block(b) => rw_stmts(b, &vars, free_ops, member_ops, op_ret, free_op_specs, free_op_templates, struct_names, global_insts),
+                Stmt::Try(t, _, _, h, fin) => { rw_stmts(t, &vars, free_ops, member_ops, op_ret, free_op_specs, free_op_templates, struct_names, global_insts); rw_stmts(h, &vars, free_ops, member_ops, op_ret, free_op_specs, free_op_templates, struct_names, global_insts); rw_stmts(fin, &vars, free_ops, member_ops, op_ret, free_op_specs, free_op_templates, struct_names, global_insts); }
+                Stmt::Labeled(_, inner) => rw_stmts(core::slice::from_mut(&mut **inner), &vars, free_ops, member_ops, op_ret, free_op_specs, free_op_templates, struct_names, global_insts),
                 _ => {}
             }
         }
     }
     let empty = BTreeMap::new();
-    for f in ast.funcs.iter_mut() { rw_stmts(&mut f.body, &empty, &free_ops, &member_ops, &op_ret); }
+    let mut global_insts: Vec<Func> = Vec::new();
+    for f in ast.funcs.iter_mut() { rw_stmts(&mut f.body, &empty, &free_ops, &member_ops, &mut op_ret, &mut free_op_specs, &free_op_templates, &struct_names, &mut global_insts); }
     for sd in ast.structs.iter_mut() {
-        for m in sd.methods.iter_mut() { rw_stmts(&mut m.body, &empty, &free_ops, &member_ops, &op_ret); }
+        for m in sd.methods.iter_mut() { rw_stmts(&mut m.body, &empty, &free_ops, &member_ops, &mut op_ret, &mut free_op_specs, &free_op_templates, &struct_names, &mut global_insts); }
     }
+    for inst in global_insts { ast.funcs.push(inst); }
+}
+
+/// Instantiate a type-only operator function template (`template<typename T> T operator+(T a, T b)`)
+/// for the concrete operand type `t`: substitute the template type parameter in `__new_T` /
+/// `__heap_new_T` construction nodes so demos-core's monomorphization emits concrete code.
+fn instantiate_op_template(tmpl: &Func, t: &str, mangled: &str) -> Func {
+    let mut f = tmpl.clone();
+    f.name = String::from(mangled);
+    f.tparams.clear();
+    let tps: Vec<String> = tmpl.tparams.clone();
+    fn sub_e(e: &mut Expr, tps: &[String], t: &str) {
+        match e {
+            Expr::Call(n, a) => {
+                if let Some(rest) = n.strip_prefix("__new_").or_else(|| n.strip_prefix("__heap_new_")) {
+                    if tps.iter().any(|tp| tp == rest) {
+                        let prefix = if n.starts_with("__heap_new_") { "__heap_new_" } else { "__new_" };
+                        *n = alloc::format!("{}{}", prefix, t);
+                    }
+                } else if n == "__ptr_type" || n == "__sizeof" {
+                    if let Some(Expr::Str(s)) = a.first_mut() {
+                        if tps.iter().any(|tp| tp == s) { *s = String::from(t); }
+                    }
+                }
+                for x in a { sub_e(x, tps, t); }
+            }
+            Expr::Method(r, _, a) => { sub_e(r, tps, t); for x in a { sub_e(x, tps, t); } }
+            Expr::Bin(_, a, b) => { sub_e(a, tps, t); sub_e(b, tps, t); }
+            Expr::Neg(a) | Expr::Not(a) => sub_e(a, tps, t),
+            Expr::Index(a, b) => { sub_e(a, tps, t); sub_e(b, tps, t); }
+            Expr::Field(a, _) => sub_e(a, tps, t),
+            Expr::List(xs) => for x in xs { sub_e(x, tps, t); },
+            Expr::Record(fs) => for (_, v) in fs { sub_e(v, tps, t); },
+            Expr::Dict(kv) => for (k, v) in kv { sub_e(k, tps, t); sub_e(v, tps, t); },
+            _ => {}
+        }
+    }
+    fn sub_s(st: &mut Stmt, tps: &[String], t: &str) {
+        match st {
+            Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => sub_e(e, tps, t),
+            Stmt::IndexAssign(a, i, v) => { sub_e(a, tps, t); sub_e(i, tps, t); sub_e(v, tps, t); }
+            Stmt::FieldAssign(a, _, v) => { sub_e(a, tps, t); sub_e(v, tps, t); }
+            Stmt::If(c, th, el) => { sub_e(c, tps, t); for x in th { sub_s(x, tps, t); } for x in el { sub_s(x, tps, t); } }
+            Stmt::While(c, b) | Stmt::ForEach(_, c, b) => { sub_e(c, tps, t); for x in b { sub_s(x, tps, t); } }
+            Stmt::Block(b) => for x in b { sub_s(x, tps, t); },
+            Stmt::Try(tr, _, _, h, fin) => { for x in tr { sub_s(x, tps, t); } for x in h { sub_s(x, tps, t); } for x in fin { sub_s(x, tps, t); } }
+            Stmt::Labeled(_, inner) => sub_s(inner, tps, t),
+            _ => {}
+        }
+    }
+    for st in f.body.iter_mut() { sub_s(st, &tps, t); }
+    f
 }
 
 // ---------------- C/C++ pointer / reference lowering ----------------
@@ -1803,6 +1903,20 @@ fn tokenize(src: &str) -> Result<Vec<Tk>, String> {
                 i += 1;
             }
             i += 1;
+            // C++ user-defined string literal suffix: `"hello"_len` -> `__udls__len("hello")`.
+            // The suffix token is followed by `( <str> )` from the tokenizer. Skip when this is
+            // the `""` of an `operator""_x` declaration/name (preceded by the `operator` keyword).
+            let after_operator = matches!(out.last(), Some(Tk::Id(w)) if w == "operator");
+            if !after_operator && i < b.len() && b[i] == b'_' {
+                let ts = i;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
+                let suffix = core::str::from_utf8(&b[ts..i]).map_err(|_| "utf8")?.to_string();
+                out.push(Tk::Id(alloc::format!("__udls_{}", suffix)));
+                out.push(Tk::Op("("));
+                out.push(Tk::Str(st));
+                out.push(Tk::Op(")"));
+                continue;
+            }
             out.push(Tk::Str(st));
             continue;
         }
@@ -2598,6 +2712,68 @@ impl<'a> CE<'a> {
             Tk::Num(n) => Some(n),
             Tk::Id(w) if w == "true" => Some(1),
             Tk::Id(w) if w == "false" => Some(0),
+            Tk::Id(w) if w.starts_with("__udls_") || w == "operator" => {
+                // `"hello"_len` (tokenized as `__udls__len("hello")`) and explicit
+                // `operator""_len("hello", 5)` calls in a constant context.
+                let (fname, udl_text) = if w == "operator" {
+                    let _s = match self.bump() { Tk::Str(x) => x, _ => return None };
+                    let suf = match self.bump() { Tk::Id(x) => x, _ => return None };
+                    (alloc::format!("operator\"\"{}{}", if suf.starts_with('_') { "" } else { "_" }, suf), true)
+                } else {
+                    let suf = w.strip_prefix("__udls_").unwrap_or("").to_string();
+                    (alloc::format!("operator\"\"{}{}", if suf.starts_with('_') { "" } else { "_" }, suf), true)
+                };
+                if !self.at_op("(") { return None; }
+                self.i += 1;
+                let mut vals: Vec<i64> = Vec::new();
+                let mut heap_block: Vec<i64> = Vec::new();
+                if !self.at_op(")") {
+                    loop {
+                        if udl_text && self.peek().clone() == Tk::Str(String::new()) {
+                            // empty string literal
+                            self.i += 1;
+                            let bytes: Vec<i64> = alloc::vec![0];
+                            let addr = env.alloc_block(bytes.len());
+                            env.heap.borrow_mut().insert(addr, bytes);
+                            heap_block = env.heap.borrow().get(&addr).cloned().unwrap_or_default();
+                            vals.push(addr);
+                        } else if let Tk::Str(st) = self.peek().clone() {
+                            // string literal argument of a literal operator: pointer to bytes.
+                            self.i += 1;
+                            if self.at_op(",") {
+                                // explicit `operator""_x("lit", n)` form: materialize bytes too.
+                                let bytes: Vec<i64> = st.bytes().map(|x| x as i64).chain(core::iter::once(0)).collect();
+                                let addr = env.alloc_block(bytes.len());
+                                env.heap.borrow_mut().insert(addr, bytes);
+                                heap_block = env.heap.borrow().get(&addr).cloned().unwrap_or_default();
+                                vals.push(addr);
+                            } else {
+                                // suffix literal `"lit"_x`: pass pointer + length.
+                                let bytes: Vec<i64> = st.bytes().map(|x| x as i64).chain(core::iter::once(0)).collect();
+                                let addr = env.alloc_block(bytes.len());
+                                env.heap.borrow_mut().insert(addr, bytes);
+                                heap_block = env.heap.borrow().get(&addr).cloned().unwrap_or_default();
+                                vals.push(addr);
+                                vals.push(st.len() as i64);
+                            }
+                        } else {
+                            vals.push(self.expr(env, depth + 1)?);
+                        }
+                        if self.at_op(",") { self.i += 1; } else { break; }
+                    }
+                }
+                self.eat(")")?;
+                if !heap_block.is_empty() {
+                    self.p.const_heap_pool.borrow_mut().insert(vals.first().copied().unwrap_or(0), heap_block);
+                }
+                let prev_arena = self.p.const_arena.borrow_mut().replace(ConstArena {
+                    heap: env.heap.clone(), objs: env.objs.clone(),
+                    ptr_vals: env.ptr_vals.clone(), ptr_names: env.ptr_names.clone(),
+                });
+                let r = self.p.eval_named_func_const(&fname, &vals, depth + 1);
+                *self.p.const_arena.borrow_mut() = prev_arena;
+                return r;
+            }
             Tk::Id(w) => {
                 if self.at_op("(") {
                     self.i += 1;
@@ -3488,7 +3664,12 @@ impl P {
             return self.parse_meta_func_body(params, is_spec, meta_base || concept_body);
         }
         let ret = self.ty()?;
-        let name = self.ident()?;
+        let mut name = self.ident()?;
+        // Overloaded / literal operator function templates: `template<typename T> T operator+(...)`,
+        // `template<typename T> U operator""_x(...)`.
+        if name == "operator" {
+            name = self.parse_operator_suffix()?;
+        }
         // Explicit specialization argument list after the name: `name<int>` (full) or
         // `name<T, int>` / `name<T*, int>` (partial).
         let mut spec_args: Vec<String> = Vec::new();
@@ -5111,6 +5292,16 @@ impl P {
                 self.eat_op(")")?;
                 return Ok(Expr::Call(alloc::format!("operator\"\"{}", suffix), alloc::vec![arg]));
             }
+            Tk::Id(name) if name.starts_with("__udls_") => {
+                // C++ user-defined string literal `"hello"_len` -> `operator""_len("hello", 5)`
+                // (literal operator taking `(const char*, size_t)`).
+                let suffix = name.strip_prefix("__udls_").unwrap_or("").to_string();
+                self.eat_op("(")?;
+                let arg = self.expr()?;
+                self.eat_op(")")?;
+                let len = if let Expr::Str(st) = &arg { st.len() as i64 } else { 0 };
+                return Ok(Expr::Call(alloc::format!("operator\"\"{}", suffix), alloc::vec![arg, Expr::Int(len)]));
+            }
             Tk::Id(name) => {
                 // Value class-template static member `Fact<5>::value` / `Box<7>::size`.
                 if self.at_op("<") {
@@ -6030,6 +6221,58 @@ impl P {
                 return self.constraint_eval(&toks[1..toks.len() - 1], env, depth + 1);
             }
         }
+        // C++17 fold over a concept/constraint pack: `(P && ...)` / `(P || ...)`.
+        if toks.len() >= 3 {
+            let tail = &toks[toks.len() - 2..];
+            if matches!(tail[0], Tk::Op("&&") | Tk::Op("||")) && matches!(tail[1], Tk::Op("...")) {
+                let pat = &toks[..toks.len() - 2];
+                let is_and = matches!(tail[0], Tk::Op("&&"));
+                let mut atoms: Vec<String> = Vec::new();
+                let pack_names: Vec<String> = env.type_packs.keys().cloned().collect();
+                if pack_names.is_empty() {
+                    // Fold over a single concept parameter (e.g. `AllNum<int>` where AllNum's body
+                    // is `(Num<T> && ...)`): the fold expands to one evaluation of the pattern.
+                    return match self.constraint_eval(pat, env, depth + 1) {
+                        Some(a) => { for x in a { if !atoms.contains(&x) { atoms.push(x); } } Some(atoms) }
+                        None => None,
+                    };
+                }
+                if !pack_names.is_empty() {
+                    // Expand over the Cartesian product of the bound packs (typically one pack).
+                    let mut combos: Vec<BTreeMap<String, String>> = alloc::vec![BTreeMap::new()];
+                    for pn in &pack_names {
+                        let ts = env.type_packs.get(pn).cloned().unwrap_or_default();
+                        let mut next = Vec::new();
+                        for c in &combos {
+                            for t in &ts {
+                                let mut c2 = c.clone();
+                                c2.insert(pn.clone(), t.clone());
+                                next.push(c2);
+                            }
+                        }
+                        combos = next;
+                    }
+                    let mut any_ok = false;
+                    let mut all_ok = true;
+                    let mut combined: Vec<String> = Vec::new();
+                    for c in &combos {
+                        let mut env2 = env.clone();
+                        for (k, v) in c { env2.types.insert(k.clone(), v.clone()); }
+                        match self.constraint_eval(pat, &env2, depth + 1) {
+                            Some(a) => { any_ok = true; for x in a { if !combined.contains(&x) { combined.push(x); } } }
+                            None => { all_ok = false; }
+                        }
+                    }
+                    if is_and {
+                        if all_ok { for x in combined { if !atoms.contains(&x) { atoms.push(x); } } return Some(atoms); }
+                        return None;
+                    } else if any_ok {
+                        return Some(combined);
+                    }
+                    return None;
+                }
+            }
+        }
         // top-level logical OR
         let ors = Self::split_logical(&toks, "||");
         if ors.len() > 1 {
@@ -6134,11 +6377,20 @@ impl P {
     /// `requires(...) { ... }` expressions, and logical combinations / references to other
     /// concepts (`concept B = A<T> && sizeof(T) == 4;`).
     fn concept_atoms(&mut self, cname: &str, ty: &str, depth: usize) -> Option<Vec<String>> {
+        self.concept_atoms_pack(cname, &[ty.to_string()], depth)
+    }
+
+    /// Evaluate a concept against a pack of types (for `C... Ts` constrained packs and fold
+    /// concept bodies like `template<typename... T> concept AllNum = (Num<T> && ...);`).
+    fn concept_atoms_pack(&mut self, cname: &str, tys: &[String], depth: usize) -> Option<Vec<String>> {
         if depth > 64 { return None; }
         let def = self.concepts.get(cname).cloned()?;
         let mut env = MetaEnv::new();
         if let Some(tp) = def.params.iter().find(|p| p.kind == TPKind::Type) {
-            env.types.insert(tp.name.clone(), ty.to_string());
+            env.types.insert(tp.name.clone(), tys.first().cloned().unwrap_or_default());
+            if tp.pack {
+                env.type_packs.insert(tp.name.clone(), tys.to_vec());
+            }
         }
         // Every concept-id contributes its own named atom plus the atoms of its body (for
         // subsumption: `B = A<T> && expr` subsumes `A`).
@@ -6678,7 +6930,10 @@ impl P {
             Expr::Call(n, args) => {
                 // User-defined literal suffix (`5_k` tokenized as `__udl__k(5)`): dispatch to the
                 // `operator""_k` function.
-                let n = if let Some(suffix) = n.strip_prefix("__udl_") {
+                let is_str_udl = n.starts_with("__udls_");
+                let n = if let Some(suffix) = n.strip_prefix("__udls_") {
+                    alloc::format!("operator\"\"{}{}", if suffix.starts_with('_') { "" } else { "_" }, suffix)
+                } else if let Some(suffix) = n.strip_prefix("__udl_") {
                     alloc::format!("operator\"\"{}{}", if suffix.starts_with('_') { "" } else { "_" }, suffix)
                 } else { n.clone() };
                 let n = &n;
@@ -6688,7 +6943,36 @@ impl P {
                 // synthetic const-heap address (copy-in / copy-out around the call) so the callee
                 // can index through its pointer parameter.
                 let mut arr_args: Vec<(usize, String, i64)> = Vec::new();
-                for a in args {
+                // String literal arguments to a constexpr function whose parameter is a pointer
+                // (`const char*`): place the bytes in the const heap and pass the base address so
+                // pointer indexing (`s[n-1]`, `s[0]`) works during constant evaluation.
+                let str_ptr_params: Vec<bool> = self.const_funcs.get(n).map(|f| {
+                    let pk = self.func_ptr_kinds.get(n).cloned().unwrap_or_default();
+                    f.params.iter().map(|(pn, _)| pk.get(pn).copied().unwrap_or(0) > 0).collect()
+                }).unwrap_or_default();
+                let mut str_skipped: Vec<bool> = alloc::vec![false; args.len()];
+                for (ai, a) in args.iter().enumerate() {
+                    if let Expr::Str(st) = a {
+                        if str_ptr_params.get(ai).copied().unwrap_or(false) {
+                            let bytes: Vec<i64> = st.bytes().map(|x| x as i64).chain(core::iter::once(0)).collect();
+                            let addr = env.alloc_block(bytes.len());
+                            env.heap.borrow_mut().insert(addr, bytes);
+                            self.const_heap_pool.borrow_mut().insert(addr, env.heap.borrow().get(&addr).cloned().unwrap_or_default());
+                            str_skipped[ai] = true;
+                            vals.push(addr);
+                        }
+                    }
+                }
+                for (ai, a) in args.iter().enumerate() {
+                    if str_skipped[ai] {
+                        // Suffix string literal `"lit"_s` passes `(const char*, size_t)`; the
+                        // tokenizer emits only the literal, so append its byte length here.
+                        if is_str_udl && args.len() == 1 {
+                            if let Expr::Str(st) = a { vals.push(st.len() as i64); }
+                        }
+                        continue;
+                    }
+                    let _ = ai;
                     if let Expr::Var(v) = a {
                         // `a` is a local array in `env.arrays` but the callee expects a pointer:
                         // when the expression is NOT a known array parameter (not in vals), pass a
@@ -7219,15 +7503,10 @@ impl P {
             for tp in &mf.params {
                 if let Some(cn) = &tp.concept {
                     let sat_atoms: Option<Vec<String>> = if tp.pack {
+                        // A constrained pack `template<C... Ts>`: evaluate the concept against
+                        // the whole pack (so fold concepts like `(Num<T> && ...)` expand).
                         let ts = env.type_packs.get(&tp.name).cloned().unwrap_or_default();
-                        let mut all: Option<Vec<String>> = Some(Vec::new());
-                        for t in ts {
-                            match self.concept_atoms(cn, &t, depth + 1) {
-                                Some(a) => { if let Some(acc) = all.as_mut() { for x in a { if !acc.contains(&x) { acc.push(x); } } } }
-                                None => { all = None; break; }
-                            }
-                        }
-                        all
+                        self.concept_atoms_pack(cn, &ts, depth + 1)
                     } else if let Some(t) = env.types.get(&tp.name) {
                         self.concept_atoms(cn, t.as_str(), depth + 1)
                     } else { None };
@@ -7825,6 +8104,19 @@ impl P {
                         }
                     }
                 }
+                if n.starts_with("__udls_") {
+                    let suffix = n.strip_prefix("__udls_").unwrap_or("").to_string();
+                    let mut av = Vec::new();
+                    for a in args { av.push(rw(self, a)?); }
+                    // The string-literal argument is passed by pointer in C++; the demo runtime
+                    // passes the string value. Append the literal's length for the `size_t` param.
+                    if av.len() == 1 {
+                        let len = if let Expr::Str(st) = &av[0] { st.len() as i64 } else { 0 };
+                        av.push(Expr::Int(len));
+                    }
+                    let call = alloc::format!("operator\"\"{}{}", if suffix.starts_with('_') { "" } else { "_" }, suffix);
+                    return Some(Expr::Call(call, av));
+                }
                 if let Some(suffix) = n.strip_prefix("__udl_") {
                     let call = alloc::format!("operator\"\"{}{}", if suffix.starts_with('_') { "" } else { "_" }, suffix);
                     let mut av = Vec::new();
@@ -8160,6 +8452,24 @@ mod tests {
         }
     }
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
