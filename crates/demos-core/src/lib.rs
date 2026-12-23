@@ -487,6 +487,9 @@ struct Emitter {
     /// Kotlin lifted-lambda parameter -> captured-variable class (from the enclosing scope's
     /// tracked types), so host-object calls inside lifted lambdas dispatch correctly.
     kt_captured_types: core::cell::RefCell<BTreeMap<String, Vec<String>>>,
+    /// Semantic-analysis type hints per function (`semantic::emit_type_hints`), consumed by the
+    /// emitter to type `var` locals, generic results and loop/lambda variables.
+    sem_hints: BTreeMap<String, Vec<(String, String)>>,
     /// Nested struct field types (struct -> field -> class name), for `o.inner.member`.
     struct_field_classes: BTreeMap<String, BTreeMap<String, String>>,
     /// Kotlin: whether a coroutine scheduler is present (for Thread.currentThread/coroutineContext).
@@ -615,6 +618,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         jamo_lambda_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         jamo_closure_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         kt_captured_types: core::cell::RefCell::new(BTreeMap::new()),
+        sem_hints: BTreeMap::new(),
         struct_field_classes: ast.struct_field_classes.clone(),
         kotlin_sched_used: core::cell::Cell::new(false),
         kotlin_atomic_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
@@ -641,6 +645,11 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         templates: BTreeMap::new(),
         partial_specs: BTreeMap::new(),
     };
+    // Wire the frontend semantic analysis into lowering: `var` locals, generic method results and
+    // lambda/loop parameters get their classes from `semantic::Analysis` (jamo/Java).
+    if em.host_jvm && !em.kotlin && !em.dart {
+        em.sem_hints = crate::semantic::emit_type_hints(ast);
+    }
     // Register structs with BASE FIELDS FLATTENED IN (single inheritance), so a subclass object
     // stores its superclass's fields too. Base-before-derived order keeps offsets/field names sane.
     let by_name: BTreeMap<String, StructDecl> =
@@ -2276,6 +2285,17 @@ fn lift_lambdas_in_expr(e: &mut Expr, lifted: &mut Vec<Func>, counter: &mut usiz
         Expr::TryWith(b, arms) => { lift_lambdas_in_expr(b, lifted, counter, changed, scope); for (_, _, h) in arms { lift_lambdas_in_expr(h, lifted, counter, changed, scope); } }
         _ => {}
     }
+    // Unbound JDK instance method reference (`String::length` parsed as `FnRef("String__length")`):
+    // rewrite into a one-argument lambda invoking the method on its parameter.
+    if let Expr::FnRef(name) = e {
+        if let Some((cls, m)) = name.rsplit_once("__") {
+            if matches!(cls, "String" | "Integer" | "Long" | "Double" | "Object" | "Character") && !m.is_empty() {
+                let c = cls.to_string();
+                let mm = m.to_string();
+                *e = Expr::Lambda(alloc::vec![String::from("it")], alloc::vec![Stmt::Return(Expr::Call(String::from("__jvm_mref"), alloc::vec![Expr::Str(c), Expr::Str(mm), Expr::Var(String::from("it"))]))]);
+            }
+        }
+    }
     // Then, if this node itself is a lambda, lift it.
     if let Expr::LambdaCases(clauses) = e {
         // Multi-clause lambda: lift to `__lambda_N(__arg)` whose body matches __arg against each
@@ -3483,7 +3503,7 @@ fn emit_user_method(
             // Dynamic dispatch: when the receiver's static class doesn't resolve to a concrete
             // implementation, select the runtime implementation by the object's `__class` tag.
             let rt = ret_ty_of(em, fi);
-            if em.host_jvm && args.len() == av.len() {
+            if em.host_jvm {
                 return emit_dynamic_method(em, b, owner, target, rv, av, args, rt).map(Some);
             }
             let av2: Vec<u32> = {
@@ -4490,6 +4510,23 @@ fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
         }
     }
     if em.host_jvm {
+        // Declared JDK types the emitter dispatches on (`Optional<T>`, `Map.Entry<K,V>`,
+        // `List<...>`, `Thread`, ...): record the simple class name from the declared type text.
+        if !em.var_types.borrow().contains_key(var) {
+            if let Some(t) = em.var_type_names.get(var) {
+                let base = t.split('<').next().unwrap_or(t);
+                let simple = base.rsplit('.').next().unwrap_or(base).trim_end_matches("[]");
+                if matches!(simple, "Optional" | "OptionalInt" | "OptionalLong" | "Entry" | "MapEntry"
+                    | "StringBuilder" | "StringBuffer" | "Thread" | "ThreadLocal" | "Future" | "ExecutorService"
+                    | "AtomicInteger" | "AtomicLong" | "AtomicBoolean" | "AtomicReference" | "CountDownLatch"
+                    | "ConcurrentHashMap" | "CopyOnWriteArrayList" | "CopyOnWriteArraySet" | "ConcurrentLinkedQueue"
+                    | "LinkedBlockingQueue" | "ArrayBlockingQueue" | "ConcurrentLinkedDeque" | "ReentrantLock" | "Semaphore"
+                    | "Stream" | "IntStream" | "HashSet" | "LinkedHashSet" | "TreeSet" | "ArrayDeque" | "Deque") {
+                    let cls = if simple == "Entry" { "MapEntry" } else { simple };
+                    em.var_types.borrow_mut().insert(var.to_string(), String::from(cls));
+                }
+            }
+        }
         // Hosted JDBC objects: track the declared type (or the result type of a JDBC call).
         if let Some(t) = em.var_type_names.get(var).and_then(|t| jamo_jdbc_simple(t)) {
             em.var_types.borrow_mut().insert(var.to_string(), String::from(t));
@@ -4743,6 +4780,7 @@ fn expr_is_str(em: &Emitter, e: &Expr) -> bool {
         Expr::Str(_) => true,
         Expr::Var(n) => matches!(em.var_kinds.borrow().get(n), Some(RecvKind::Str)) || matches!(em.var_types.borrow().get(n).map(|s| s.as_str()), Some("String")),
         Expr::Bin(_, a, b) => expr_is_str(em, a) || expr_is_str(em, b),
+        Expr::Method(r, m, _) if m == "getKey" && matches!(&**r, Expr::Var(v) if em.var_types.borrow().get(v).map(|c| c == "MapEntry").unwrap_or(false)) => true,
         Expr::Method(_, m, _) => matches!(m.as_str(), "toString" | "ToString" | "toUpperCase" | "toLowerCase" | "ToUpper" | "ToLower" | "trim" | "Trim" | "substring" | "Substring" | "replace" | "Replace" | "replaceAll" | "charAt" | "format" | "Format" | "join" | "joinToString" | "repeat" | "concat" | "padStart" | "padEnd" | "removePrefix" | "removeSuffix"),
         Expr::Index(a, _) => {
             // indexing a string, or a list whose elements are strings (e.g. `"a,b".Split(',')[0]`).
@@ -4777,6 +4815,9 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             if let Some(cls) = em.var_types.borrow().get(n) {
                 let c = cls.rsplit('.').next().unwrap_or(cls.as_str()).trim_end_matches("<>");
                 match c {
+                    "String" => return RecvKind::Str,
+                    "MapEntry" => return RecvKind::Dict,
+                    "Optional" => return RecvKind::Unknown,
                     "StringBuilder" | "StringBuffer" => return RecvKind::StrBuilder,
                     "HashMap" | "TreeMap" | "LinkedHashMap" | "Map" | "Dict" | "Dictionary" => return RecvKind::Dict,
                     "ArrayList" | "LinkedList" | "List" | "Vector" | "Queue" | "HashSet" | "Set" | "LinkedHashSet" | "TreeSet" | "ArrayDeque" | "Deque" => return RecvKind::List,
@@ -6935,6 +6976,12 @@ fn emit_host_jvm_method(
         Expr::Method(r, m, _) if matches!(m.as_str(), "findFirst" | "findAny" | "max" | "min") && jamo_stream_class_of(em, r).is_some() => {
             Some(String::from(if jamo_stream_class_of(em, r) == Some("IntStream") { "OptionalInt" } else { "Optional" }))
         }
+        // Chained Optional operations (`o.filter(...).isPresent()`, `o.map(...).get()`).
+        Expr::Method(r, m, _) if matches!(m.as_str(), "filter" | "map" | "flatMap" | "or" | "orElseGet" | "orElseThrow") => {
+            if jamo_stream_optional_expr(em, r) || matches!(r.as_ref(), Expr::Call(n, _) if matches!(n.as_str(), "Optional.of" | "Optional.ofNullable" | "Optional.empty")) {
+                Some(String::from("Optional"))
+            } else { None }
+        }
         Expr::Call(n, _) => {
             if let Some(cls) = n.strip_prefix("__new_") { Some(cls.to_string()) }
             else if let Some(c) = jamo_time_factory_class(n) { Some(String::from(c)) }
@@ -7013,6 +7060,13 @@ fn emit_host_jvm_method(
         if let Some(v) = jamo_time_method(em, b, tc, name, recv, av, margs)? { return Ok(Some(v)); }
     }
     let rc = recv_class.as_deref().map(|c| c.rsplit('.').next().unwrap_or(c).trim_end_matches("<>")).unwrap_or("");
+    if rc == "MapEntry" {
+        match name {
+            "getKey" => { let z = b.const_i64(0); let v = b.coll_op(easy_lang_ir::CollOp::ListGet, &[recv, z]); return Ok(Some(b.as_str(v))); }
+            "getValue" => { let o = b.const_i64(1); return Ok(Some(b.coll_op(easy_lang_ir::CollOp::ListGet, &[recv, o]))); }
+            _ => {}
+        }
+    }
     if matches!(rc, "HashSet" | "LinkedHashSet" | "TreeSet") {
         let owner = match rc { "LinkedHashSet" => "java/util/LinkedHashSet", "TreeSet" => "java/util/TreeSet", _ => "java/util/HashSet" };
         match name {
@@ -7071,6 +7125,21 @@ fn emit_host_jvm_method(
     }
     if rc == "Optional" {
         match name {
+            "map" if av.len() == 1 => {
+                let f = b.call_extern("ext/jvm/stream-adapter(J)J", &[av[0]], Ty::I64);
+                let r = b.call_extern(&jvm_sym_obj("java/util/Optional", "map", "(Ljava/util/function/Function;)Ljava/util/Optional;"), &[recv, f], Ty::I64);
+                return Ok(Some(r));
+            }
+            "filter" if av.len() == 1 => {
+                let f = b.call_extern("ext/jvm/stream-adapter(J)J", &[av[0]], Ty::I64);
+                let r = b.call_extern(&jvm_sym_obj("java/util/Optional", "filter", "(Ljava/util/function/Predicate;)Ljava/util/Optional;"), &[recv, f], Ty::I64);
+                return Ok(Some(r));
+            }
+            "ifPresent" if av.len() == 1 => {
+                let f = b.call_extern("ext/jvm/stream-adapter(J)J", &[av[0]], Ty::I64);
+                let _ = b.call_extern(&jvm_sym_obj("java/util/Optional", "ifPresent", "(Ljava/util/function/Consumer;)V"), &[recv, f], Ty::Unit);
+                return Ok(Some(b.const_i64(0)));
+            }
             "isPresent" => return Ok(Some(b.call_extern(&jvm_sym_obj("java/util/Optional", "isPresent", "()Z"), &[recv], Ty::Bool))),
             "isEmpty" => return Ok(Some(b.call_extern(&jvm_sym_obj("java/util/Optional", "isEmpty", "()Z"), &[recv], Ty::Bool))),
             "get" => { let raw = b.call_extern(&jvm_sym_obj("java/util/Optional", "get", "()Ljava/lang/Object;"), &[recv], Ty::I64); return Ok(Some(b.call_extern("ext/jvm/unbox(J)J", &[raw], Ty::I64))); }
@@ -7165,6 +7234,43 @@ fn emit_host_jvm_method(
                     let sym = jvm_sym_obj(owner, "keySet", "()Ljava/util/Set;");
                     let raw = b.call_extern(&sym, &[recv], Ty::Unit);
                     return Ok(Some(b.call_extern("ext/jvm/list-from-obj(J)J", &[raw], Ty::Unit)));
+                }
+                "entrySet" => {
+                    // Build an internal list of [key, value] pair lists from keySet()/values().
+                    let ksym = jvm_sym_obj(owner, "keySet", "()Ljava/util/Set;");
+                    let kraw = b.call_extern(&ksym, &[recv], Ty::Unit);
+                    let keys = b.call_extern("ext/jvm/list-from-obj(J)J", &[kraw], Ty::Unit);
+                    let vsym = jvm_sym_obj(owner, "values", "()Ljava/util/Collection;");
+                    let vraw = b.call_extern(&vsym, &[recv], Ty::Unit);
+                    let vals = b.call_extern("ext/jvm/list-from-obj(J)J", &[vraw], Ty::Unit);
+                    let n = b.coll_op(easy_lang_ir::CollOp::Len, &[keys]);
+                    let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let kn = alloc::format!("__es_k_{}", b.block_count());
+                    let vn = alloc::format!("__es_v_{}", b.block_count());
+                    let on = alloc::format!("__es_o_{}", b.block_count());
+                    b.define(&kn, keys);
+                    b.define(&vn, vals);
+                    b.define(&on, out);
+                    b.define("__es_i", zero);
+                    let (knc, vnc, onc) = (kn.clone(), vn.clone(), on.clone());
+                    b.while_loop(
+                        |bb| { let i = bb.load("__es_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__es_i").map_err(|e| alloc::format!("{}", e))?;
+                            let kv = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[bb.load(&knc)?, i]);
+                            let vv = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[bb.load(&vnc)?, i]);
+                            let pair = bb.coll_op(easy_lang_ir::CollOp::NewList, &[kv, vv]);
+                            let cur = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                            let nxt = bb.builtin(easy_lang_ir::B::Append, &[cur, pair], Ty::Unit);
+                            bb.define(&onc, nxt);
+                            let i2 = bb.bin(BinOp::Add, i, one);
+                            bb.define("__es_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
                 }
                 "values" => {
                     let sym = jvm_sym_obj(owner, "values", "()Ljava/util/Collection;");
@@ -8051,8 +8157,9 @@ fn emit_builtin_method(
 
 /// Intercept instance method calls `recv.m(args)` / implicit `m(args)` -> `Owner__m(recv, args)`.
 fn emit_method_call(em: &Emitter, b: &mut FnBuilder, target: &str, av: &mut Vec<u32>, args: &[Expr]) -> Result<u32, String> {
-    // An implicit call `m()` inside a method body means `this.m()` — inject the receiver.
-    let implicit_this = args.is_empty();
+    // An implicit call `m()` inside a method body means `this.m()` — inject the receiver
+    // (unless the caller already supplied it as `av[0]`).
+    let implicit_this = args.is_empty() && av.is_empty();
     if implicit_this {
         let tv = b.load("this").map_err(|e| alloc::format!("{}", e))?;
         av.insert(0, tv);
@@ -8077,6 +8184,19 @@ fn emit_method_call(em: &Emitter, b: &mut FnBuilder, target: &str, av: &mut Vec<
                 let is_abstract = em.abstract_methods.contains(target)
                     && em.structs.get(&owner).map(|sd| sd.methods.iter().any(|m| m.name == *target && m.body.is_empty())).unwrap_or(false);
                 if is_abstract && !av.is_empty() {
+                    // Functional-interface value held directly in the receiver (lambda / anonymous
+                    // class): call the closure value directly.
+                    let recv_is_closure = match &recv_expr {
+                        Expr::Var(v) => em.jamo_closure_vars.borrow().contains(v),
+                        Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_) => true,
+                        _ => false,
+                    };
+                    if recv_is_closure {
+                        let fargs: Vec<u32> = av[1..].to_vec();
+                        if fargs.len() == 1 { return Ok(b.call_ind(av[0], fargs[0])); }
+                        if fargs.len() == 2 { return Ok(b.call_ind2(av[0], fargs[0], fargs[1])); }
+                        return Ok(b.apply(av[0], &fargs));
+                    }
                     let concrete = receiver_class_of(em, &recv_expr)
                         .and_then(|cls| resolve_method_owner(em, &cls, target))
                         .filter(|o| *o != owner);
@@ -8087,6 +8207,13 @@ fn emit_method_call(em: &Emitter, b: &mut FnBuilder, target: &str, av: &mut Vec<
                             let av2 = pack_varargs(em, b, cfi, av.clone());
                             return Ok(b.call(cfi, &av2, rt));
                         }
+                    }
+                    // Not a concrete static match: runtime dispatch on the receiver's `__class`
+                    // tag (e.g. abstract method called from a base-class method body).
+                    if em.host_jvm && !av.is_empty() {
+                        let rt = ret_ty_of(em, fi);
+                        let rest_args: &[Expr] = if args.len() > 1 { &args[1..] } else { &[] };
+                        return emit_dynamic_method(em, b, &owner, target, av[0], &av[1..], rest_args, rt);
                     }
                     let fargs: Vec<u32> = av[1..].to_vec();
                     if fargs.len() == 1 { return Ok(b.call_ind(av[0], fargs[0])); }
@@ -8303,6 +8430,13 @@ fn emit_func(em: &Emitter, f: &Func) -> Result<easy_lang_ir::Func, String> {
         for h in hints {
             if let Some((pn, cls)) = h.split_once(':') {
                 em.var_types.borrow_mut().insert(pn.to_string(), cls.to_string());
+            }
+        }
+    }
+    if let Some(hints) = em.sem_hints.get(&f.name).cloned() {
+        for (n, c) in hints {
+            if !matches!(c.as_str(), "int" | "long" | "boolean" | "double" | "float" | "char") {
+                em.var_types.borrow_mut().entry(n).or_insert(c);
             }
         }
     }
@@ -8527,7 +8661,18 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
                     return Ok(());
                 }
             }
-            let mut v = emit_expr(em, b, e)?;
+            // Non-numeric arrays (`String[] a = new String[n]`): the bounded `ArrOp` path stores
+            // i64 slots only; build a generic list of typed elements (`__arr_new`) instead.
+            let e_for_emit: Expr = if em.host_jvm {
+                let declared = em.var_type_names.get(n).cloned().unwrap_or_default();
+                let non_numeric = declared.ends_with("[]") && !matches!(declared.as_str(), "int[]" | "long[]" | "short[]" | "byte[]" | "char[]" | "boolean[]" | "double[]" | "float[]");
+                if non_numeric {
+                    if let Expr::Call(fname, cargs) = e {
+                        if fname == "__zeros" && cargs.len() == 1 { Expr::Call(String::from("__arr_new"), cargs.clone()) } else { e.clone() }
+                    } else { e.clone() }
+                } else { e.clone() }
+            } else { e.clone() };
+            let mut v = emit_expr(em, b, &e_for_emit)?;
             track_mirror_var(em, n, e);
             // 32-bit `int`: type the register as I32 so backends do 32-bit arithmetic directly
             // (no separate TruncI32); the width is carried by the register type.
@@ -8868,7 +9013,11 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
                 &tags,
                 has_catch,
                 |bb, exc| {
-                    if let Some(n) = &cvar { bb.define(n, exc); }
+                    if let Some(n) = &cvar {
+                        bb.define(n, exc);
+                        let msg = bb.obj_get(exc, "__msg");
+                        bb.define(&alloc::format!("{}__msg", n), msg);
+                    }
                     emit_block(em, bb, &hb).map_err(SsaError::Msg)
                 },
                 |bb| emit_block(em, bb, &fb).map_err(SsaError::Msg),
@@ -9107,6 +9256,22 @@ fn emit_foreach(em: &Emitter, b: &mut FnBuilder, var: &str, coll: &Expr, body: &
     if em.dart {
         if matches!(coll, Expr::Method(_, m, _) if m == "allMatches" || m == "firstMatch") {
             em.dart_obj_vars.borrow_mut().insert(var.to_string(), String::from("RegExpMatch"));
+        }
+    }
+    // Java `Map.Entry<K,V>` / `Optional<T>` loop variables: record the element class so
+    // `e.getKey()` / `e.getValue()` dispatch to the hosted JDK helpers.
+    if em.host_jvm {
+        if let Some(t) = em.var_type_names.get(var).cloned() {
+            let base = t.split('<').next().unwrap_or(&t);
+            let simple = base.rsplit('.').next().unwrap_or(base);
+            if simple == "Entry" || simple == "MapEntry" {
+                em.var_types.borrow_mut().insert(var.to_string(), String::from("MapEntry"));
+            }
+        } else if let Expr::Method(r, m, _) = coll {
+            // `for (var e : m.entrySet())`: the loop variable is a `Map.Entry` pair.
+            if m == "entrySet" && matches!(recv_kind_of(em, r), RecvKind::Dict) {
+                em.var_types.borrow_mut().insert(var.to_string(), String::from("MapEntry"));
+            }
         }
     }
     let mut list = emit_expr(em, b, coll)?;
@@ -14337,6 +14502,29 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 b.call_extern(&jvm_sym_obj("java/lang/ThreadLocal", "set", "(Ljava/lang/Object;)V"), &[tl, v], Ty::Unit);
                 return Ok(b.const_i64(0));
             }
+            // Unbound JDK method reference invocation `(it) -> it.<m>()` (from `Cls::m`).
+            if name == "__jvm_mref" && args.len() == 3 {
+                if let (Expr::Str(cls), Expr::Str(m)) = (&args[0], &args[1]) {
+                    let rv = emit_expr(em, b, &args[2])?;
+                    let (owner, desc) = match (cls.as_str(), m.as_str()) {
+                        ("String", "length") => ("java/lang/String", "()I"),
+                        ("String", "toUpperCase") => ("java/lang/String", "()Ljava/lang/String;"),
+                        ("String", "toLowerCase") => ("java/lang/String", "()Ljava/lang/String;"),
+                        ("String", "trim") => ("java/lang/String", "()Ljava/lang/String;"),
+                        ("String", "toString") => ("java/lang/String", "()Ljava/lang/String;"),
+                        ("Object", "toString") => ("java/lang/Object", "()Ljava/lang/String;"),
+                        _ => ("java/lang/Object", "toString()Ljava/lang/String;"),
+                    };
+                    let d = if desc.contains('(') && !desc.starts_with("()") { desc } else { desc };
+                    let _ = d;
+                    let (own2, desc2) = if owner == "java/lang/Object" && m != "toString" { ("java/lang/Object", "()Ljava/lang/String;") } else { (owner, desc) };
+                    let _ = own2;
+                    if desc2 == "()I" {
+                        return Ok(b.call_extern(&jvm_sym_obj(owner, m, desc2), &[rv], Ty::I64));
+                    }
+                    return Ok(b.call_extern(&jvm_sym_obj(owner, m, desc2), &[rv], Ty::Str));
+                }
+            }
             // `__cast(ty, e)` — Java cast `(int) x`: numeric truncation/float conversion.
             if name == "__cast" && args.len() == 2 {
                 let target = match &args[0] { Expr::Str(t) => t.clone(), _ => String::new() };
@@ -15481,10 +15669,18 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     }
                     return Ok(obj);
                 }
-                // A standard exception (`new IllegalArgumentException()`) or another known
-                // standard class: construct a fieldless object tagged with its class name, so
+                // A standard exception (`new IllegalArgumentException("msg")`) or another known
+                // standard class: construct an object tagged with its class name, so
                 // `throw new X()` carries tag "X" and `catch (Base b)` matches via the hierarchy.
+                // A string message argument is stored in `__msg` for `getMessage()`.
                 if is_std_class(tyname) {
+                    let msg_expr = args.iter().find(|a| matches!(a, Expr::Str(_))).cloned();
+                    if let Some(m) = msg_expr {
+                        let mv = emit_expr(em, b, &m)?;
+                        let obj = b.new_obj(&["__msg"]);
+                        b.obj_set(obj, "__msg", mv);
+                        return Ok(obj);
+                    }
                     return Ok(b.new_obj(&[]));
                 }
                 return Err(alloc::format!("demo: unknown type `{}`", tyname));
@@ -16029,8 +16225,15 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 if let Expr::Var(v) = &args[0] { b.define(v, sorted); }
                 return Ok(sorted);
             }
-            // Java `Arrays.asList(...)` / `List.of(...)` -> list of the arguments.
-            if (target == "Arrays.asList" || target == "List.of" || target == "java.util.Arrays.asList") {
+            // Java `Arrays.asList(...)` / `List.of(...)` / `Set.of(...)` -> list of the arguments.
+            if matches!(target.as_str(), "Arrays.asList" | "java.util.Arrays.asList" | "List.of" | "java.util.List.of" | "Set.of" | "java.util.Set.of" | "Collections.singletonList" | "Collections.emptyList") {
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &av));
+            }
+            // Java `Map.of(k1, v1, k2, v2, ...)` / `Map.entry(k, v)` -> dict cell / pair list.
+            if (target == "Map.of" || target == "java.util.Map.of") && av.len() % 2 == 0 {
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewDict, &av));
+            }
+            if (target == "Map.entry" || target == "java.util.Map.entry") && av.len() == 2 {
                 return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &av));
             }
             // Java `String.join(sep, a, b, ...)` / C# `String.Join(sep, ...)`.
@@ -16348,6 +16551,22 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // `s.split(sep)`.
             if target == "split" && av.len() == 2 {
                 return Ok(b.builtin(easy_lang_ir::B::Split, &[av[0], av[1]], Ty::Unit));
+            }
+            // Java enum constant referenced by simple name inside the enum class (`RED`) or as
+            // `Color.RED` (call target `Color.RED`): its ordinal.
+            if em.host_jvm && !em.enums.is_empty() {
+                if let Some((ename, consts)) = em.enums.iter().find(|(_, c)| c.iter().any(|x| x == &target)) {
+                    let _ = ename;
+                    let k = consts.iter().position(|x| x == &target).unwrap_or(0);
+                    return Ok(b.const_i64(k as i64));
+                }
+                if let Some((ename, cname)) = target.rsplit_once('.') {
+                    if let Some((_, consts)) = em.enums.iter().find(|(n, _)| n == ename) {
+                        if let Some(k) = consts.iter().position(|x| x == cname) {
+                            return Ok(b.const_i64(k as i64));
+                        }
+                    }
+                }
             }
             // A call to a standard class name (`ValueError()`, `RuntimeException("x")`) is a
             // construction: a fieldless object tagged with that class (tag drives catch matching).
@@ -16683,6 +16902,30 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
         }
         Expr::Method(recv, mname, margs) => {
+            // Java exception `e.getMessage()` on a caught standard exception: payload message.
+            if em.host_jvm && mname == "getMessage" && margs.is_empty() {
+                if let Expr::Var(v) = &**recv {
+                    if let Ok(m) = b.load(&alloc::format!("{}__msg", v)) {
+                        return Ok(if matches!(b.ty_of(m), Ty::Str) { m } else { b.as_str(m) });
+                    }
+                }
+            }
+            // Class-qualified Java static calls written as `List.of(...)`, `Map.of(...)`,
+            // `Map.entry(...)`, `Set.of(...)` (parsed as Method on a class name).
+            if em.host_jvm {
+                if let Expr::Var(cn) = &**recv {
+                    if matches!(cn.as_str(), "List" | "Map" | "Set" | "Collections") && matches!(mname.as_str(), "of" | "entry" | "emptyList" | "singletonList" | "emptyMap" | "singletonMap") {
+                        let call = Expr::Call(alloc::format!("{}.{}", cn, mname), margs.clone());
+                        return emit_expr(em, b, &call);
+                    }
+                    // Enum constant reference `Color.GREEN` used as a value -> ordinal.
+                    if let Some((_, consts)) = em.enums.iter().find(|(n, _)| n == cn) {
+                        if let Some(k) = consts.iter().position(|x| x == mname) {
+                            return Ok(b.const_i64(k as i64));
+                        }
+                    }
+                }
+            }
             // ---- Kotlin runtime shims: AtomicInteger/Boolean/Reference, Lazy.value, Thread.join,
             //      CoroutineDispatcher.close, CoroutineName.name ----------
             if em.kotlin {

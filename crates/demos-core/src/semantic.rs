@@ -1580,6 +1580,68 @@ pub fn analyze_java_jdk(ast: &Ast) -> Analysis {
     analyze(ast, &table)
 }
 
+/// Map an inferred `TyInfo` to the emitter's internal class/kind naming (the strings the shared
+/// emitter stores in `var_types`/`var_kinds`), for wiring semantic results into lowering.
+pub fn emitter_class_of(t: &TyInfo) -> Option<String> {
+    match t {
+        TyInfo::Str => Some(String::from("String")),
+        TyInfo::Bool => Some(String::from("boolean")),
+        TyInfo::Int => Some(String::from("int")),
+        TyInfo::Long => Some(String::from("long")),
+        TyInfo::Double => Some(String::from("double")),
+        TyInfo::Float => Some(String::from("float")),
+        TyInfo::Char => Some(String::from("char")),
+        TyInfo::Array(e) => emitter_class_of(e).map(|x| alloc::format!("{}[]", x)),
+        TyInfo::Class(n, _) => {
+            let simple = n.rsplit('.').next().unwrap_or(n);
+            if n.starts_with("java.") {
+                match simple {
+                    "List" | "ArrayList" | "LinkedList" | "Set" | "HashSet" | "LinkedHashSet"
+                    | "TreeSet" | "Collection" | "Map" | "HashMap" | "TreeMap" | "LinkedHashMap"
+                    | "Optional" | "OptionalInt" | "Stream" | "IntStream" | "StringBuilder"
+                    | "StringBuffer" | "String" | "Integer" | "Long" | "Double" | "Float"
+                    | "Boolean" | "Character" | "Thread" | "ThreadLocal" => Some(simple.to_string()),
+                    "Entry" => Some(String::from("MapEntry")),
+                    _ => Some(alloc::format!("java/util/{}", simple)),
+                }
+            } else {
+                Some(simple.to_string())
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Per-function local/parameter class hints derived from semantic analysis, keyed by the
+/// emitter's function name (`Class__method` for class members, plain name for top-level funcs).
+/// This is how the shared emitter consumes `semantic::Analysis` (inferred `var` types, generic
+/// method results, lambda parameters) without re-implementing inference.
+pub fn emit_type_hints(ast: &Ast) -> BTreeMap<String, Vec<(String, String)>> {
+    let a = analyze_java_jdk(ast);
+    let mut out: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let mut push = |key: String, params: &[DeclInfo], locals: &[DeclInfo]| {
+        let mut v: Vec<(String, String)> = Vec::new();
+        for d in params.iter().chain(locals.iter()) {
+            if let Some(c) = emitter_class_of(&d.ty) {
+                if !v.iter().any(|(n, _)| n == &d.name) { v.push((d.name.clone(), c)); }
+            }
+        }
+        if !v.is_empty() { out.insert(key, v); }
+    };
+    for f in &a.functions {
+        push(f.name.clone(), &f.params, &f.locals);
+    }
+    for c in &a.classes {
+        for m in &c.methods {
+            let key = if m.name == "__ctor" { alloc::format!("{}____ctor", c.name) }
+                else if m.name == "__fieldinit" { alloc::format!("{}____fieldinit", c.name) }
+                else { alloc::format!("{}__{}", c.name, m.name) };
+            push(key, &m.params, &m.locals);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -22,10 +22,15 @@
 //! live `Socket`/`ServerSocket`/`java.io` stream I/O, `HttpURLConnection`
 //! HTTP client I/O and `javax.net.ssl.HttpsURLConnection` TLS client I/O (real host TLS in the
 //! interpreter, real JDK calls on the JVM target), and `Locale`/`Currency` locale-sensitive formatting on the JVM target,
-//! mirrored in the reference interpreter. The semantic layer (`Language::analyze`) infers user
+//! mirrored in the reference interpreter. Java-language surface: enums (`name`/`ordinal`/`switch`),
+//! `abstract`/interface dynamic dispatch, generic static methods, unbound method references,
+//! `List.of`/`Map.of`, `Map.Entry` iteration, chained `Optional` operations, `try`/`catch`/`finally`
+//! with exception messages, and `String[]` arrays. The semantic layer (`Language::analyze`) infers user
 //! generic classes, JDK concurrency types (`ExecutorService`/`Future`/`Thread`/atomics),
 //! `ThreadLocal` contexts, `var` locals, array element types and declared class field/method
-//! return types (exposed as `symbols` with byte ranges and `type_at` hover queries).
+//! return types (exposed as `symbols` with byte ranges and `type_at` hover queries). Lowering
+//! consumes those semantic hints (`semantic::emit_type_hints`): inferred `var`/generic-result
+//! classes feed the emitter's receiver-class tracking for method dispatch.
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
 use alloc::vec::Vec;

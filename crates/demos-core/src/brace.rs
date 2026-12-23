@@ -1316,8 +1316,37 @@ impl P {
                 // `name: Type` or `Type name` or bare `name`
                 let save = self.i;
                 let first = self.ident()?;
-                // Dart generic-typed parameter `List<int> xs` / `Map<String, int> m` / `Box<T> b`:
-                // the type name is followed by `<...>` then the parameter name.
+                // Generic-typed parameter `List<int> xs` (Dart) / `List<T> xs` (Java host_jvm):
+                // the type name is followed by `<...>` then the parameter name. Java also allows a
+                // qualified generic type `Map.Entry<K,V> e`.
+                if (self.syn.dart || self.syn.host_jvm) && (self.at_op("<") || (self.syn.host_jvm && self.at_op("."))) {
+                    let save2 = self.i;
+                    let mut type_head = first.clone();
+                    if self.syn.host_jvm && self.at_op(".") {
+                        while self.at_op(".") && matches!(self.peek_n(1), Tk::Id(_)) {
+                            self.i += 1;
+                            let seg = self.ident().unwrap_or_default();
+                            type_head = seg;
+                        }
+                    }
+                    if let Some(targs) = self.scan_type_args_text() {
+                        if matches!(self.peek(), Tk::Id(_)) {
+                            let pn = self.ident()?;
+                            let mut pt = type_of_keyword(&first).unwrap_or(Ty::I64);
+                            if matches!(first.as_str(), "List" | "Iterable" | "Set") { pt = Ty::Unit; }
+                            // Remember the full declared type text (e.g. `Pointer<Char>`,
+                            // `List<int>`) so the Dart emitter can track FFI pointer params.
+                            self.declared_var_types.insert(pn.clone(), alloc::format!("{}<{}>", type_head, targs));
+                            ps.push((pn, pt));
+                            let mut def: Option<Expr> = None;
+                            if self.at_op("=") { self.i += 1; def = Some(self.expr()?); }
+                            self.cur_defaults.push(def);
+                            if self.at_op(",") { self.i += 1; } else { break; }
+                            continue;
+                        }
+                    }
+                    self.i = save2;
+                }
                 if self.syn.dart && self.at_op("<") {
                     let save2 = self.i;
                     if let Some(targs) = self.scan_type_args_text() {
@@ -2317,6 +2346,18 @@ impl P {
         let _ = &mut ctor_body;
         methods.push(Func { name: String::from("__ctor"), tparams: Vec::new(), params: alloc::vec![(String::from("ord"), Ty::I64)], ret: Ty::Unit, body: ctor_body, is_static: false, is_export: false, defaults: Vec::new() });
         methods.push(Func { name: String::from("ordinal"), tparams: Vec::new(), params: Vec::new(), ret: Ty::I64, body: alloc::vec![Stmt::Return(Expr::Field(Box::new(Expr::Var(String::from("this"))), String::from("ord")))], is_static: false, is_export: false, defaults: Vec::new() });
+        // `name()` / `toString()` return the constant name by ordinal.
+        if !consts.is_empty() {
+            let ord = || Expr::Field(Box::new(Expr::Var(String::from("this"))), String::from("ord"));
+            let mut name_body: Vec<Stmt> = Vec::new();
+            for (k, c) in consts.iter().enumerate().rev() {
+                let cond = Expr::Bin(BinOp::Eq, Box::new(ord()), Box::new(Expr::Int(k as i64)));
+                name_body = alloc::vec![Stmt::If(cond, alloc::vec![Stmt::Return(Expr::Str(c.clone()))], name_body)];
+            }
+            name_body.push(Stmt::Return(Expr::Str(consts[0].clone())));
+            methods.push(Func { name: String::from("name"), tparams: Vec::new(), params: Vec::new(), ret: Ty::Str, body: name_body.clone(), is_static: false, is_export: false, defaults: Vec::new() });
+            methods.push(Func { name: String::from("toString"), tparams: Vec::new(), params: Vec::new(), ret: Ty::Str, body: name_body, is_static: false, is_export: false, defaults: Vec::new() });
+        }
         if self.at_op(";") { self.i += 1; }
         let prev = core::mem::replace(&mut self.cur_fields, fields.iter().map(|(n, _)| n.clone()).collect());
         while !self.at_op("}") && !matches!(self.peek(), Tk::Eof) {
@@ -2791,6 +2832,9 @@ impl P {
                 let dt = type_of_keyword(&tn); // user class name -> None (i64 handle)
                 self.i += 1; // skip type
                 let name = self.ident()?;
+                if self.syn.host_jvm && tn.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) {
+                    self.declared_var_types.insert(name.clone(), tn.clone());
+                }
                 self.eat_op("=")?;
                 let e = self.expr()?;
                 self.end_stmt()?;
@@ -2850,9 +2894,11 @@ impl P {
                 return Ok(Stmt::If(c, then, els));
             }
             // `if (c) <single statement>` — Java/C allow an unbraced statement body when it starts
-            // with a statement keyword (`break`, `continue`, `return`, `throw`, `if`, ...).
+            // with a statement keyword (`break`, `continue`, `return`, `throw`, `if`, ...), or
+            // for hosted-JVM (Java, which has no value-if) any statement that is not `else`.
             if matches!(self.peek(), Tk::Id(w) if matches!(w.as_str(), "break" | "continue" | "return" | "throw" | "if" | "for" | "while"))
-                || self.at_op(";") {
+                || self.at_op(";")
+                || (self.syn.host_jvm && !self.at_kw("else")) {
                 let then = alloc::vec![self.parse_stmt()?];
                 let els = if self.at_kw("else") {
                     self.i += 1;
@@ -3120,6 +3166,19 @@ impl P {
         self.no_brace_lit = false;
         let scrut = scrut?;
         if paren { self.eat_op(")")?; }
+        // Java `switch (enumValue) { case RED: ... }`: switch on the ordinal, and rewrite each
+        // enum constant label to its ordinal (resolved from the scrutinee's declared enum type).
+        let mut scrut_enum: Option<(String, Vec<String>)> = None;
+        if self.syn.host_jvm {
+            if let Expr::Var(v) = &scrut {
+                if let Some(tn) = self.declared_var_types.get(v).cloned() {
+                    if let Some(e) = self.enums.iter().find(|(n, _)| *n == tn) {
+                        scrut_enum = Some(e.clone());
+                    }
+                }
+            }
+        }
+        let scrut = if scrut_enum.is_some() { Expr::Method(Box::new(scrut), String::from("ordinal"), Vec::new()) } else { scrut };
         self.eat_op("{")?;
         let mut arms: Vec<(Option<Expr>, Vec<Stmt>)> = Vec::new();
         while !self.at_op("}") && !matches!(self.peek(), Tk::Eof) {
@@ -3147,6 +3206,10 @@ impl P {
                 // Arm pattern is a simple literal (int/string/bool) — parse just the atom so we
                 // don't consume the following `->`/`=>`/`:` as part of an expression.
                 let p = self.primary()?;
+                // Enum constant label (`case RED:`) -> ordinal literal.
+                let p = if let (Some((_, consts)), Expr::Var(c)) = (&scrut_enum, &p) {
+                    if let Some(k) = consts.iter().position(|x| x == c) { Expr::Int(k as i64) } else { p }
+                } else { p };
                 Some(p)
             };
             // arm separator: `->`, `=>`, or `:`
@@ -3327,6 +3390,40 @@ impl P {
             return Ok(Stmt::ForEach(tmp, coll, binds));
         }
         self.i = save_decl;
+        // Qualified generic element type: `for (Map.Entry<K,V> e : m.entrySet())` /
+        // `for (java.util.Map.Entry<K,V> e : ...)`. Consume `A.B<...> name` and keep the
+        // simple type name in `declared_var_types` for the loop variable.
+        if self.syn.host_jvm && matches!(self.peek(), Tk::Id(_)) {
+            let save_q = self.i;
+            let mut head = String::new();
+            if let Tk::Id(w) = self.peek().clone() { head = w; self.i += 1; }
+            while self.at_op(".") && matches!(self.peek_n(1), Tk::Id(_)) {
+                self.i += 1;
+                if let Tk::Id(w) = self.peek().clone() { head = w; self.i += 1; }
+            }
+            if self.at_op("<") {
+                if let Some(targs) = self.scan_type_args_text() {
+                    if matches!(self.peek(), Tk::Id(_)) {
+                        let n = self.ident()?;
+                        self.declared_var_types.insert(n.clone(), alloc::format!("{}<{}>", head, targs));
+                        var = Some(n);
+                        // fall through to the separator / collection parsing below
+                        let mut handled = false;
+                        if self.at_op(":") || self.at_op(":=") { self.i += 1; handled = true; }
+                        else if self.at_kw("in") || self.at_kw("of") { self.i += 1; handled = true; }
+                        let _ = handled;
+                        self.no_brace_lit = true;
+                        let coll = self.expr();
+                        self.no_brace_lit = false;
+                        let coll = coll?;
+                        self.eat_op(")")?;
+                        let body = self.parse_block_as_stmts()?;
+                        return Ok(Stmt::ForEach(var.unwrap_or_else(|| String::from("_")), coll, body));
+                    }
+                }
+            }
+            self.i = save_q;
+        }
         if let Tk::Id(a) = self.peek().clone() {
             // `Type name` only when the SECOND token is an identifier that is NOT the `in` separator.
             let second_is_var = matches!(self.peek_n(1), Tk::Id(n) if n != "in" && n != "range");
