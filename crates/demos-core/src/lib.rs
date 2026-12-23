@@ -16032,6 +16032,17 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         for a in args { av.push(emit_expr(em, b, a)?); }
                         let rt = ret_ty_of(em, fi);
                         b.call(fi, &av, rt);
+                    } else {
+                        // No constructor: positional constructor/brace arguments initialize the
+                        // fields in declaration order (`P p{3, 4};` / `new P(3, 4)`).
+                        for (i, arg) in args.iter().enumerate() {
+                            if i >= sd.fields.len() { break; }
+                            let v = emit_expr(em, b, arg)?;
+                            match em.memory {
+                                _ if ref_objects(em.memory) => { b.obj_set(obj, &sd.fields[i].0, v); }
+                                _ => { let _ = b.field_set(obj, &sd.fields[i].0, v); }
+                            }
+                        }
                     }
                     return Ok(obj);
                 }
