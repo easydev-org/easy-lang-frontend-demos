@@ -5874,6 +5874,8 @@ fn jamo_conc_class_of(em: &Emitter, e: &Expr) -> Option<&'static str> {
         Expr::Call(n, _) => {
             // Dotted static factories / accessors (`Thread.currentThread()`, `Executors.newX()`).
             if n == "Thread.currentThread" { String::from("Thread") }
+            else if n == "Thread.ofVirtual" { String::from("VirtualBuilder") }
+            else if n == "Thread.startVirtualThread" { String::from("Thread") }
             else if n.starts_with("Executors.") { String::from("ExecutorService") }
             else {
                 let raw = n.strip_prefix("__new_").unwrap_or(n);
@@ -5884,6 +5886,14 @@ fn jamo_conc_class_of(em: &Emitter, e: &Expr) -> Option<&'static str> {
             if matches!(&**r, Expr::Var(v) if v == "ThreadLocal") { String::from("ThreadLocal") } else { return None; }
         }
         Expr::Method(r, m, _) if matches!(&**r, Expr::Var(v) if v == "Thread") && m == "currentThread" => String::from("Thread"),
+        // Java virtual threads: `Thread.ofVirtual()` -> builder, `.name(...)` -> builder,
+        // `.start(...)` / `.unstarted(...)` -> Thread; `Thread.startVirtualThread(...)` -> Thread.
+        Expr::Method(r, m, _) if matches!(&**r, Expr::Var(v) if v == "Thread") && m == "ofVirtual" => String::from("VirtualBuilder"),
+        Expr::Method(_, m, _) if m == "name" || m == "inheritInheritableThreadLocals" || m == "uncaughtExceptionHandler" => String::from("VirtualBuilder"),
+        Expr::Method(_, m, _) if m == "start" || m == "unstarted" => String::from("Thread"),
+        Expr::Method(r, m, _) if matches!(&**r, Expr::Var(v) if v == "Thread") && m == "startVirtualThread" => String::from("Thread"),
+        Expr::Call(n, _) if n == "Thread.ofVirtual" => String::from("VirtualBuilder"),
+        Expr::Call(n, _) if n == "Thread.startVirtualThread" => String::from("Thread"),
         Expr::Method(r, m, _) if matches!(&**r, Expr::Var(v) if v == "Executors") && m.starts_with("new") => String::from("ExecutorService"),
         Expr::Method(r, m, _) if matches!(m.as_str(), "submit" | "submitAll") => {
             // Future result of ExecutorService.submit; only when the receiver is an executor.
@@ -5901,6 +5911,7 @@ fn jamo_conc_class_of(em: &Emitter, e: &Expr) -> Option<&'static str> {
         "ReentrantLock" => "ReentrantLock", "Semaphore" => "Semaphore",
         "ThreadLocal" => "ThreadLocal", "TimeUnit" => "TimeUnit",
         "Thread" => "Thread", "ExecutorService" => "ExecutorService", "Future" => "Future",
+        "VirtualBuilder" => "VirtualBuilder",
         _ => return None,
     })
 }
@@ -5942,7 +5953,31 @@ fn jamo_conc_method(
                 "join" if av.is_empty() => { obj(b, owner, "join", "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
                 "run" if av.is_empty() => { obj(b, owner, "run", "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
                 "isAlive" if av.is_empty() => return Ok(Some(obj(b, owner, "isAlive", "()Z", &[recv], Ty::Bool))),
+                "isVirtual" if av.is_empty() => return Ok(Some(obj(b, owner, "isVirtual", "()Z", &[recv], Ty::Bool))),
                 "interrupt" if av.is_empty() => { obj(b, owner, "interrupt", "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+                _ => {}
+            }
+        }
+        "VirtualBuilder" => {
+            // Java `Thread.Builder.OfVirtual` (jamo `Thread.ofVirtual()` chains).
+            let owner = "java/lang/Thread$Builder$OfVirtual";
+            match name {
+                "name" if av.len() == 1 => {
+                    let s = if expr_is_str(em, &margs[0]) { av[0] } else { b.call_extern("ext/jvm/box-str(J)J", &[av[0]], Ty::I64) };
+                    return Ok(Some(iface(b, owner, "name", "(Ljava/lang/String;)Ljava/lang/Thread$Builder$OfVirtual;", &[recv, s], Ty::I64)));
+                }
+                "name" if av.len() == 2 => {
+                    let s = if expr_is_str(em, &margs[0]) { av[0] } else { b.call_extern("ext/jvm/box-str(J)J", &[av[0]], Ty::I64) };
+                    return Ok(Some(iface(b, owner, "name", "(Ljava/lang/String;J)Ljava/lang/Thread$Builder$OfVirtual;", &[recv, s, av[1]], Ty::I64)));
+                }
+                "start" if av.len() == 1 => {
+                    let a = b.call_extern("ext/jvm/stream-adapter(J)J", &[av[0]], Ty::I64);
+                    return Ok(Some(iface(b, owner, "start", "(Ljava/lang/Runnable;)Ljava/lang/Thread;", &[recv, a], Ty::I64)));
+                }
+                "unstarted" if av.len() == 1 => {
+                    let a = b.call_extern("ext/jvm/stream-adapter(J)J", &[av[0]], Ty::I64);
+                    return Ok(Some(iface(b, owner, "unstarted", "(Ljava/lang/Runnable;)Ljava/lang/Thread;", &[recv, a], Ty::I64)));
+                }
                 _ => {}
             }
         }
@@ -6573,6 +6608,14 @@ fn emit_host_jvm_static(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Exp
                 let v = emit_expr(em, b, &args[0])?;
                 b.call_extern(&jvm_sym_type("java/lang/Thread", "sleep", "(J)V"), &[v], Ty::Unit);
                 return Ok(Some(b.const_i64(0)));
+            }
+            "ofVirtual" if args.is_empty() => {
+                return Ok(Some(b.call_extern(&jvm_sym_type("java/lang/Thread", "ofVirtual", "()Ljava/lang/Thread$Builder$OfVirtual;"), &[], Ty::I64)));
+            }
+            "startVirtualThread" if args.len() == 1 => {
+                let clo = emit_expr(em, b, &args[0])?;
+                let a = b.call_extern("ext/jvm/stream-adapter(J)J", &[clo], Ty::I64);
+                return Ok(Some(b.call_extern(&jvm_sym_type("java/lang/Thread", "startVirtualThread", "(Ljava/lang/Runnable;)Ljava/lang/Thread;"), &[a], Ty::I64)));
             }
             _ => {}
         }

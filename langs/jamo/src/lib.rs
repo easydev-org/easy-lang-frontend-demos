@@ -10,7 +10,9 @@
 //! `synchronized` monitors (`synchronized` blocks/methods, `CountDownLatch`, `ReentrantLock`);
 //! `Thread.sleep` and `Thread.currentThread().getName()` reflect the real host thread; object
 //! monitor condition variables (`Object.wait()`/`wait(ms)`/`notify()`/`notifyAll()`) work across
-//! threads on both the interpreter and the JVM target.
+//! threads on both the interpreter and the JVM target; virtual threads (`Thread.ofVirtual()`,
+//! `Thread.startVirtualThread`, `Thread.Builder.OfVirtual` names, `unstarted`, `isVirtual()`)
+//! follow JDK 21+ naming/flag semantics on real host OS threads.
 //! Standard library: hosted JDK calls for `List`/`Map`/`StringBuilder`/`String.format`/`Arrays`,
 //! plus `HashSet`/`ArrayDeque`/`Optional`/`Objects`/`Character`/`Integer`/`Long`/`Math`/`String.join`,
 //! `java.time` (`LocalDate`/`LocalTime`/`LocalDateTime`/`Instant`/`Duration`/`Period`,

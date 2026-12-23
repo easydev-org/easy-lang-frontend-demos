@@ -2652,6 +2652,44 @@ impl P {
 
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
         if self.at_op(";") { self.i += 1; return Ok(Stmt::ExprStmt(Expr::Int(0))); }
+        // Dotted/qualified user-typed local declaration: `Thread.Builder.OfVirtual b = expr;`,
+        // `java.util.List<String> xs = ...;`, `Foo.Bar b;`. Recognised when an identifier path
+        // (with optional generic args on the final segment) is followed by a variable name and
+        // `=` or `;`.
+        if matches!(self.peek(), Tk::Id(_)) && matches!(self.peek_n(1), Tk::Op(".")) && self.syn.host_jvm {
+            let save = self.i;
+            let mut path = self.ident()?;
+            let mut ok = true;
+            while self.at_op(".") {
+                self.i += 1;
+                match self.ident() { Ok(seg) => { path.push('.'); path.push_str(&seg); }, Err(_) => { ok = false; break; } }
+            }
+            if ok {
+                // Optional generic argument list on the type (`List<String>`).
+                if self.at_op("<") {
+                    let mut depth = 0i32;
+                    while !matches!(self.peek(), Tk::Eof) {
+                        if self.at_op("<") { depth += 1; } else if self.at_op(">") { depth -= 1; if depth == 0 { self.i += 1; break; } }
+                        self.i += 1;
+                    }
+                }
+                if let (Tk::Id(varname), Tk::Op(op)) = (self.peek().clone(), self.peek_n(1).clone()) {
+                    if op == "=" || op == ";" {
+                        self.i += 2;
+                        let init = if op == "=" { self.expr()? } else { Expr::Int(0) };
+                        self.end_stmt()?;
+                        let simple = path.rsplit('.').next().unwrap_or(&path).to_string();
+                        if simple.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) {
+                            let mut full = simple;
+                            if path.ends_with(".OfVirtual") { full = String::from("Thread.Builder.OfVirtual"); }
+                            self.declared_var_types.insert(varname.clone(), full);
+                        }
+                        return Ok(Stmt::Let(varname, None, init));
+                    }
+                }
+            }
+            self.i = save;
+        }
         // C#/Java user-typed local `D d = expr;` where D is a delegate/class/interface type.
         if matches!(self.peek(), Tk::Id(w) if !self.syn.is_decl_kw(w) && !is_type_keyword(w)
                 && !matches!(w.as_str(), "return" | "if" | "else" | "while" | "for" | "foreach" | "do" | "new" | "this"
