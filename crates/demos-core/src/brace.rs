@@ -609,6 +609,18 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
             ast.structs.push(p.parse_kotlin_data_class()?);
             continue;
         }
+        // Kotlin `object Name { ... }` singleton: a class whose members are static (no instance
+        // state needed for the demo subset).
+        if p.syn.kotlin && p.at_kw("object") && matches!(p.peek_n(1), Tk::Id(_)) {
+            let sd = p.parse_class()?;
+            let mut sd = sd;
+            for m in sd.methods.iter_mut() { m.is_static = true; }
+            // Mark the declaration as a Kotlin `object` singleton so the emitter can treat a
+            // bare reference to its name as the singleton instance (context key / marker).
+            sd.methods.push(Func { name: String::from("__object_marker"), tparams: Vec::new(), params: Vec::new(), ret: Ty::I64, body: alloc::vec![Stmt::Return(Expr::Int(0))], is_static: true, is_export: false, defaults: Vec::new() });
+            ast.structs.push(sd);
+            continue;
+        }
         // Kotlin `class X(val a: T) { fun m() {..} }` (primary ctor, no `data`)
         if p.at_kw("class") && matches!(p.peek_n(1), Tk::Id(_)) && matches!(p.peek_n(2), Tk::Op("(")) {
             ast.structs.push(p.parse_kotlin_data_class()?);
@@ -836,6 +848,11 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
     Ok(ast)
 }
 
+/// Kotlin SAM (functional interface) constructor names: `Runnable { ... }` / `Callable<T> { ... }`.
+fn is_kotlin_sam(n: &str) -> bool {
+    matches!(n, "Runnable" | "Callable" | "Comparator" | "Function" | "Consumer" | "Supplier" | "Predicate" | "Action" | "OnClickListener")
+}
+
 /// Reconstruct the textual path of a receiver expression (for matching dotted print builtins).
 /// Is this identifier a type keyword/name (so `A b` means "type A, name b" rather than Go's
 /// "name A, type b")? Covers the scalar type names the demos use plus common user type shapes.
@@ -998,6 +1015,10 @@ impl P {
                 };
                 // Dart nullable type `T?`.
                 if self.syn.dart && self.at_op("?") { self.i += 1; }
+                // Kotlin qualified type `CoroutineContext.Key<*>`: consume `.Seg` parts.
+                if self.syn.kotlin {
+                    while self.at_op(".") && matches!(self.peek_n(1), Tk::Id(_)) { self.i += 1; let _ = self.ident(); }
+                }
                 // Kotlin nullable type `T?` / generic `List<T>` suffix.
                 if self.syn.kotlin {
                     if self.at_op("?") { self.i += 1; }
@@ -1490,6 +1511,7 @@ impl P {
         if self.at_op(":") && matches!(self.peek_n(1), Tk::Id(_)) {
             self.i += 1;
             base = Some(self.ident()?);
+            if self.at_op("<") { let _ = self.scan_type_args_text(); }
             if self.at_op("(") { self.i += 1; if !self.at_op(")") { let _ = self.expr()?; } self.eat_op(")")?; }
         }
         let mut ctor_params: Vec<(String, Ty)> = Vec::new();
@@ -1629,7 +1651,15 @@ impl P {
             // No superclass, only interfaces.
         } else if self.at_op(":") && matches!(self.peek_n(1), Tk::Id(_)) {
             self.i += 1;
-            base = Some(self.ident()?);
+            // Kotlin qualified supertype `: CoroutineContext.Key<MyElem>` keeps the last segment.
+            let mut bname = self.ident()?;
+            while self.syn.kotlin && self.at_op(".") && matches!(self.peek_n(1), Tk::Id(_)) {
+                self.i += 1;
+                bname = self.ident()?;
+            }
+            base = Some(bname);
+            // Kotlin generic supertype `: ThreadContextElement<String>` / `: CoroutineDispatcher()`.
+            if self.syn.kotlin && self.at_op("<") { let _ = self.scan_type_args_text(); }
             if self.at_op("(") { self.i += 1; if !self.at_op(")") { let _ = self.expr()?; } self.eat_op(")")?; }
         }
         // Interface list: `implements I1, I2`, or Kotlin's `, I1, I2` following the base.
@@ -1776,8 +1806,37 @@ impl P {
             if self.syn.kotlin && (self.at_kw("val") || self.at_kw("var")) {
                 self.i += 1;
                 let pname = self.ident()?;
-                if self.at_op(":") { self.i += 1; let _ = self.ty()?; }
+                let mut pty: Option<String> = None;
+                if self.at_op(":") {
+                    self.i += 1;
+                    let ts = self.i;
+                    let _ = self.ty()?;
+                    // Record the declared property type text (e.g. `ThreadLocal<String>`) so the
+                    // emitter can dispatch methods on bare field references.
+                    let mut txt = String::new();
+                    for tk in &self.t[ts..self.i] {
+                        match tk {
+                            Tk::Id(w) => { if !txt.is_empty() && !txt.ends_with('<') && !txt.ends_with(',') { txt.push(' '); } txt.push_str(w); }
+                            Tk::Op(o) => txt.push_str(o),
+                            _ => {}
+                        }
+                    }
+                    if !txt.is_empty() { pty = Some(txt); }
+                }
                 let init = if self.at_op("=") { self.i += 1; self.expr()? } else { Expr::Int(0) };
+                if self.syn.host_jvm && !self.cur_class.is_empty() {
+                    let cls_ty = pty.clone().or_else(|| match &init {
+                        Expr::Call(n, _) if n.starts_with("__new_") => {
+                            Some(n.strip_prefix("__new_").unwrap_or(n).to_string())
+                        }
+                        Expr::Call(n, _) if n.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) => Some(n.clone()),
+                        Expr::Var(v) => self.declared_var_types.get(v).cloned(),
+                        _ => None,
+                    });
+                    if let Some(t) = cls_ty {
+                        self.declared_var_types.insert(alloc::format!("field:{}.{}", self.cur_class, pname), t);
+                    }
+                }
                 let mut getter: Option<Vec<Stmt>> = None;
                 let mut setter: Option<(String, Vec<Stmt>)> = None;
                 loop {
@@ -2696,6 +2755,26 @@ impl P {
                     self.i += 1;
                     // remember the raw type name for sealed `when` exhaustiveness checking
                     if matches!(self.peek(), Tk::Id(_)) { if let Tk::Id(tn) = self.peek().clone() { self.declared_var_types.insert(name.clone(), tn); } }
+                    // Kotlin qualified type annotation `val k: CoroutineContext.Key<*> = ...`.
+                    if self.syn.kotlin {
+                        let save_q = self.i;
+                        if let Tk::Id(head) = self.peek().clone() {
+                            let mut last = head.clone();
+                            self.i += 1;
+                            while self.at_op(".") && matches!(self.peek_n(1), Tk::Id(_)) { self.i += 1; last = self.ident().unwrap_or_default(); }
+                            if self.at_op("<") {
+                                if let Some(targs) = self.scan_type_args_text() {
+                                    self.declared_var_types.insert(name.clone(), alloc::format!("{}<{}>", last, targs));
+                                    let _ = self.at_op("?");
+                                    // parse initializer below
+                                    let init = if self.at_op("=") { self.i += 1; self.expr()? } else { Expr::Int(0) };
+                                    self.end_stmt()?;
+                                    return Ok(Stmt::Let(name, None, init));
+                                }
+                            }
+                            self.i = save_q;
+                        }
+                    }
                     Some(self.ty()?)
                 } else { None };
                 let ann = ann_name;
@@ -4498,6 +4577,26 @@ impl P {
                 let n = match e { Expr::Var(n) => n, _ => String::new() };
                 e = Expr::Call(n, alloc::vec![Expr::Lambda(Vec::new(), body)]);
                 continue;
+            } else if self.syn.kotlin && self.at_op("<") && matches!(&e, Expr::Var(_)) {
+                // Kotlin generic callee `Callable<Int> { 42 }` / `foo<String>(x)`: skip the type
+                // arguments when a call or trailing lambda follows.
+                let save = self.i;
+                if self.scan_type_args_text().is_some() && (self.at_op("{") || self.at_op("(")) {
+                    continue;
+                }
+                self.i = save;
+                break;
+            } else if self.syn.kotlin && self.at_op("{") && matches!(&e, Expr::Var(n) if self.fn_names.contains(n) || is_kotlin_sam(n)) && !self.no_brace_lit {
+                // Kotlin trailing-lambda call `callIt { ... }` / SAM constructor `Runnable { ... }`.
+                let name = match &e { Expr::Var(n) => n.clone(), _ => String::new() };
+                let mut body = self.parse_block_as_stmts()?;
+                if let Some(Stmt::ExprStmt(_)) = body.last() {
+                    if let Some(Stmt::ExprStmt(last)) = body.pop() { body.push(Stmt::Return(last)); }
+                }
+                let lam = Expr::Lambda(Vec::new(), body);
+                if is_kotlin_sam(&name) { e = lam; }
+                else { e = Expr::Call(name, alloc::vec![lam]); }
+                continue;
             } else if self.at_op("{") && !self.no_brace_lit {
                 // Go composite literal `P{3, 4}` — only when `e` is a bare type name (Var).
                 if let Expr::Var(name) = &e {
@@ -4575,6 +4674,64 @@ impl P {
                     if is_static && !self.syn.dart && txt.chars().count() <= 1 { Ok(Expr::Int(code)) } else { Ok(Expr::Str(txt.to_string())) }
                 }
                 else { Ok(Expr::Str(s)) }
+            }
+            Tk::Id(w) if w == "object" && self.syn.kotlin && self.at_op(":") => {
+                // Kotlin anonymous object expression `object : Super() { override fun ... }`:
+                // a synthetic class `__anon_N` deriving from Super, instantiated via `__new___anon_N()`.
+                self.i += 1; // ':'
+                let base = self.ident()?;
+                if self.at_op("<") { let _ = self.scan_type_args_text(); }
+                if self.at_op("(") { self.i += 1; if !self.at_op(")") { let _ = self.expr()?; } self.eat_op(")")?; }
+                let cname = alloc::format!("__anon_{}", self.pending_structs.len());
+                // Parse the body as a class body: `{ ... }`.
+                self.i -= 0;
+                let body_start = self.i;
+                // Temporarily wrap: parse_class expects `class name ...`. We parse the brace body
+                // by reusing the class parser on a fake prefix is awkward; parse methods directly.
+                let mut methods: Vec<Func> = Vec::new();
+                let mut fields: Vec<(String, Ty)> = Vec::new();
+                if self.at_op("{") {
+                    self.i += 1;
+                    while !self.at_op("}") && !matches!(self.peek(), Tk::Eof) {
+                        if self.at_op(";") { self.i += 1; continue; }
+                        while self.at_kw("override") || self.at_kw("public") || self.at_kw("private") || self.at_kw("open") || self.at_kw("final") || self.at_kw("private") { self.i += 1; }
+                        if self.at_kw("fun") {
+                            self.i += 1;
+                            let mname = self.ident()?;
+                            let (params, ret) = self.parse_sig()?;
+                            let mut body = Vec::new();
+                            if self.at_op("=") { self.i += 1; let e = self.expr()?; self.end_stmt()?; body = alloc::vec![Stmt::Return(e)]; }
+                            else if self.at_op("{") { self.i += 1; body = self.parse_block_body()?; }
+                            methods.push(Func { name: mname, tparams: Vec::new(), params, ret: if ret == Ty::Unit { Ty::I64 } else { ret }, body, is_static: false, is_export: false, defaults: Vec::new() });
+                            continue;
+                        }
+                        if self.at_kw("val") || self.at_kw("var") {
+                            self.i += 1;
+                            let fname = self.ident()?;
+                            if self.at_op(":") { self.i += 1; let _ = self.ty()?; }
+                            let init = if self.at_op("=") { self.i += 1; self.expr()? } else { Expr::Int(0) };
+                            fields.push((fname.clone(), Ty::I64));
+                            // Field initializer via synthetic method `__fieldinit` appended below.
+                            methods.push(Func { name: alloc::format!("__init_{}", fname), tparams: Vec::new(), params: Vec::new(), ret: Ty::Unit, body: alloc::vec![Stmt::FieldAssign(Expr::Var(String::from("this")), fname, init)], is_static: false, is_export: false, defaults: Vec::new() });
+                            continue;
+                        }
+                        self.i += 1;
+                    }
+                    if self.at_op("}") { self.i += 1; }
+                }
+                let _ = body_start;
+                // Move field-init methods into a `__fieldinit` method.
+                let mut finit: Vec<Stmt> = Vec::new();
+                methods.retain(|m| { if let Some(f) = m.name.strip_prefix("__init_") { let _ = f; finit.extend(m.body.clone()); false } else { true } });
+                if !finit.is_empty() {
+                    methods.push(Func { name: String::from("__fieldinit"), tparams: Vec::new(), params: Vec::new(), ret: Ty::Unit, body: finit, is_static: false, is_export: false, defaults: Vec::new() });
+                }
+                let mut ctor_body: Vec<Stmt> = Vec::new();
+                if let Some(init) = methods.iter().find(|m| m.name == "__fieldinit") { ctor_body.extend(init.body.clone()); }
+                let mut all_methods = alloc::vec![Func { name: String::from("__ctor"), tparams: Vec::new(), params: Vec::new(), ret: Ty::Unit, body: ctor_body, is_static: false, is_export: false, defaults: Vec::new() }];
+                all_methods.extend(methods.into_iter().filter(|m| m.name != "__fieldinit"));
+                self.pending_structs.push(StructDecl { name: cname.clone(), tparams: Vec::new(), base: Some(base), ifaces: Vec::new(), fields, methods: all_methods });
+                Ok(Expr::Call(alloc::format!("__new_{}", cname), Vec::new()))
             }
             Tk::Id(w) if w == "object" && self.syn.kotlin && self.at_op("{") => {
                 // Kotlin anonymous object expression `object { val x = 42 }` -> record literal.

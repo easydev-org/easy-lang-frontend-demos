@@ -21,7 +21,10 @@
 //! Coroutine context keys and thread-context elements: `coroutineContext[ContinuationInterceptor]`
 //! (dispatcher identity), `coroutineContext[Job]`, `ThreadLocal.asContextElement(value)` applied on
 //! coroutine resume and restored afterwards (across `launch`/`withContext`/`delay`/nested children,
-//! combinable via `+`), `kotlin.concurrent.thread { }.join()` with captured-variable mutation, and
+//! combinable via `+`), custom `CoroutineDispatcher`/`ThreadContextElement` subclasses (`dispatch`,
+//! `updateThreadContext`/`restoreThreadContext` hooks, `coroutineContext[ContinuationInterceptor]`
+//! identity), Kotlin `object` singletons, SAM constructors (`Runnable { }`, `Callable<Int> { }`),
+//! `kotlin.concurrent.thread { }.join()` with captured-variable mutation, and
 //! `MutableStateFlow` updates from `Dispatchers.Default`/`IO`.
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
