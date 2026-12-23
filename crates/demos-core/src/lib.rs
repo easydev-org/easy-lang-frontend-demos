@@ -4863,6 +4863,13 @@ fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
                 }
                 return;
             }
+            if m == "listIterator" {
+                em.var_types.borrow_mut().insert(var.to_string(), String::from("ListIterator"));
+                if let Expr::Var(src) = &**rcv {
+                    em.jamo_iter_src.borrow_mut().insert(var.to_string(), src.clone());
+                }
+                return;
+            }
         }
     }
     // java.util.stream pipelines: track Stream / IntStream / Optional results for chained dispatch.
@@ -7423,6 +7430,126 @@ fn emit_host_jvm_method(
             _ => {}
         }
     }
+    // jamo ListIterator: `[list, nextIndex, lastReturned]` over an internal list.
+    if !em.kotlin && recv_class.as_deref().map(|c| { let b = c.rsplit('.').next().unwrap_or(c); b.split('<').next().unwrap_or(b).trim_end_matches("<>") }) == Some("ListIterator") {
+        let it_var = match recv_expr { Expr::Var(v) => Some(v.clone()), _ => None };
+        let src_var = it_var.as_ref().and_then(|v| em.jamo_iter_src.borrow().get(v).cloned());
+        let get_lst = |b: &mut FnBuilder| -> Result<u32, String> {
+            let z = b.const_i64(0); Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[recv, z]))
+        };
+        let get_cur = |b: &mut FnBuilder| -> Result<u32, String> {
+            let o = b.const_i64(1); Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[recv, o]))
+        };
+        let get_last = |b: &mut FnBuilder| -> Result<u32, String> {
+            let t = b.const_i64(2); Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[recv, t]))
+        };
+        let set_slot = |b: &mut FnBuilder, slot: i64, val: u32| {
+            let s = b.const_i64(slot); b.coll_op(easy_lang_ir::CollOp::ListSet, &[recv, s, val]);
+        };
+        match name {
+            "hasNext" if av.is_empty() => {
+                let lst = get_lst(b)?; let cur = get_cur(b)?; let len = b.coll_op(easy_lang_ir::CollOp::Len, &[lst]);
+                return Ok(Some(b.bin(BinOp::Lt, cur, len)));
+            }
+            "hasPrevious" if av.is_empty() => {
+                let cur = get_cur(b)?; let zero = b.const_i64(0);
+                return Ok(Some(b.bin(BinOp::Gt, cur, zero)));
+            }
+            "next" if av.is_empty() => {
+                let lst = get_lst(b)?; let cur = get_cur(b)?; let elem = b.coll_op(easy_lang_ir::CollOp::ListGet, &[lst, cur]);
+                let one = b.const_i64(1); let nxt = b.bin(BinOp::Add, cur, one);
+                set_slot(b, 1, nxt); set_slot(b, 2, cur);
+                return Ok(Some(elem));
+            }
+            "previous" if av.is_empty() => {
+                let lst = get_lst(b)?; let cur = get_cur(b)?; let one = b.const_i64(1);
+                let prev = b.bin(BinOp::Sub, cur, one);
+                let elem = b.coll_op(easy_lang_ir::CollOp::ListGet, &[lst, prev]);
+                set_slot(b, 1, prev); set_slot(b, 2, prev);
+                return Ok(Some(elem));
+            }
+            "nextIndex" if av.is_empty() => { let cur = get_cur(b)?; return Ok(Some(cur)); }
+            "previousIndex" if av.is_empty() => {
+                let cur = get_cur(b)?; let one = b.const_i64(1);
+                return Ok(Some(b.bin(BinOp::Sub, cur, one)));
+            }
+            "set" if av.len() == 1 => {
+                let lst = get_lst(b)?; let last = get_last(b)?;
+                b.coll_op(easy_lang_ir::CollOp::ListSet, &[lst, last, av[0]]);
+                return Ok(Some(b.const_i64(0)));
+            }
+            "add" if av.len() == 1 => {
+                // Insert at cursor: rebuild the list, appending the new element when j == cur.
+                let lst = get_lst(b)?; let cur = get_cur(b)?;
+                let len = b.coll_op(easy_lang_ir::CollOp::Len, &[lst]);
+                let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                let zero = b.const_i64(0); let one = b.const_i64(1);
+                b.define("__lia_out", out); b.define("__lia_j", zero);
+                b.while_loop(
+                    |bb| { let j = bb.load("__lia_j").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, j, len)) },
+                    |bb| {
+                        let j = bb.load("__lia_j").map_err(|e| alloc::format!("{}", e))?;
+                        let at_cur = bb.bin(BinOp::Eq, j, cur);
+                        bb.if_else(at_cur,
+                            |c| { let o = c.load("__lia_out")?; let _ = c.builtin(easy_lang_ir::B::Append, &[o, av[0]], Ty::Unit); Ok(()) },
+                            |_| Ok(())).map_err(|e| alloc::format!("{}", e))?;
+                        let xj = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[lst, j]);
+                        let cur_out = bb.load("__lia_out").map_err(|e| alloc::format!("{}", e))?;
+                        let _ = bb.builtin(easy_lang_ir::B::Append, &[cur_out, xj], Ty::Unit);
+                        let j1 = bb.bin(BinOp::Add, j, one); bb.define("__lia_j", j1);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                let cur_out = b.load("__lia_out").map_err(|e| alloc::format!("{}", e))?;
+                let at_end = b.bin(BinOp::Eq, cur, len);
+                b.if_else(at_end,
+                    |c| { let o = c.load("__lia_out")?; let _ = c.builtin(easy_lang_ir::B::Append, &[o, av[0]], Ty::Unit); Ok(()) },
+                    |_| Ok(())).map_err(|e| alloc::format!("{}", e))?;
+                let rebuilt = b.load("__lia_out").map_err(|e| alloc::format!("{}", e))?;
+                if let Some(src) = &src_var { if !src.is_empty() { b.define(src, rebuilt); } }
+                set_slot(b, 0, rebuilt);
+                let cur1 = b.bin(BinOp::Add, cur, one);
+                set_slot(b, 1, cur1);
+                let neg = b.const_i64(-1);
+                set_slot(b, 2, neg);
+                return Ok(Some(b.const_i64(0)));
+            }
+            "remove" if av.is_empty() => {
+                // Remove the element at `last`; if `last < cur`, decrease cursor.
+                let lst = get_lst(b)?; let cur = get_cur(b)?; let last = get_last(b)?;
+                let len = b.coll_op(easy_lang_ir::CollOp::Len, &[lst]);
+                let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                let zero = b.const_i64(0); let one = b.const_i64(1);
+                b.define("__lir_out", out); b.define("__lir_j", zero);
+                b.while_loop(
+                    |bb| { let j = bb.load("__lir_j").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, j, len)) },
+                    |bb| {
+                        let j = bb.load("__lir_j").map_err(|e| alloc::format!("{}", e))?;
+                        let neq = bb.bin(BinOp::Ne, j, last);
+                        let xj = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[lst, j]);
+                        let cur_out = bb.load("__lir_out").map_err(|e| alloc::format!("{}", e))?;
+                        let nxt = bb.if_else_value(neq,
+                            |bb2| Ok(bb2.builtin(easy_lang_ir::B::Append, &[cur_out, xj], Ty::Unit)),
+                            |_| Ok(cur_out)).map_err(|e| alloc::format!("{}", e))?;
+                        bb.define("__lir_out", nxt);
+                        let j1 = bb.bin(BinOp::Add, j, one); bb.define("__lir_j", j1);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                let rebuilt = b.load("__lir_out").map_err(|e| alloc::format!("{}", e))?;
+                if let Some(src) = &src_var { if !src.is_empty() { b.define(src, rebuilt); } }
+                set_slot(b, 0, rebuilt);
+                let lt_cur = b.bin(BinOp::Lt, last, cur);
+                let cur_dec = b.bin(BinOp::Sub, cur, one);
+                let new_cur = b.if_else_value(lt_cur, |_| Ok(cur_dec), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                set_slot(b, 1, new_cur);
+                let neg = b.const_i64(-1);
+                set_slot(b, 2, neg);
+                return Ok(Some(b.const_i64(0)));
+            }
+            _ => {}
+        }
+    }
     // Kotlin's own value-model objects (collections, atomics, flows, channels, threads) are not
     // JDK host objects: keep them on the Kotlin shims even when `java.*` interop is enabled.
     if em.kotlin {
@@ -7642,6 +7769,34 @@ fn emit_host_jvm_method(
                     let sym = jvm_sym_obj(owner, "getOrDefault", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
                     let raw = b.call_extern(&sym, &[recv, k, d], Ty::I64);
                     return Ok(Some(b.call_extern("ext/jvm/unbox(J)J", &[raw], Ty::I64)));
+                }
+                "putIfAbsent" => {
+                    if av.len() != 2 { return Ok(None); }
+                    let k = jvm_box_arg(em, b, &margs[0], av[0]);
+                    let v = jvm_box_arg(em, b, &margs[1], av[1]);
+                    let sym = jvm_sym_obj(owner, "putIfAbsent", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
+                    let raw = b.call_extern(&sym, &[recv, k, v], Ty::I64);
+                    return Ok(Some(b.call_extern("ext/jvm/unbox(J)J", &[raw], Ty::I64)));
+                }
+                "computeIfAbsent" => {
+                    if av.len() != 2 { return Ok(None); }
+                    let k = jvm_box_arg(em, b, &margs[0], av[0]);
+                    // Pass the raw closure handle; the JVM backend wraps it into a Function adapter.
+                    let raw = b.call_extern("ext/jvm/map-compute(JJJ)J", &[recv, k, av[1]], Ty::I64);
+                    return Ok(Some(raw));
+                }
+                "computeIfPresent" | "compute" if av.len() == 2 => {
+                    let k = jvm_box_arg(em, b, &margs[0], av[0]);
+                    // ext/jvm/map-compute2(map, key, BiFunction, mode): 3 = compute, 4 = computeIfPresent
+                    let mode = if name == "compute" { b.const_i64(3) } else { b.const_i64(4) };
+                    let raw = b.call_extern("ext/jvm/map-compute2(JJJJ)J", &[recv, k, av[1], mode], Ty::I64);
+                    return Ok(Some(raw));
+                }
+                "merge" if av.len() == 3 => {
+                    let k = jvm_box_arg(em, b, &margs[0], av[0]);
+                    let v = jvm_box_arg(em, b, &margs[1], av[1]);
+                    let raw = b.call_extern("ext/jvm/map-merge(JJJJ)J", &[recv, k, v, av[2]], Ty::I64);
+                    return Ok(Some(raw));
                 }
                 "containsKey" | "hasKey" => {
                     if av.len() != 1 { return Ok(None); }
@@ -18828,6 +18983,14 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 } else { rv };
                 let z = b.const_i64(0);
                 return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[inner, z]));
+            }
+            // Java `.listIterator()` / `.listIterator(index)`: a mutable 3-element list
+            // `[list, nextIndex, lastReturned]` over an internal list.
+            if em.host_jvm && !em.kotlin && mname == "listIterator" && (margs.is_empty() || margs.len() == 1) {
+                let rv = emit_expr(em, b, recv)?;
+                let start = if margs.is_empty() { b.const_i64(0) } else { emit_expr(em, b, &margs[0])? };
+                let neg = b.const_i64(-1);
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[rv, start, neg]));
             }
             // User class receiver: resolve methods on the class chain FIRST (a user method may
             // legitimately share a name with a container builtin, e.g. `class X { int get() }`).

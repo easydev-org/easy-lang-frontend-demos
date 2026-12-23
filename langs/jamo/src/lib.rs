@@ -19,7 +19,9 @@
 //! `Stream.of`, comparator lambdas in `sorted(...)` and stream terminals (`Collectors.joining`,
 //! `count`, `reduce`) lower to real JDK calls on the JVM target; hosted JDK collections support
 //! `Iterator` (`iterator()`/`hasNext()`/`next()`/`remove()`), enhanced-for over `Set`/`Deque`,
-//! `List.removeIf`/`replaceAll`/`sort(cmp)`/`subList`/copy-constructor and `Map.forEach`.
+//! `List.removeIf`/`replaceAll`/`sort(cmp)`/`subList`/copy-constructor, `ListIterator` with
+//! bidirectional traversal/`set`/`add`/`remove`, and `Map.forEach`/`computeIfAbsent`/`compute`/
+//! `computeIfPresent`/`merge`/`putIfAbsent`.
 //! Standard library: hosted JDK calls for `List`/`Map`/`StringBuilder`/`String.format`/`Arrays`,
 //! plus `HashSet`/`ArrayDeque`/`Optional`/`Objects`/`Character`/`Integer`/`Long`/`Math`/`String.join`,
 //! `java.time` (`LocalDate`/`LocalTime`/`LocalDateTime`/`Instant`/`Duration`/`Period`,
