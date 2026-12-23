@@ -27,7 +27,7 @@
 //!     declarations (`export module`/`module`/`import`/`export { ... }`/`export namespace`);
 //!     pointer/reference semantics (`&x`, `*p`, `int& r = x`, `new`/`delete`, pointer arithmetic,
 //!     `->`, pointer/reference parameters) and constexpr evaluation of local arrays/pointer writes;
-//!     concept conjunction/disjunction, leading/trailing `requires` clauses and constraint subsumption;\n//!     heap structs (`new T()`), linked native structures (`Node* next`), `new int[n]`/`new T[n]`,\n//!     pointer arithmetic (`p + k`, `*(q - 1)`, writes through `*q`; pointer reassignment `q = q + k` / `q++` loops and effective-address pointer comparisons; pointer returns from constexpr functions) in both runtime and `constexpr`\n//!     evaluation (`static_assert`), `constexpr` constructors and C++11 brace initialization (`new P{3, 4}`, `P p{3, 4}`), and `consteval` constant contexts; single-TU
+//!     concept conjunction/disjunction, leading/trailing `requires` clauses and constraint subsumption;\n//!     heap structs (`new T()`), linked native structures (`Node* next`), `new int[n]`/`new T[n]`,\n//!     pointer arithmetic (`p + k`, `*(q - 1)`, writes through `*q`; pointer reassignment `q = q + k` / `q++` loops and effective-address pointer comparisons; pointer returns from constexpr functions) in both runtime and `constexpr`\n//!     evaluation (`static_assert`), `constexpr` constructors and C++11 brace initialization (`new P{3, 4}`, `P p{3, 4}`), user-defined numeric literals (`operator""_k` suffix literals such as `5_k`) and overloaded operators (free-function and member `operator+`/`operator==`/`operator<<`, chained and constexpr), and `consteval` constant contexts; single-TU
 //!     separate-compilation constructs: function/template prototypes merged with definitions,
 //!     `export module`/`export` declarations, out-of-line member definitions (`int Box::get()`),
 //!     header-unit `import "..."` lines, and ambiguous unrelated-constraint rejection; multi-file
@@ -709,6 +709,10 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
             }
         }
     }
+    // Overloaded operators (`operator+`, `operator==`, ...) declared as free functions or class
+    // members: rewrite `a + b` / `a == b` into calls before reference-parameter boxing is applied
+    // (so a rewritten call passes boxed ref arguments like an ordinary source call).
+    apply_operator_overloads(&mut ast);
     // Lower C/C++ pointer/reference locals and `new`/`delete` to the boxed-local model:
     // every address-taken local becomes a 1-element box (`x[0]`), pointers/references to it are
     // the box value, `*p` reads/writes `p[0]`. Runs before template instantiation so constexpr
@@ -756,6 +760,159 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
         ast.struct_field_classes = sf;
     }
     Ok(ast)
+}
+
+fn cimo_op_symbol(op: BinOp) -> Option<&'static str> {
+    Some(match op {
+        BinOp::Add => "+", BinOp::Sub => "-", BinOp::Mul => "*", BinOp::Div => "/", BinOp::Mod => "%",
+        BinOp::Eq => "==", BinOp::Ne => "!=", BinOp::Lt => "<", BinOp::Gt => ">", BinOp::Le => "<=", BinOp::Ge => ">=",
+        BinOp::And => "&&", BinOp::Or => "||", BinOp::BitAnd => "&", BinOp::BitOr => "|", BinOp::BitXor => "^",
+        BinOp::Shl => "<<", BinOp::Shr => ">>",
+        _ => return None,
+    })
+}
+
+/// Rewrite binary uses of user-defined operators into method/free-function calls. Also
+/// tracks local types from `__new_T` so chained operator expressions resolve.
+fn apply_operator_overloads(ast: &mut Ast) {
+    use alloc::collections::{BTreeMap, BTreeSet};
+    // (symbol, arity) -> free function name
+    let mut free_ops: BTreeMap<(String, usize), String> = BTreeMap::new();
+    for f in ast.funcs.iter() {
+        if let Some(sym) = f.name.strip_prefix("operator") {
+            if !sym.is_empty() && !sym.starts_with('"') { free_ops.insert((sym.to_string(), f.params.len()), f.name.clone()); }
+        }
+    }
+    let mut member_ops: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for sd in ast.structs.iter() {
+        for m in sd.methods.iter() {
+            if let Some(sym) = m.name.strip_prefix("operator") {
+                if !sym.is_empty() && !sym.starts_with('"') { member_ops.entry(sd.name.clone()).or_default().insert(sym.to_string()); }
+            }
+        }
+    }
+    if free_ops.is_empty() && member_ops.is_empty() { return; }
+    // Operator function -> struct return type (from a `Return(__new_T(..))` in the body or a
+    // declared `method:` type), for chained operator expressions like `(a + b) * 4`.
+    let mut op_ret: BTreeMap<String, String> = BTreeMap::new();
+    fn ret_struct(body: &[Stmt]) -> Option<String> {
+        // Local variable types in this body (`V r = __new_V()` / `V r;`) to resolve `return r`.
+        use alloc::collections::BTreeMap as BM;
+        let mut lt: BM<String, String> = BM::new();
+        fn collect_lt(body: &[Stmt], lt: &mut BM<String, String>) {
+            for st in body {
+                match st {
+                    Stmt::Let(n, _, Expr::Call(c, _)) if c.starts_with("__new_") => { lt.insert(n.clone(), c["__new_".len()..].to_string()); }
+                    Stmt::Let(n, _, Expr::Call(c, _)) if c.starts_with("__heap_new_") => { lt.insert(n.clone(), c["__heap_new_".len()..].to_string()); }
+                    Stmt::Block(b) => collect_lt(b, lt),
+                    Stmt::If(_, t, e) => { collect_lt(t, lt); collect_lt(e, lt); }
+                    _ => {}
+                }
+            }
+        }
+        collect_lt(body, &mut lt);
+        fn find(body: &[Stmt], lt: &BM<String, String>) -> Option<String> {
+            for st in body {
+                match st {
+                    Stmt::Return(Expr::Call(n, _)) if n.starts_with("__new_") => return Some(n["__new_".len()..].to_string()),
+                    Stmt::Return(Expr::Var(v)) => { if let Some(t) = lt.get(v) { return Some(t.clone()); } }
+                    Stmt::Block(b) => { if let Some(t) = find(b, lt) { return Some(t); } }
+                    Stmt::If(_, t, e) => { if let Some(t2) = find(t, lt).or_else(|| find(e, lt)) { return Some(t2); } }
+                    _ => {}
+                }
+            }
+            None
+        }
+        find(body, &lt)
+    }
+    let struct_names: BTreeSet<String> = ast.structs.iter().map(|s| s.name.clone()).collect();
+    for f in ast.funcs.iter() {
+        if f.name.starts_with("operator") {
+            if let Some(t) = ret_struct(&f.body).filter(|t| struct_names.contains(t)) { op_ret.insert(f.name.clone(), t); }
+        }
+    }
+    for sd in ast.structs.iter() {
+        for m in sd.methods.iter() {
+            if m.name.starts_with("operator") {
+                if let Some(t) = ret_struct(&m.body).filter(|t| struct_names.contains(t)) { op_ret.insert(m.name.clone(), t); }
+            }
+        }
+    }
+    fn expr_ty(e: &Expr, vars: &BTreeMap<String, String>, op_ret: &BTreeMap<String, String>) -> Option<String> {
+        match e {
+            Expr::Var(v) => vars.get(v).cloned(),
+            Expr::Call(n, _) if n.starts_with("__new_") => Some(n["__new_".len()..].to_string()),
+            Expr::Call(n, _) if n.starts_with("__heap_new_") => Some(n["__heap_new_".len()..].to_string()),
+            Expr::Call(n, _) => op_ret.get(n).cloned(),
+            Expr::Neg(a) | Expr::Not(a) => expr_ty(a, vars, op_ret),
+            _ => None,
+        }
+    }
+    fn rw_expr(e: &mut Expr, vars: &BTreeMap<String, String>, free_ops: &BTreeMap<(String, usize), String>,
+               member_ops: &BTreeMap<String, BTreeSet<String>>, op_ret: &BTreeMap<String, String>) {
+        match e {
+            Expr::Bin(op, a, b) => {
+                rw_expr(a, vars, free_ops, member_ops, op_ret);
+                rw_expr(b, vars, free_ops, member_ops, op_ret);
+                if let Some(sym) = cimo_op_symbol(*op) {
+                    let lt = expr_ty(a, vars, op_ret);
+                    // A member operator's right operand is the partner struct (same type as the
+                    // receiver); a mixed free operator (`V * int`) still resolves by left type.
+                    let has_member = lt.as_ref().map(|t| member_ops.get(t).map(|s| s.contains(sym)).unwrap_or(false)).unwrap_or(false);
+                    let free_arities = [(2usize, free_ops.get(&(sym.to_string(), 2))), (3, None)];
+                    let _ = free_arities;
+                    let free = free_ops.get(&(sym.to_string(), 2)).cloned();
+                    if has_member || (free.is_some() && lt.is_some()) {
+                        let aa = (**a).clone();
+                        let bb = (**b).clone();
+                        *e = Expr::Call(alloc::format!("operator{}", sym), alloc::vec![aa, bb]);
+                        return;
+                    }
+                }
+            }
+            Expr::Neg(a) | Expr::Not(a) => rw_expr(a, vars, free_ops, member_ops, op_ret),
+            Expr::Call(_, a) => for x in a { rw_expr(x, vars, free_ops, member_ops, op_ret); },
+            Expr::Method(r, _, a) => { rw_expr(r, vars, free_ops, member_ops, op_ret); for x in a { rw_expr(x, vars, free_ops, member_ops, op_ret); } }
+            Expr::Index(a, b) => { rw_expr(a, vars, free_ops, member_ops, op_ret); rw_expr(b, vars, free_ops, member_ops, op_ret); }
+            Expr::Field(a, _) => rw_expr(a, vars, free_ops, member_ops, op_ret),
+            Expr::List(xs) => for x in xs { rw_expr(x, vars, free_ops, member_ops, op_ret); },
+            Expr::Record(fs) => for (_, x) in fs { rw_expr(x, vars, free_ops, member_ops, op_ret); },
+            Expr::Dict(kv) => for (k, v) in kv { rw_expr(k, vars, free_ops, member_ops, op_ret); rw_expr(v, vars, free_ops, member_ops, op_ret); },
+            Expr::Lambda(_, b) => rw_stmts(b, vars, free_ops, member_ops, op_ret),
+            Expr::NamedLambda(_, _, b) => rw_stmts(b, vars, free_ops, member_ops, op_ret),
+            _ => {}
+        }
+    }
+    fn rw_stmts(body: &mut [Stmt], vars: &BTreeMap<String, String>, free_ops: &BTreeMap<(String, usize), String>,
+                member_ops: &BTreeMap<String, BTreeSet<String>>, op_ret: &BTreeMap<String, String>) {
+        let mut vars = vars.clone();
+        for st in body {
+            match st {
+                Stmt::Let(n, _, e) => {
+                    rw_expr(e, &vars, free_ops, member_ops, op_ret);
+                    if let Some(t) = expr_ty(e, &vars, op_ret) { vars.insert(n.clone(), t); }
+                }
+                Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => rw_expr(e, &vars, free_ops, member_ops, op_ret),
+                Stmt::IndexAssign(a, i, v) => { rw_expr(a, &vars, free_ops, member_ops, op_ret); rw_expr(i, &vars, free_ops, member_ops, op_ret); rw_expr(v, &vars, free_ops, member_ops, op_ret); }
+                Stmt::FieldAssign(a, _, v) => { rw_expr(a, &vars, free_ops, member_ops, op_ret); rw_expr(v, &vars, free_ops, member_ops, op_ret); }
+                Stmt::If(c, t, e) => {
+                    rw_expr(c, &vars, free_ops, member_ops, op_ret);
+                    rw_stmts(t, &vars, free_ops, member_ops, op_ret);
+                    rw_stmts(e, &vars, free_ops, member_ops, op_ret);
+                }
+                Stmt::While(c, b) | Stmt::ForEach(_, c, b) => { rw_expr(c, &vars, free_ops, member_ops, op_ret); rw_stmts(b, &vars, free_ops, member_ops, op_ret); }
+                Stmt::Block(b) => rw_stmts(b, &vars, free_ops, member_ops, op_ret),
+                Stmt::Try(t, _, _, h, fin) => { rw_stmts(t, &vars, free_ops, member_ops, op_ret); rw_stmts(h, &vars, free_ops, member_ops, op_ret); rw_stmts(fin, &vars, free_ops, member_ops, op_ret); }
+                Stmt::Labeled(_, inner) => rw_stmts(core::slice::from_mut(&mut **inner), &vars, free_ops, member_ops, op_ret),
+                _ => {}
+            }
+        }
+    }
+    let empty = BTreeMap::new();
+    for f in ast.funcs.iter_mut() { rw_stmts(&mut f.body, &empty, &free_ops, &member_ops, &op_ret); }
+    for sd in ast.structs.iter_mut() {
+        for m in sd.methods.iter_mut() { rw_stmts(&mut m.body, &empty, &free_ops, &member_ops, &op_ret); }
+    }
 }
 
 // ---------------- C/C++ pointer / reference lowering ----------------
@@ -1611,7 +1768,19 @@ fn tokenize(src: &str) -> Result<Vec<Tk>, String> {
                 out.push(Tk::Str(alloc::format!("#f{}", txt)));
                 continue;
             }
-            out.push(Tk::Num(core::str::from_utf8(&b[s..i]).map_err(|_| "utf8")?.parse::<i64>().map_err(|_| "int")?));
+            let num = core::str::from_utf8(&b[s..i]).map_err(|_| "utf8")?.parse::<i64>().map_err(|_| "int")?;
+            // C++ user-defined literal suffix: `5_k` / `12_twice` -> `operator""_k(5)`.
+            if i < b.len() && b[i] == b'_' {
+                let ts = i;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
+                let suffix = core::str::from_utf8(&b[ts..i]).map_err(|_| "utf8")?.to_string();
+                out.push(Tk::Id(alloc::format!("__udl_{}", suffix)));
+                out.push(Tk::Op("("));
+                out.push(Tk::Num(num));
+                out.push(Tk::Op(")"));
+                continue;
+            }
+            out.push(Tk::Num(num));
             continue;
         }
         if c == b'\'' {
@@ -2603,6 +2772,33 @@ impl P {
         match self.bump() { Tk::Id(n) => Ok(n), _ => Err("cimo: expected ident".to_string()) }
     }
 
+    /// Consume the operator symbol after the `operator` keyword (`operator+`, `operator==`,
+    /// `operator<<`, `operator[]`, `operator()`), returning the full normalized name.
+    fn parse_operator_suffix(&mut self) -> Result<String, String> {
+        if let Tk::Str(_) = self.peek().clone() {
+            self.i += 1;
+            let suffix = self.ident()?;
+            return Ok(alloc::format!("operator\"\"{}", suffix));
+        }
+        if self.at_op("[") {
+            self.i += 1;
+            self.eat_op("]")?;
+            return Ok(String::from("operator[]"));
+        }
+        if self.at_op("(") {
+            self.i += 1;
+            self.eat_op(")")?;
+            return Ok(String::from("operator()"));
+        }
+        if let Tk::Op(o) = self.peek().clone() {
+            let syms = ["<<=", ">>=", "==", "!=", "<=", ">=", "&&", "||", "<<", ">>", "->", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "++", "--", "+", "-", "*", "/", "%", "<", ">", "=", "&", "|", "^", "~", "!", ","];
+            for sym in syms {
+                if o == sym { self.i += 1; return Ok(alloc::format!("operator{}", sym)); }
+            }
+        }
+        Err("cimo: expected operator symbol".to_string())
+    }
+
     fn ty(&mut self) -> Result<Ty, String> {
         match self.bump() {
             Tk::Id(w) if w == "int" || w == "i64" || w == "long" => Ok(Ty::I64),
@@ -2622,11 +2818,21 @@ impl P {
             self.i += 1;
         }
         let ret = self.ty()?;
+        // Multi-word return types (`long long`, `unsigned int`, `long double`): consume the
+        // remaining type keywords before the function name.
+        while matches!(self.peek(), Tk::Id(w) if matches!(w.as_str(), "long" | "int" | "double" | "char" | "short" | "unsigned" | "signed")) {
+            self.i += 1;
+        }
         // Pointer/reference return type suffix (`int* f()` / `T& g()`).
         let mut is_ptr_ret = false;
         while self.at_op("*") || self.at_op("&") { if self.at_op("*") { is_ptr_ret = true; } self.i += 1; }
         let _ = is_ptr_ret;
         let mut name = self.ident()?;
+        // C++ overloaded/unary/binary operator functions `operator+`, `operator==`, `operator<<`,
+        // and user-defined literal operators `operator""_k`: normalize the name.
+        if name == "operator" {
+            name = self.parse_operator_suffix()?;
+        }
         // Out-of-line member definition `int Box::get() { ... }` (optionally qualified
         // `ns::Class::m`): keep the last component as the method name and qualify with the class.
         while self.at_op("::") {
@@ -3390,6 +3596,10 @@ impl P {
             // Annotation keywords in C++ parameter list (`const`, `struct`, `class`) are skipped.
             while self.at_kw("const") || self.at_kw("struct") || self.at_kw("class") { self.i += 1; }
             let t = self.ty()?;
+            // Multi-word parameter types (`long long x`, `unsigned int x`).
+            while matches!(self.peek(), Tk::Id(w) if matches!(w.as_str(), "long" | "int" | "double" | "char" | "short" | "unsigned" | "signed")) {
+                self.i += 1;
+            }
             // C array parameter suffix: `int xs[]` (also `int xs[N]`) — a list reference.
             let mut t = t;
             let mut is_arr = false;
@@ -3681,7 +3891,8 @@ impl P {
             // Pointer/reference member type suffix (`T* v;` / `T& v;`).
             while self.at_op("*") || self.at_op("&") { self.i += 1; }
             let declared_type = tokens_text(&self.t[dt_start..self.i]);
-            let mname = self.ident()?;
+            let mut mname = self.ident()?;
+            if mname == "operator" { mname = self.parse_operator_suffix()?; }
             if self.at_op("(") {
                 let params = self.parse_params()?;
                 while self.at_kw("override") || self.at_kw("virtual") || self.at_kw("const") || self.at_kw("final") || self.at_kw("noexcept") { self.i += 1; }
@@ -4449,7 +4660,9 @@ impl P {
                     break;
                 }
                 if self.at_op(";") { break; }
-                let x = self.expr()?;
+                // The stream operand stops before the next `<<` (so `a << b << c` chains),
+                // hence parse at additive precedence rather than full shift precedence.
+                let x = self.add_only()?;
                 acc = Some(match acc {
                     None => x,
                     Some(p) => Expr::Bin(BinOp::Add, alloc::boxed::Box::new(p), alloc::boxed::Box::new(x)),
@@ -4545,9 +4758,30 @@ impl P {
         Ok(l)
     }
     fn add(&mut self) -> Result<Expr, String> {
+        let mut l = self.shift_expr()?;
+        loop {
+            let op = if self.at_op("+") { BinOp::Add } else if self.at_op("-") { BinOp::Sub } else { break };
+            self.i += 1;
+            let r = self.shift_expr()?;
+            l = Expr::Bin(op, alloc::boxed::Box::new(l), alloc::boxed::Box::new(r));
+        }
+        Ok(l)
+    }
+    /// `+`/`-` over multiplicative only (no `<<`/`>>`), used for `std::cout << a << b` operands.
+    fn add_only(&mut self) -> Result<Expr, String> {
         let mut l = self.mul()?;
         loop {
             let op = if self.at_op("+") { BinOp::Add } else if self.at_op("-") { BinOp::Sub } else { break };
+            self.i += 1;
+            let r = self.mul()?;
+            l = Expr::Bin(op, alloc::boxed::Box::new(l), alloc::boxed::Box::new(r));
+        }
+        Ok(l)
+    }
+    fn shift_expr(&mut self) -> Result<Expr, String> {
+        let mut l = self.mul()?;
+        loop {
+            let op = if self.at_op("<<") { BinOp::Shl } else if self.at_op(">>") { BinOp::Shr } else { break };
             self.i += 1;
             let r = self.mul()?;
             l = Expr::Bin(op, alloc::boxed::Box::new(l), alloc::boxed::Box::new(r));
@@ -4856,6 +5090,26 @@ impl P {
                 } else {
                     Ok(Expr::Call(alloc::format!("__heap_new_{}", tyname), args))
                 }
+            }
+            Tk::Id(name) if name == "operator" => {
+                // Direct call to an overloaded operator function: `operator+(a, b)`.
+                let fname = self.parse_operator_suffix()?;
+                self.eat_op("(")?;
+                let mut args = Vec::new();
+                if !self.at_op(")") {
+                    loop { args.push(self.expr()?); if self.at_op(",") { self.i += 1; } else { break; } }
+                }
+                self.eat_op(")")?;
+                return Ok(Expr::Call(fname, args));
+            }
+            Tk::Id(name) if name.starts_with("__udl_") => {
+                // `5_k` -> call the user-defined literal `operator""_k(5)`. The suffix token is
+                // followed by `( <num> )` from the tokenizer.
+                let suffix = name.strip_prefix("__udl_").unwrap_or("").to_string();
+                self.eat_op("(")?;
+                let arg = self.expr()?;
+                self.eat_op(")")?;
+                return Ok(Expr::Call(alloc::format!("operator\"\"{}", suffix), alloc::vec![arg]));
             }
             Tk::Id(name) => {
                 // Value class-template static member `Fact<5>::value` / `Box<7>::size`.
@@ -6422,6 +6676,12 @@ impl P {
                 None
             }
             Expr::Call(n, args) => {
+                // User-defined literal suffix (`5_k` tokenized as `__udl__k(5)`): dispatch to the
+                // `operator""_k` function.
+                let n = if let Some(suffix) = n.strip_prefix("__udl_") {
+                    alloc::format!("operator\"\"{}{}", if suffix.starts_with('_') { "" } else { "_" }, suffix)
+                } else { n.clone() };
+                let n = &n;
                 // builtins
                 let mut vals = Vec::new();
                 // Array arguments (`sum(a, 3)` where `a` is a local array): pass the array as a
@@ -7564,6 +7824,12 @@ impl P {
                             return Some(Expr::Bool(ok));
                         }
                     }
+                }
+                if let Some(suffix) = n.strip_prefix("__udl_") {
+                    let call = alloc::format!("operator\"\"{}{}", if suffix.starts_with('_') { "" } else { "_" }, suffix);
+                    let mut av = Vec::new();
+                    for a in args { av.push(rw(self, a)?); }
+                    return Some(Expr::Call(call, av));
                 }
                 match n.as_str() {
                     "__tmpl_new" if args.len() == 3 => {
