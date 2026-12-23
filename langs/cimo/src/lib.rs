@@ -31,7 +31,8 @@
 //!     separate-compilation constructs: function/template prototypes merged with definitions,
 //!     `export module`/`export` declarations, out-of-line member definitions (`int Box::get()`),
 //!     header-unit `import "..."` lines, and ambiguous unrelated-constraint rejection; multi-file
-//!     module/header graphs are flattened by the host linker (`cppmod::link_cpp_modules`).
+//!     module/header graphs are flattened by the host linker (`cppmod::link_cpp_modules`), with
+//!     precompiled module/header BMIs reused across invocations (`link_cpp_modules_cached`).
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
 
