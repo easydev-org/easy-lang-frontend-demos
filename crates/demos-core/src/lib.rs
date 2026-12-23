@@ -496,6 +496,11 @@ struct Emitter {
     /// Semantic-analysis type hints per function (`semantic::emit_type_hints`), consumed by the
     /// emitter to type `var` locals, generic results and loop/lambda variables.
     sem_hints: BTreeMap<String, Vec<(String, String)>>,
+    /// Semantic-analysis lambda parameter hints per enclosing source function (`__lambda_N`
+    /// bodies consult their origin function's entry).
+    sem_lambda_hints: BTreeMap<String, Vec<(String, String)>>,
+    /// Lifted lambda function name -> enclosing source function key (for semantic hints).
+    lambda_origin: BTreeMap<String, String>,
     /// Nested struct field types (struct -> field -> class name), for `o.inner.member`.
     struct_field_classes: BTreeMap<String, BTreeMap<String, String>>,
     /// Kotlin: whether a coroutine scheduler is present (for Thread.currentThread/coroutineContext).
@@ -626,6 +631,8 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         jamo_closure_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         kt_captured_types: core::cell::RefCell::new(BTreeMap::new()),
         sem_hints: BTreeMap::new(),
+        sem_lambda_hints: BTreeMap::new(),
+        lambda_origin: BTreeMap::new(),
         struct_field_classes: ast.struct_field_classes.clone(),
         kotlin_sched_used: core::cell::Cell::new(false),
         kotlin_atomic_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
@@ -656,6 +663,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     // lambda/loop parameters get their classes from `semantic::Analysis` (jamo/Java).
     if em.host_jvm && !em.kotlin && !em.dart {
         em.sem_hints = crate::semantic::emit_type_hints(ast);
+        em.sem_lambda_hints = crate::semantic::emit_lambda_param_hints(ast);
     }
     // Register structs with BASE FIELDS FLATTENED IN (single inheritance), so a subclass object
     // stores its superclass's fields too. Base-before-derived order keeps offsets/field names sane.
@@ -2003,6 +2011,12 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                     for lf in lifted.iter().skip(before_lift) {
                         em.lambda_class.insert(lf.name.clone(), cls.clone());
                     }
+                }
+                // Remember the source function that syntactically contains these lifted lambdas
+                // so they inherit its semantic lambda-parameter hints.
+                let origin = f.name.clone();
+                for lf in lifted.iter().skip(before_lift) {
+                    em.lambda_origin.entry(lf.name.clone()).or_insert_with(|| origin.clone());
                 }
                 f.body = body;
                 ordered[idx] = f;
@@ -4823,7 +4837,25 @@ fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
             return;
         }
         if m == "collect" || m == "toList" {
-            em.var_types.borrow_mut().insert(var.to_string(), String::from("List"));
+            // `collect(Collectors.joining(...))` yields a String; counting/scalar collectors yield
+            // an integer-like word (leave untyped so arithmetic/print treat it as a scalar).
+            let mut result = "List";
+            if m == "collect" {
+                if let Expr::Method(_, _, args) = rhs {
+                    if let Some(arg) = args.first() {
+                        let cname = match arg {
+                            Expr::Method(rr, mm, _) if matches!(&**rr, Expr::Var(v) if v == "Collectors") => mm.as_str(),
+                            Expr::Call(n, _) => n.strip_prefix("Collectors.").unwrap_or(""),
+                            _ => "",
+                        };
+                        if cname == "joining" { result = "String"; }
+                        else if matches!(cname, "counting" | "summingInt" | "averagingInt" | "summarizingInt") { result = ""; }
+                    }
+                }
+            }
+            if !result.is_empty() {
+                em.var_types.borrow_mut().insert(var.to_string(), String::from(result));
+            }
             return;
         }
     }
@@ -5008,6 +5040,16 @@ fn expr_is_str(em: &Emitter, e: &Expr) -> bool {
     }
 }
 
+/// True when `arg` is a `Collectors.joining(...)` expression (either `Call("Collectors.joining")`
+/// or `Method(Var("Collectors"), "joining")` depending on parse shape).
+fn is_joining_collector(arg: Option<&Expr>) -> bool {
+    match arg {
+        Some(Expr::Method(rr, mm, _)) if mm == "joining" && matches!(&**rr, Expr::Var(v) if v == "Collectors") => true,
+        Some(Expr::Call(n, _)) if n == "Collectors.joining" => true,
+        _ => false,
+    }
+}
+
 /// Static receiver kind of an expression (declared/constructed type), used to dispatch method
 /// calls by the receiver type instead of by the bare method name.
 fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
@@ -5074,6 +5116,8 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
         },
         Expr::Method(r, m, _) if matches!(m.as_str(), "reverse" | "append" | "insert" | "delete" | "setLength") => recv_kind_of(em, r),
         Expr::Method(_, m, _) if matches!(m.as_str(), "onReceive" | "onAwait") => RecvKind::Unknown,
+        Expr::Method(_, m, args) if m == "collect" && is_joining_collector(args.first()) => RecvKind::Str,
+        Expr::Method(r, m, _) if matches!(m.as_str(), "count" | "sum" | "reduce" | "anyMatch" | "allMatch" | "noneMatch") && jamo_stream_class_of(em, r).is_some() => RecvKind::Unknown,
         Expr::Method(_, m, _) => match m.as_str() {
             "toString" | "toUpperCase" | "toLowerCase" | "trim" | "substring" | "replace"
             | "charAt" | "upper" | "lower" | "strip" | "concat" | "uppercase" | "lowercase" | "replaceAll" => RecvKind::Str,
@@ -5642,6 +5686,7 @@ fn jamo_stream_class_of(em: &Emitter, e: &Expr) -> Option<&'static str> {
         }
         Expr::Call(n, _) => match n.as_str() {
             "IntStream.range" | "IntStream.rangeClosed" | "IntStream.of" => Some("IntStream"),
+            "Stream.of" => Some("Stream"),
             _ => None,
         },
         Expr::Method(r, m, _) => match m.as_str() {
@@ -5769,9 +5814,14 @@ fn emit_host_jvm_stream_method(
             return Ok(Some(call_iface(b, owner, "sorted", &desc, &[recv], Ty::I64)));
         }
         "sorted" if av.len() == 1 => {
-            // Comparator argument is already a JDK Comparator host object (Comparator.reverseOrder()).
+            // Comparator argument: a JDK Comparator host object (Comparator.reverseOrder()) is
+            // passed through; a lambda/closure is wrapped with `stream-adapter` (the adapter
+            // implements java.util.Comparator) so the JVM target accepts it.
             let desc = alloc::format!("(Ljava/util/Comparator;)L{};", owner);
-            return Ok(Some(call_iface(b, owner, "sorted", &desc, &[recv, av[0]], Ty::I64)));
+            let cmp = if matches!(margs.first(), Some(Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_))) {
+                adapter(b, av[0])
+            } else { av[0] };
+            return Ok(Some(call_iface(b, owner, "sorted", &desc, &[recv, cmp], Ty::I64)));
         }
         "distinct" if av.is_empty() => {
             let desc = alloc::format!("()L{};", owner);
@@ -5803,8 +5853,11 @@ fn emit_host_jvm_stream_method(
             return Ok(Some(call_iface(b, owner, name, &desc, &[recv, a], Ty::Bool)));
         }
         "reduce" if av.len() == 2 && cls == "Stream" => {
+            // Stream.reduce(identity, BinaryOperator) returns Object; unbox scalar identities
+            // (0, int sums) so the result behaves as an integer word.
             let a = adapter(b, av[1]);
-            return Ok(Some(call_iface(b, owner, "reduce", "(Ljava/lang/Object;Ljava/util/function/BinaryOperator;)Ljava/lang/Object;", &[recv, av[0], a], Ty::I64)));
+            let raw = call_iface(b, owner, "reduce", "(Ljava/lang/Object;Ljava/util/function/BinaryOperator;)Ljava/lang/Object;", &[recv, av[0], a], Ty::I64);
+            return Ok(Some(b.call_extern("ext/jvm/unbox(J)J", &[raw], Ty::I64)));
         }
         "reduce" if av.len() == 1 && cls == "Stream" => {
             let a = adapter(b, av[0]);
@@ -6802,6 +6855,15 @@ fn emit_host_jvm_static(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Exp
             let c = emit_expr(em, b, &args[1])?;
             let close = if q == "rangeClosed" { b.const_i64(1) } else { b.const_i64(0) };
             return Ok(Some(b.call_extern("ext/jvm/stream-range(JJJ)J", &[a, c, close], Ty::I64)));
+        }
+        ("Stream", "of") if !args.is_empty() => {
+            // `Stream.of(a, b, ...)`: wrap the arguments as a JDK List and call
+            // `Collection.stream()` (same shape as `xs.stream()`).
+            let mut vals = Vec::new();
+            for a in args { vals.push(emit_expr(em, b, a)?); }
+            let lst = b.coll_op(easy_lang_ir::CollOp::NewList, &vals);
+            let host = b.call_extern("ext/jvm/stream-list(J)J", &[lst], Ty::I64);
+            return Ok(Some(b.call_extern(&jvm_sym_iface("java/util/Collection", "stream", "()Ljava/util/stream/Stream;"), &[host], Ty::I64)));
         }
         ("IntStream", "of") if !args.is_empty() && args.len() <= 4 => {
             let mut vals = Vec::new();
@@ -8685,6 +8747,13 @@ fn emit_func(em: &Emitter, f: &Func) -> Result<easy_lang_ir::Func, String> {
         for (n, c) in hints {
             if !matches!(c.as_str(), "int" | "long" | "boolean" | "double" | "float" | "char") {
                 em.var_types.borrow_mut().entry(n).or_insert(c);
+            }
+        }
+    }
+    if f.name.starts_with("__lambda_") {
+        if let Some(origin) = em.lambda_origin.get(&f.name) {
+            if let Some(hints) = em.sem_lambda_hints.get(origin).cloned() {
+                for (n, c) in hints { em.var_types.borrow_mut().entry(n).or_insert(c); }
             }
         }
     }
@@ -17049,7 +17118,8 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                             // contents (`[1, 2]` / `{a=1, b=2}`), not an internal handle.
                             let is_jdk_set = matches!(arg_e, Expr::Var(vn) if matches!(em.var_types.borrow().get(vn).map(|c| c.rsplit('/').next().unwrap_or(c).to_string()).as_deref(), Some("HashSet" | "LinkedHashSet" | "TreeSet" | "Set")))
                                 || matches!(arg_e, Expr::Call(n, _) if matches!(n.as_str(), "__new_HashSet" | "__new_LinkedHashSet" | "__new_TreeSet"));
-                            let stream_scalar = jamo_stream_terminal_scalar(em, arg_e) || jamo_conc_call(em, arg_e);
+                            let stream_scalar = jamo_stream_terminal_scalar(em, arg_e) || jamo_conc_call(em, arg_e)
+                                || matches!(arg_e, Expr::Method(_, m, _) if matches!(m.as_str(), "count" | "sum" | "reduce"));
                             if !stream_scalar && !em.kotlin {
                                 match recv_kind_of(em, arg_e) {
                                     RecvKind::List if is_jdk_set || jamo_conc_expr(em, arg_e) => { v = b.call_extern(&jvm_sym_obj("java/lang/Object", "toString", "()Ljava/lang/String;"), &[v], Ty::Str); }
@@ -18411,8 +18481,8 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // Java `xs.stream()` (jamo): wrap an internal list as a JDK List and call real
             // `java.util.Collection.stream()`; an existing Stream is passed through.
             if em.host_jvm && mname == "stream" && margs.is_empty() {
-                if let Some(v) = emit_host_jvm_method(em, b, RecvKind::Unknown, mname, 0, recv, &[], &[])? { return Ok(v); }
                 let rv = emit_expr(em, b, recv)?;
+                if let Some(v) = emit_host_jvm_method(em, b, RecvKind::Unknown, mname, rv, recv, &[], &[])? { return Ok(v); }
                 let host_list = b.call_extern("ext/jvm/stream-list(J)J", &[rv], Ty::I64);
                 return Ok(b.call_extern(&jvm_sym_iface("java/util/Collection", "stream", "()Ljava/util/stream/Stream;"), &[host_list], Ty::I64));
             }

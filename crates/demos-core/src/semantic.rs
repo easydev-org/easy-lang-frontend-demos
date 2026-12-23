@@ -1612,6 +1612,39 @@ pub fn emitter_class_of(t: &TyInfo) -> Option<String> {
     }
 }
 
+/// Per-function lambda-parameter class hints derived from semantic analysis: every lambda
+/// encountered in the function body (including nested ones), flattened to `(param, class)`
+/// pairs. The emitter maps these onto lifted `__lambda_N` functions via their origin function,
+/// so a lambda parameter `s` inferred as `String` dispatches `s.toUpperCase()`/`s.length()` on
+/// the real `String` receiver even when the lambda had no explicit parameter types.
+pub fn emit_lambda_param_hints(ast: &Ast) -> BTreeMap<String, Vec<(String, String)>> {
+    let a = analyze_java_jdk(ast);
+    let mut out: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let mut push = |key: String, lams: &[Vec<DeclInfo>]| {
+        let mut v: Vec<(String, String)> = Vec::new();
+        for lam in lams {
+            for p in lam {
+                if let Some(c) = emitter_class_of(&p.ty) {
+                    if !v.iter().any(|(n, _)| n == &p.name) { v.push((p.name.clone(), c.clone())); }
+                }
+            }
+        }
+        if !v.is_empty() { out.insert(key, v); }
+    };
+    for f in &a.functions {
+        push(f.name.clone(), &f.lambdas);
+    }
+    for c in &a.classes {
+        for m in &c.methods {
+            let key = if m.name == "__ctor" { alloc::format!("{}____ctor", c.name) }
+                else if m.name == "__fieldinit" { alloc::format!("{}____fieldinit", c.name) }
+                else { alloc::format!("{}__{}", c.name, m.name) };
+            push(key, &m.lambdas);
+        }
+    }
+    out
+}
+
 /// Per-function local/parameter class hints derived from semantic analysis, keyed by the
 /// emitter's function name (`Class__method` for class members, plain name for top-level funcs).
 /// This is how the shared emitter consumes `semantic::Analysis` (inferred `var` types, generic

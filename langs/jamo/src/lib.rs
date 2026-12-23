@@ -13,6 +13,11 @@
 //! threads on both the interpreter and the JVM target; virtual threads (`Thread.ofVirtual()`,
 //! `Thread.startVirtualThread`, `Thread.Builder.OfVirtual` names, `unstarted`, `isVirtual()`)
 //! follow JDK 21+ naming/flag semantics on real host OS threads.
+//! Semantic-analysis-driven lowering: `semantic::emit_type_hints` types `var` locals, generic
+//! method results and loop variables, and `semantic::emit_lambda_param_hints` propagates inferred
+//! lambda parameter classes onto lifted `__lambda_N` bodies (receiver dispatch in stream lambdas);
+//! `Stream.of`, comparator lambdas in `sorted(...)` and stream terminals (`Collectors.joining`,
+//! `count`, `reduce`) lower to real JDK calls on the JVM target.
 //! Standard library: hosted JDK calls for `List`/`Map`/`StringBuilder`/`String.format`/`Arrays`,
 //! plus `HashSet`/`ArrayDeque`/`Optional`/`Objects`/`Character`/`Integer`/`Long`/`Math`/`String.join`,
 //! `java.time` (`LocalDate`/`LocalTime`/`LocalDateTime`/`Instant`/`Duration`/`Period`,
