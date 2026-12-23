@@ -8,7 +8,9 @@
 //! threads (`Thread.start`, `ExecutorService.submit`/`execute`, `Future.get`, `join`, `isAlive`)
 //! execute on real host OS threads sharing static/instance fields, atomics and reentrant
 //! `synchronized` monitors (`synchronized` blocks/methods, `CountDownLatch`, `ReentrantLock`);
-//! `Thread.sleep` and `Thread.currentThread().getName()` reflect the real host thread.
+//! `Thread.sleep` and `Thread.currentThread().getName()` reflect the real host thread; object
+//! monitor condition variables (`Object.wait()`/`wait(ms)`/`notify()`/`notifyAll()`) work across
+//! threads on both the interpreter and the JVM target.
 //! Standard library: hosted JDK calls for `List`/`Map`/`StringBuilder`/`String.format`/`Arrays`,
 //! plus `HashSet`/`ArrayDeque`/`Optional`/`Objects`/`Character`/`Integer`/`Long`/`Math`/`String.join`,
 //! `java.time` (`LocalDate`/`LocalTime`/`LocalDateTime`/`Instant`/`Duration`/`Period`,

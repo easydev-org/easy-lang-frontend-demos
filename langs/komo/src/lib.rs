@@ -10,7 +10,8 @@
 //! (`AtomicInteger`/`AtomicBoolean`/`AtomicReference`), `synchronized`, `thread { }.join()`
 //! (real host OS threads sharing the identity heaps: captured mutable locals, atomics as
 //! linearizable read-modify-write ops, reentrant `synchronized` monitors, `start = false` /
-//! `start()` / `name = "w"` / `isAlive`, `Thread.sleep` and `Thread.currentThread().name`),
+//! `start()` / `name = "w"` / `isAlive`, `Thread.sleep`, `Thread.currentThread().name`,
+//! `Object.wait()`/`wait(ms)`/`notify()`/`notifyAll()`),
 //! `lazy { }.value`, and `async` × `awaitAll()`.\n//! `java.*` interop on the JVM target (real JDK calls, mirrored by the interpreter): `java.time`\n//! (`LocalDate`/`Duration`/`DateTimeFormatter`), `String.format`/`valueOf`/`join`/`repeat`, `Math`,\n//! `Character`, `Integer`/`Long`, `java.util` (`Objects`/`HashMap`/`ArrayList`/`Collections`),\n//! `java.nio.file.Paths`/`Files`, and `StringBuilder`.
 //! Advanced Flow surface: flow operators (`take`/`drop`/`first`/`last`/`single`/`fold`/`reduce`/
 //! `onEach`/`onStart`/`onCompletion`/`distinctUntilChanged`/`takeWhile`/`dropWhile`/`flatMapConcat`/

@@ -13794,7 +13794,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // ---- Kotlin stdlib / java.util.concurrent.atomic runtime shims ----
             if em.kotlin {
                 match name.as_str() {
-                    "Object" if args.is_empty() => return Ok(b.const_i64(0)),
+                    // A fresh `Object()` is a unique lock identity: a one-element cell whose index
+                    // yields a distinct monitor key in `KtMonitorEnter/Exit/Wait/Notify`.
+                    "Object" if args.is_empty() => {
+                        let z = b.const_i64(0);
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[z]));
+                    }
                     "Thread.currentThread" if args.is_empty() => {
                         // Inside a coroutine scheduler the logical dispatcher thread name wins;
                         // outside one (plain functions, `thread { }` workers) report the real host
@@ -15864,6 +15869,8 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     let sym = jvm_sym_new("java/lang/Object", "()V");
                     return Ok(b.call_extern(&sym, &[], Ty::Unit));
                 }
+
+
                 // java.util.concurrent / atomic / lock / thread-local constructors -> real JDK objects.
                 if em.host_jvm {
                     let conc_owner: Option<&str> = match tyname {
@@ -17261,6 +17268,36 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
         }
         Expr::Method(recv, mname, margs) => {
+            // `Object.wait()` / `wait(ms)` / `notify()` / `notifyAll()` on a lock object: real
+            // condition-variable operations on the object's monitor (jamo and komo share the
+            // same B::KtMonitorWait / KtMonitorNotify builtins).
+            if matches!(mname.as_str(), "wait" | "notify" | "notifyAll") {
+                let is_relevant = if em.host_jvm && !em.kotlin {
+                    // Java: receiver's declared class is Object (or a type variable) / `new Object()`.
+                    let cls = recv_cls_of(em, recv).unwrap_or_default();
+                    let simple = cls.rsplit('.').next().unwrap_or("").trim_end_matches("<>").to_string();
+                    simple.is_empty() || simple == "Object" || matches!(&**recv, Expr::Call(..))
+                } else {
+                    em.kotlin
+                };
+                if is_relevant {
+                    match mname.as_str() {
+                        "wait" => {
+                            let lock = emit_expr(em, b, recv)?;
+                            let t = if margs.is_empty() { b.const_i64(-1) } else { emit_expr(em, b, &margs[0])? };
+                            let _ = b.builtin(easy_lang_ir::B::KtMonitorWait, &[lock, t], Ty::I64);
+                            return Ok(b.const_i64(0));
+                        }
+                        "notify" | "notifyAll" => {
+                            let lock = emit_expr(em, b, recv)?;
+                            let all = if mname == "notifyAll" { b.const_i64(1) } else { b.const_i64(0) };
+                            let _ = b.builtin(easy_lang_ir::B::KtMonitorNotify, &[lock, all], Ty::I64);
+                            return Ok(b.const_i64(0));
+                        }
+                        _ => {}
+                    }
+                }
+            }
             // Java exception `e.getMessage()` on a caught standard exception: payload message.
             if em.host_jvm && mname == "getMessage" && margs.is_empty() {
                 if let Expr::Var(v) = &**recv {
