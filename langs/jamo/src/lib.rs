@@ -4,7 +4,11 @@
 //! methods) and a reflection subset (`P.class`, `getClass`, `getSimpleName`/`getName`,
 //! `getAnnotation`, `isAnnotationPresent`, `getAnnotations`, `getDeclaredMethod`/`getDeclaredField`,
 //! annotation instance members/`equals`/`toString`/`annotationType`) are resolved from compile-time
-//! metadata, with runtime class-id dispatch for receivers whose static class is unknown.
+//! metadata, with runtime class-id dispatch for receivers whose static class is unknown. Java
+//! threads (`Thread.start`, `ExecutorService.submit`/`execute`, `Future.get`, `join`, `isAlive`)
+//! execute on real host OS threads sharing static/instance fields, atomics and reentrant
+//! `synchronized` monitors (`synchronized` blocks/methods, `CountDownLatch`, `ReentrantLock`);
+//! `Thread.sleep` and `Thread.currentThread().getName()` reflect the real host thread.
 //! Standard library: hosted JDK calls for `List`/`Map`/`StringBuilder`/`String.format`/`Arrays`,
 //! plus `HashSet`/`ArrayDeque`/`Optional`/`Objects`/`Character`/`Integer`/`Long`/`Math`/`String.join`,
 //! `java.time` (`LocalDate`/`LocalTime`/`LocalDateTime`/`Instant`/`Duration`/`Period`,

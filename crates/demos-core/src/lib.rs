@@ -247,7 +247,10 @@ fn is_lib_class(n: &str) -> bool {
         | "int" | "long" | "double" | "float" | "bool" | "string" | "char" | "decimal"
         | "JSON" | "Object" | "Array" | "Number" | "Date" | "RegExp" | "Promise" | "Task" | "Thread"
         | "Locale" | "Currency" | "BigInt" | "Proxy" | "Method" | "InvocationHandler"
-        | "Executors" | "ExecutorService" | "Future" | "Callable" | "Runnable" | "Thread")
+        | "Executors" | "ExecutorService" | "Future" | "Callable" | "Runnable" | "Thread"
+        | "AtomicInteger" | "AtomicLong" | "AtomicBoolean" | "AtomicReference" | "CountDownLatch"
+        | "ConcurrentHashMap" | "ReentrantLock" | "Semaphore" | "CopyOnWriteArrayList" | "CopyOnWriteArraySet"
+        | "ConcurrentLinkedQueue" | "LinkedBlockingQueue" | "ArrayBlockingQueue" | "ConcurrentLinkedDeque")
 }
 
 /// A constant value of an annotation member (`@Info("hi")`, `@Info(n = 3)`): literal form only
@@ -473,6 +476,9 @@ struct Emitter {
     jamo_class_obj_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
     /// Jamo: variables holding an annotation instance whose values are only known at runtime.
     jamo_ann_obj_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
+    /// Class that each lifted lambda belongs to (so bare static/instance field names inside a
+    /// lambda resolve against the class's `this`/shared static object).
+    lambda_class: BTreeMap<String, String>,
     /// Jamo: materialize the runtime reflection dispatch helpers.
     jamo_reflect_used: core::cell::Cell<bool>,
     /// Jamo: variables holding a dynamic `Proxy.newProxyInstance` result.
@@ -612,6 +618,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         jamo_class_lit_by_name: core::cell::Cell::new(false),
         jamo_class_obj_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         jamo_ann_obj_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
+        lambda_class: BTreeMap::new(),
         jamo_reflect_used: core::cell::Cell::new(false),
         jamo_proxy_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         jamo_proxy_used: core::cell::Cell::new(false),
@@ -1836,6 +1843,16 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
             while idx < ordered.len() {
                 let mut f = ordered[idx].clone();
                 let mut body = core::mem::take(&mut f.body);
+                // Class the current function belongs to (for lambdas lifted out of it): the
+                // `Class__method` prefix, the declaring class of `main`, or the recorded class of
+                // an enclosing lifted lambda.
+                let cur_cls: Option<String> = if f.name.starts_with("__lambda_") {
+                    em.lambda_class.get(&f.name).cloned()
+                } else if let Some((cls, _)) = f.name.split_once("__") {
+                    if em.structs.contains_key(cls) { Some(cls.to_string()) } else { None }
+                } else if f.name == "main" || f.name == "Main" {
+                    em.structs.iter().find(|(_, sd)| sd.methods.iter().any(|m| m.is_static && (m.name == "main" || m.name == "Main"))).map(|(c, _)| c.clone())
+                } else { None };
                 // Box outer locals that a nested lambda assigns, so mutations are visible to the
                 // enclosing function: `var s = 0; xs.forEach { s += it }`.
                 box_lambda_mutated_locals(&mut body);
@@ -1843,7 +1860,28 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 // inside a nested lambda capture `cb` when it is a local closure variable.
                 let mut scope: alloc::collections::BTreeSet<String> = f.params.iter().map(|(n, _)| n.clone()).collect();
                 collect_bound(&body, &mut scope);
+                let before_lift = lifted.len();
+                unsafe {
+                    LIFT_SKIP_FIELDS.clear();
+                    LIFT_CLASS = None;
+                    if em.host_jvm {
+                        if let Some(cls) = &cur_cls {
+                            if let Some(sd) = em.structs.get(cls) {
+                                let mut fnames = Vec::new();
+                                for (fname, _) in &sd.fields { LIFT_SKIP_FIELDS.push(fname.clone()); fnames.push(fname.clone()); }
+                                let smethods: Vec<String> = sd.methods.iter().filter(|m| m.is_static).map(|m| m.name.clone()).collect();
+                                LIFT_CLASS = Some((cls.clone(), fnames, smethods));
+                            }
+                        }
+                    }
+                }
                 lift_lambdas_in_stmts(&mut body, &mut lifted, &mut counter, &mut changed, &scope);
+                unsafe { LIFT_SKIP_FIELDS.clear(); LIFT_CLASS = None; }
+                if let Some(cls) = &cur_cls {
+                    for lf in lifted.iter().skip(before_lift) {
+                        em.lambda_class.insert(lf.name.clone(), cls.clone());
+                    }
+                }
                 f.body = body;
                 ordered[idx] = f;
                 idx += 1;
@@ -2122,13 +2160,53 @@ fn lambda_free_vars(params: &[String], body: &[Stmt], fns: &mut Vec<String>) {
 /// Free variables of a lambda body. `enclosing` is the set of variable names declared in the
 /// enclosing function: a call `f(...)` is treated as a use of a captured variable when `f` is in
 /// that set (calling a closure captured from the enclosing scope, e.g. `cb(x)`).
+/// Enclosing class info while lifting lambdas: a lambda inside a class method that references a
+/// bare field name (or calls a static method) of the class implicitly captures `this` (the
+/// instance, or the class's static-fields object) so field access goes through it.
+static mut LIFT_SKIP_FIELDS: Vec<String> = Vec::new();
+static mut LIFT_CLASS: Option<(String, Vec<String>, Vec<String>)> = None; // (class, fields, static methods)
+
 fn lambda_free_vars_scoped(params: &[String], body: &[Stmt], enclosing: &alloc::collections::BTreeSet<String>, fns: &mut Vec<String>) {
     let mut bound: alloc::collections::BTreeSet<String> = params.iter().cloned().collect();
     collect_bound(body, &mut bound);
     let mut used: alloc::collections::BTreeSet<String> = alloc::collections::BTreeSet::new();
     for st in body { collect_used_scoped(st, &mut used, enclosing); }
+    // Implicit `this` capture for class member access inside the lambda.
+    let need_this = unsafe {
+        if let Some((_, fields, smethods)) = &LIFT_CLASS {
+            let mut call_names: Vec<String> = Vec::new();
+            fn walk(st: &Stmt, out: &mut Vec<String>) {
+                match st {
+                    Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => walk_e(e, out),
+                    Stmt::If(c, t, e) => { walk_e(c, out); for x in t { walk(x, out); } for x in e { walk(x, out); } }
+                    Stmt::While(c, b) | Stmt::ForEach(_, c, b) => { walk_e(c, out); for x in b { walk(x, out); } }
+                    Stmt::Block(b) => for x in b { walk(x, out); },
+                    Stmt::Try(t, _, _, h, fin) => { for x in t { walk(x, out); } for x in h { walk(x, out); } for x in fin { walk(x, out); } }
+                    _ => {}
+                }
+            }
+            fn walk_e(e: &Expr, out: &mut Vec<String>) {
+                match e {
+                    Expr::Call(n, a) => { out.push(n.clone()); for x in a { walk_e(x, out); } }
+                    Expr::Bin(_, a, b) => { walk_e(a, out); walk_e(b, out); }
+                    Expr::Neg(a) | Expr::Not(a) | Expr::Field(a, _) => walk_e(a, out),
+                    Expr::Method(r, _, a) => { walk_e(r, out); for x in a { walk_e(x, out); } }
+                    Expr::Index(a, b) => { walk_e(a, out); walk_e(b, out); }
+                    Expr::List(xs) => for x in xs { walk_e(x, out); },
+                    _ => {}
+                }
+            }
+            let mut calls: Vec<String> = Vec::new();
+            for st in body { walk(st, &mut calls); }
+            let field_used = used.iter().any(|u| fields.contains(u));
+            let method_used = calls.iter().any(|c| smethods.contains(c));
+            (field_used || method_used) && !params.iter().any(|p| p == "this")
+        } else { false }
+    };
+    if need_this && !fns.iter().any(|f| f == "this") { fns.push(String::from("this")); }
     for u in used {
-        if !bound.contains(&u) && !fns.contains(&u) { fns.push(u); }
+        let is_field = unsafe { LIFT_SKIP_FIELDS.iter().any(|f| f == &u) };
+        if !bound.contains(&u) && !fns.contains(&u) && !is_field { fns.push(u); }
     }
 }
 
@@ -8472,11 +8550,19 @@ fn emit_func(em: &Emitter, f: &Func) -> Result<easy_lang_ir::Func, String> {
         }
     }
     // Enclosing class for `super(...)` calls: the `Class__method` / `Class____ctor` prefix.
-    if let Some((cls, _)) = f.name.split_once("__") {
-        if em.structs.contains_key(cls) {
-            *em.cur_class.borrow_mut() = cls.to_string();
-            em.var_types.borrow_mut().insert(String::from("this"), cls.to_string());
-        }
+    // The program entry `main` is emitted without a prefix; it belongs to the class declaring it.
+    let entry_cls = if f.name == "main" || f.name == "Main" {
+        em.structs.iter().find(|(_, sd)| sd.methods.iter().any(|m| m.is_static && (m.name == "main" || m.name == "Main"))).map(|(c, _)| c.clone())
+    } else { None };
+    let name_cls: Option<String> = f.name.split_once("__").and_then(|(cls, _)| {
+        if !cls.is_empty() && em.structs.contains_key(cls) { Some(cls.to_string()) } else { None }
+    });
+    let own_cls: Option<String> = name_cls
+        .or_else(|| entry_cls.clone())
+        .or_else(|| if em.host_jvm { em.lambda_class.get(&f.name).filter(|c| em.structs.contains_key(*c)).cloned() } else { None });
+    if let Some(cls) = &own_cls {
+        *em.cur_class.borrow_mut() = cls.clone();
+        em.var_types.borrow_mut().insert(String::from("this"), cls.clone());
     }
     let params: Vec<(&str, Ty)> = f.params.iter().map(|(n, t)| (n.strip_suffix("__va").unwrap_or(n), *t)).collect();
     let mut b = FnBuilder::new(&f.name, &params);
@@ -8487,19 +8573,23 @@ fn emit_func(em: &Emitter, f: &Func) -> Result<easy_lang_ir::Func, String> {
     if f.is_static && !f.name.ends_with("____static_init") {
         let cls_opt = match f.name.split_once("__") {
             Some((cls, _)) => Some(cls.to_string()),
-            _ => None,
+            _ => entry_cls.clone(),
         };
         if let Some(cls) = cls_opt {
             if em.static_classes.iter().any(|c| c == &cls) && !f.params.iter().any(|(n, _)| n == "this") {
-                match b.load(&alloc::format!("__static_{}", cls)) {
-                    Ok(sv) => { b.define("this", sv); }
+                // The entry `main` of the class receives its static-fields object as `this` from
+                // the prelude; other static methods use `__static_<Class>` / the caller's `this`.
+                let var_name = if f.name == "main" || f.name == "Main" { String::from("this") } else { alloc::format!("__static_{}", cls) };
+                let sv = match b.load(&var_name) {
+                    Ok(sv) => sv,
                     Err(_) => {
                         let flds: Vec<&str> = em.structs.get(&cls).map(|sd| sd.fields.iter().map(|(n, _)| n.as_str()).collect()).unwrap_or_default();
                         let sv = b.new_obj(&flds);
-                        b.define(&alloc::format!("__static_{}", cls), sv);
-                        b.define("this", sv);
+                        b.define(&var_name, sv);
+                        sv
                     }
-                }
+                };
+                b.define("this", sv);
             }
         }
     }
@@ -8764,6 +8854,17 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
             let mut v = emit_expr(em, b, e)?;
             if em.int_vars.borrow().contains(n) {
                 v = b.as_i32(v);
+            }
+            // A bare field name of the enclosing class (`static int n; ... n = n + 1;` or an
+            // instance field in a method): store through `this`, not a fresh local.
+            if em.host_jvm && b.load(n).is_err() {
+                let cls = em.cur_class.borrow().clone();
+                if !cls.is_empty() && em.structs.get(&cls).map(|sd| sd.fields.iter().any(|(f, _)| f == n)).unwrap_or(false) {
+                    if let Ok(tv) = b.load("this") {
+                        if ref_objects(em.memory) { b.obj_set(tv, n, v); } else { let _ = b.field_set(tv, n, v); }
+                        return Ok(());
+                    }
+                }
             }
             b.define(n, v); record_var_class(em, n, e); record_var_kind(em, n, &None, e);
             record_dart_type(em, n, e);
@@ -13378,6 +13479,26 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         }
                     }
                     None => {
+                        // A bare field name inside a method of a class (`static int n = 0;` or an
+                        // instance field): read it from `this` (which is the class's static-fields
+                        // object in static methods / the instance in instance methods).
+                        let cls = if em.host_jvm { em.cur_class.borrow().clone() } else { String::new() };
+                        if !cls.is_empty() {
+                            if let Some(sd) = em.structs.get(&cls) {
+                                if sd.fields.iter().any(|(f, _)| f == n) {
+                                    if let Ok(tv) = b.load("this") {
+                                        let out = b.obj_get(tv, n);
+                                        let fc = em.struct_field_classes.get(&cls).and_then(|m| m.get(n)).cloned()
+                                            .or_else(|| em.var_type_names.get(&alloc::format!("field:{}.{}", cls, n)).cloned());
+                                        if let Some(fc) = fc {
+                                            let simple = fc.split('<').next().unwrap_or(&fc).rsplit('.').next().unwrap_or(&fc).to_string();
+                                            em.var_types.borrow_mut().insert(n.clone(), simple);
+                                        }
+                                        return Ok(out);
+                                    }
+                                }
+                            }
+                        }
                         // Dart `dart:mirrors`: the `MirrorSystem` class name is a static namespace,
                         // and a bare class name passed to `reflectClass(C)` is resolved there.
                         if em.dart && n == "MirrorSystem" {
