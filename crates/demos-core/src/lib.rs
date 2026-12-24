@@ -13780,6 +13780,10 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
         "Finalizer" | "NativeFinalizer" => {
             if mname == "attach" && margs.len() >= 2 {
                 let rv = emit_expr(em, b, recv)?;
+                // The attached value (arg 0) and the token (arg 1) are both passed to the runtime:
+                // the token is delivered to the callback; the value lets the runtime model
+                // attachment/detach and (later) release-time finalization.
+                let value = emit_expr(em, b, &margs[0])?;
                 let token = emit_expr(em, b, &margs[1])?;
                 let mut detach_e: Option<&Expr> = None;
                 for extra in &margs[2..] {
@@ -13795,7 +13799,7 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
                     Some(de) => (one, emit_expr(em, b, de)?),
                     None => (zero, zero),
                 };
-                let _ = b.builtin(B::DartFinalizer, &[one, rv, zero, token, has_det, det_v], Ty::I64);
+                let _ = b.builtin(B::DartFinalizer, &[one, rv, value, token, has_det, det_v], Ty::I64);
                 return Ok(Some(b.const_i64(0)));
             }
             if mname == "detach" && margs.len() == 1 {

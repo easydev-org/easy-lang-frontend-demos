@@ -33,6 +33,15 @@
 //!     header-unit `import "..."` lines, and ambiguous unrelated-constraint rejection; multi-file
 //!     module/header graphs are flattened by the host linker (`cppmod::link_cpp_modules`), with
 //!     precompiled module/header BMIs reused across invocations (`link_cpp_modules_cached`).
+//!     Standard C++20 module semantics are implemented (interface/implementation units whose
+//!     `.cpp` definitions see interface-internal helpers and vice versa, header units, module
+//!     partitions `name:part` resolved by declaration with arbitrary filenames, global module
+//!     fragment `module;`, private module fragment `module :private;`, `export { }`/`export
+//!     namespace`/`export import`, module linkage for non-exported helpers so different modules
+//!     may reuse internal names, cached compiled module artifacts). The artifact is our own flattened-unit text: we target only
+//!     the C++ standard's module model, never a compiler-private BMI format (`.gcm`/`.pcm`), and
+//!     the same graphs are differentially verified against real `g++ -fmodules-ts` and
+//!     `clang++ --precompile`/`-fmodule-header`/`-fmodule-file=` builds.
 #![cfg_attr(target_arch = "wasm32", no_std)]
 extern crate alloc;
 

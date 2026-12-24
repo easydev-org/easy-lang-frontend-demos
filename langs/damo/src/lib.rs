@@ -14,7 +14,9 @@
 //! (`@Int32`-style fields, `sizeOf<T>`, `.ref` field access over native memory, nested struct fields,
 //! `@Array(N)` inline array fields with chained/indexed access, `Pointer<Struct>`/`Pointer<T>`
 //! fields with linked-structure traversal, and `NativeCallable<Sig>.isolateLocal` real libffi
-//! callbacks for `qsort` comparators), `Finalizer`/`NativeFinalizer` (`attach`/`detach`, `detach:` keys,
+//! callbacks for `qsort` comparators), `Finalizer`/`NativeFinalizer` (`attach`/`detach`: core `Finalizer`
+//! attachments are recorded and each still-attached callback runs once at isolate shutdown in
+//! attachment order with its token; `detach(token)` removes one attachment; `NativeFinalizer` `detach:` keys,
 //! `NativeFinalizer.callback`, `Pointer.fromAddress`, `lib.lookup<NativeFunction<Sig>>(...)` +
 //! `.cast()`/`.asFunction<DartSig>()`, native shutdown callbacks), variadic FFI calls (`VarArgs<(...)>` via `ffi_prep_cif_var`)
 //! and `@Array(N)` arrays of pointers (`Array<Pointer<T>>`), `Process.start`
