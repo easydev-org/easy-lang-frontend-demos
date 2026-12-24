@@ -27,7 +27,7 @@
 //!     declarations (`export module`/`module`/`import`/`export { ... }`/`export namespace`);
 //!     pointer/reference semantics (`&x`, `*p`, `int& r = x`, `new`/`delete`, pointer arithmetic,
 //!     `->`, pointer/reference parameters) and constexpr evaluation of local arrays/pointer writes;
-//!     concept conjunction/disjunction, leading/trailing `requires` clauses and constraint subsumption;\n//!     heap structs (`new T()`), linked native structures (`Node* next`), `new int[n]`/`new T[n]`,\n//!     pointer arithmetic (`p + k`, `*(q - 1)`, writes through `*q`; pointer reassignment `q = q + k` / `q++` loops and effective-address pointer comparisons; pointer returns from constexpr functions) in both runtime and `constexpr`\n//!     evaluation (`static_assert`), `constexpr` constructors and C++11 brace initialization (`new P{3, 4}`, `P p{3, 4}`), user-defined numeric and string literal operators (`operator""_k` such as `5_k`; `operator""_len(const char*, size_t)` such as `"hello"_len` at runtime and in `constexpr`/`static_assert`), overloaded operators (free-function and member `operator+`/`operator==`/`operator<<`, chained and constexpr) and operator function templates (`template<typename T> T operator+(T, T)`, implicit instantiation per operand struct and explicit specialization `operator+<V>`), fold concepts over parameter packs (`concept AllNum = (Num<T> && ...)` / `template<AllNum... T>`), and `consteval` constant contexts; single-TU
+//!     concept conjunction/disjunction, leading/trailing `requires` clauses and constraint subsumption;\n//!     heap structs (`new T()`), linked native structures (`Node* next`), `new int[n]`/`new T[n]`,\n//!     pointer arithmetic (`p + k`, `*(q - 1)`, writes through `*q`; pointer reassignment `q = q + k` / `q++` loops and effective-address pointer comparisons; pointer returns from constexpr functions) in both runtime and `constexpr`\n//!     evaluation (`static_assert`), `constexpr` constructors and C++11 brace initialization (`new P{3, 4}`, `P p{3, 4}`), user-defined numeric and string literal operators (`operator""_k` such as `5_k`; `operator""_len(const char*, size_t)` such as `"hello"_len`; char-template literal operators `template<char... Cs> operator""_x()` / `template<typename CharT, CharT... Cs> ...` receiving the literal's characters as a non-type template pack, in runtime and `constexpr`/`static_assert`), overloaded operators (free-function and member `operator+`/`operator==`/`operator<<`, chained and constexpr) and operator function templates (`template<typename T> T operator+(T, T)`, implicit instantiation per operand struct and explicit specialization `operator+<V>`), fold concepts over parameter packs (`concept AllNum = (Num<T> && ...)` / `template<AllNum... T>`), and `consteval` constant contexts; single-TU
 //!     separate-compilation constructs: function/template prototypes merged with definitions,
 //!     `export module`/`export` declarations, out-of-line member definitions (`int Box::get()`),
 //!     header-unit `import "..."` lines, and ambiguous unrelated-constraint rejection; multi-file
@@ -3101,16 +3101,27 @@ impl P {
                 if out.iter().any(|tp: &TParam| tp.name == cn && tp.kind == TPKind::Type) && matches!(self.peek_n(1), Tk::Id(_)) && !matches!(self.peek_n(1), Tk::Id(w) if w == "..." || w == "typename" || w == "class") {
                     self.i += 1;
                     let name = self.ident()?;
+                    let mut dep_pack = false;
+                    if self.at_op("...") { self.i += 1; dep_pack = true; }
                     if self.at_op("=") { self.i += 1; while !self.at_op(",") && !self.at_op(">") && !matches!(self.peek(), Tk::Eof) { self.i += 1; } }
-                    out.push(TParam { name, kind: TPKind::Int, pack: false, concept: None, default: None, dtype: None });
+                    out.push(TParam { name, kind: TPKind::Int, pack: dep_pack, concept: None, default: None, dtype: Some(String::from("char")) });
+                    if self.at_op(",") { self.i += 1; } else { break; }
+                    continue;
+                }
+                // Dependent value pack `CharT... Cs` where `...` follows the type param name.
+                if out.iter().any(|tp: &TParam| tp.name == cn && tp.kind == TPKind::Type) && matches!(self.peek_n(1), Tk::Op("...")) {
+                    self.i += 2;
+                    let name = self.ident()?;
+                    if self.at_op("...") { self.i += 1; }
+                    out.push(TParam { name, kind: TPKind::Int, pack: true, concept: None, default: None, dtype: Some(String::from("char")) });
                     if self.at_op(",") { self.i += 1; } else { break; }
                     continue;
                 }
             }
             let kind = if self.at_kw("typename") || self.at_kw("class") {
                 self.i += 1; TPKind::Type
-            } else if self.at_kw("int") || self.at_kw("size_t") || self.at_kw("long") || self.at_kw("unsigned") {
-                if self.at_kw("unsigned") { self.i += 1; if self.at_kw("int") { self.i += 1; } }
+            } else if self.at_kw("int") || self.at_kw("size_t") || self.at_kw("long") || self.at_kw("unsigned") || self.at_kw("char") || self.at_kw("short") {
+                if self.at_kw("unsigned") { self.i += 1; if self.at_kw("char") || self.at_kw("int") { self.i += 1; } }
                 else { self.i += 1; }
                 TPKind::Int
             } else if self.at_kw("bool") { self.i += 1; TPKind::Bool }
@@ -3544,17 +3555,45 @@ impl P {
             name_idx = k;
         }
         if name_idx == 0 { return Err("cimo: missing function name".into()); }
-        let fname = match &t[name_idx - 1] { Tk::Id(w) => w.clone(), _ => return Err("cimo: bad function name".into()) };
+        // Operator function templates: `operator""_x()`, `operator+`, `operator==`, ...
+        let mut name_start = name_idx - 1;
+        let fname: String = if name_idx >= 3 && matches!(&t[name_idx - 2], Tk::Str(_))
+            && matches!(&t[name_idx - 3], Tk::Id(w) if w == "operator")
+        {
+            let suf = match &t[name_idx - 1] { Tk::Id(w) => w.clone(), _ => return Err("cimo: bad function name".into()) };
+            name_start = name_idx - 3;
+            alloc::format!("operator\"\"{}{}", if suf.starts_with('_') { "" } else { "_" }, suf)
+        } else if name_idx >= 2 && matches!(t[name_idx - 2], Tk::Op(_))
+            && name_idx >= 3 && matches!(&t[name_idx - 3], Tk::Id(w) if w == "operator")
+        {
+            let sym = match &t[name_idx - 2] { Tk::Op(o) => (*o).to_string(), _ => unreachable!() };
+            // multi-token operators (`<<`, `>>`, `==`, ...) were split for template parsing: if the
+            // token before `operator` is also an operator, reconstruct the two-char symbol.
+            name_start = name_idx - 3;
+            let mut full = sym;
+            if name_start >= 1 {
+                if let Tk::Op(o1) = &t[name_start - 1] {
+                    if matches!((*o1, full.as_str()), ("<", "<") | (">", ">") | ("=", "=") | ("!", "=") | ("<", "=") | (">", "=") | ("&", "&") | ("|", "|")) {
+                        full = alloc::format!("{}{}", o1, full);
+                        name_start -= 1;
+                    }
+                }
+            }
+            alloc::format!("operator{}", full)
+        } else {
+            match &t[name_idx - 1] { Tk::Id(w) => w.clone(), _ => return Err("cimo: bad function name".into()) }
+        };
         let name_tok_idx = name_idx - 1;
         let spec_args: Vec<Vec<Tk>> = match spec_start {
             Some(k) => Self::split_commas(&t[k + 1..lp - 1]),
             None => Vec::new(),
         };
-        // return type tokens: from `from` up to name_tok_idx, stripping keywords and trailing `&`.
+        // return type tokens: from `from` up to the operator keyword / function name,
+        // stripping keywords and trailing `&`.
         let mut ret_toks: Vec<Tk> = Vec::new();
         let mut ret_ptr = false;
         let mut k = from;
-        while k < name_tok_idx {
+        while k < name_start {
             match &t[k] {
                 Tk::Id(w) if matches!(w.as_str(), "typename" | "const" | "constexpr" | "inline" | "static" | "class") => {}
                 Tk::Op("&") => { ret_ptr = true; }
@@ -4981,23 +5020,29 @@ impl P {
         Ok(l)
     }
     fn unary(&mut self) -> Result<Expr, String> {
-        // C-style cast `(int)x` / `(double)x` / `(long)y`.
+        // C-style cast `(int)x` / `(double)x` / `(long)y` / `(unsigned long long)Cs` /
+        // `(unsigned char)Cs` / `(size_t)Cs`: one or more type-specifier keywords followed by `)`.
         if self.at_op("(") {
-            if let Tk::Id(w) = self.peek_n(1).clone() {
-                if matches!(w.as_str(), "int" | "long" | "double" | "float" | "bool" | "char") && matches!(self.peek_n(2), Tk::Op(")")) {
-                    let save = self.i;
-                    self.i += 3;
-                    // only a cast when an operand follows directly (not an operator)
-                    if !matches!(self.peek(), Tk::Op(";") | Tk::Op(")") | Tk::Op(",") | Tk::Op("+") | Tk::Op("=")) {
-                        if let Ok(inner) = self.unary() {
-                            if w == "double" || w == "float" {
-                                return Ok(Expr::Call(String::from("__i2f"), alloc::vec![inner]));
-                            }
-                            return Ok(Expr::Call(String::from("__cast_int"), alloc::vec![inner]));
+            const TYPE_WORDS: &[&str] = &["int", "long", "short", "double", "float", "bool", "char", "signed", "unsigned", "size_t"];
+            let mut j = 1usize;
+            let mut last_word = String::new();
+            while let Tk::Id(w) = self.peek_n(j).clone() {
+                if !TYPE_WORDS.contains(&w.as_str()) { break; }
+                last_word = w;
+                j += 1;
+            }
+            if !last_word.is_empty() && matches!(self.peek_n(j), Tk::Op(")")) {
+                let save = self.i;
+                self.i += j + 1;
+                if !matches!(self.peek(), Tk::Op(";") | Tk::Op(")") | Tk::Op(",") | Tk::Op("+") | Tk::Op("=") | Tk::Op("...")) {
+                    if let Ok(inner) = self.unary() {
+                        if last_word == "double" || last_word == "float" {
+                            return Ok(Expr::Call(String::from("__i2f"), alloc::vec![inner]));
                         }
+                        return Ok(Expr::Call(String::from("__cast_int"), alloc::vec![inner]));
                     }
-                    self.i = save;
                 }
+                self.i = save;
             }
         }
         if self.at_op("-") { self.i += 1; return Ok(Expr::Neg(alloc::boxed::Box::new(self.unary()?))); }
@@ -6937,6 +6982,25 @@ impl P {
                     alloc::format!("operator\"\"{}{}", if suffix.starts_with('_') { "" } else { "_" }, suffix)
                 } else { n.clone() };
                 let n = &n;
+                // Char/value-pack literal-operator template in a constant context
+                // (`template<char... Cs> constexpr operator""_cnt()`): instantiate with the
+                // literal's characters and evaluate the generated function. Checked before the
+                // argument-evaluation loop because string literals have no numeric value.
+                if n.starts_with("operator\"\"") && !args.is_empty() && args.len() <= 2 {
+                    let lit: Option<Vec<u8>> = match &args[0] {
+                        Expr::Str(st) => Some(st.as_bytes().to_vec()),
+                        Expr::Int(num) => Some(alloc::format!("{}", num).into_bytes()),
+                        _ => None,
+                    };
+                    if let Some(bytes) = lit {
+                        if let Some(m) = self.valpack_udl_mangled(n, &bytes, depth + 1) {
+                            let prev_arena = self.const_arena.borrow_mut().replace(ConstArena { heap: env.heap.clone(), objs: env.objs.clone(), ptr_vals: env.ptr_vals.clone(), ptr_names: env.ptr_names.clone() });
+                            let r = self.eval_named_func_const(&m, &[], depth + 1);
+                            *self.const_arena.borrow_mut() = prev_arena;
+                            return r;
+                        }
+                    }
+                }
                 // builtins
                 let mut vals = Vec::new();
                 // Array arguments (`sum(a, 3)` where `a` is a local array): pass the array as a
@@ -7395,14 +7459,34 @@ impl P {
                 if has_pack {
                     // Match fixed parameters, then bind the rest to the pack.
                     let mut ai = 0usize;
-                    for p in tpat.iter() {
+                    for (pi, p) in tpat.iter().enumerate() {
                         if let Pat::PackAny(n) = p {
+                            let tp_kind = mf.params.get(pi).map(|tp| tp.kind).unwrap_or(TPKind::Type);
                             let mut pts: Vec<String> = Vec::new();
-                            while ai < ts.len() {
-                                match &ts[ai] { TArg::Type(t) => pts.push(t.clone()), TArg::Val(v) => pts.push(alloc::format!("{}", v)) }
-                                ai += 1;
+                            let is_valpack = mf.params.get(pi).map(|tp| tp.dtype.as_deref() == Some("char")).unwrap_or(false) || tp_kind != TPKind::Type;
+                            if !is_valpack {
+                                while ai < ts.len() {
+                                    match &ts[ai] { TArg::Type(t) => pts.push(t.clone()), TArg::Val(v) => pts.push(alloc::format!("{}", v)) }
+                                    ai += 1;
+                                }
+                                env.type_packs.insert(n.clone(), pts);
+                            } else {
+                                // Non-type parameter pack (`template<char... Cs>` / `int... Vs`):
+                                // bind each value as a constant element variable (`Cs_0`, ...) so
+                                // pack expansion (`sizeof...(Cs)`, folds) sees constant operands.
+                                let mut names: Vec<String> = Vec::new();
+                                while ai < ts.len() {
+                                    if let TArg::Val(v) = ts[ai] {
+                                        let vn = alloc::format!("{}_{}", n, names.len());
+                                        env.vals.insert(vn.clone(), v);
+                                        names.push(vn);
+                                        pts.push(alloc::format!("{}", v));
+                                    }
+                                    ai += 1;
+                                }
+                                env.packs.insert(n.clone(), names);
+                                env.type_packs.insert(n.clone(), pts);
                             }
-                            env.type_packs.insert(n.clone(), pts);
                             continue;
                         }
                         if ai >= ts.len() { ok = false; break; }
@@ -7957,6 +8041,31 @@ impl P {
         Some(self.rewrite_expr(acc, env, depth + 1))
     }
 
+    /// Instantiate a char/value-pack literal-operator template (`template<char... Cs> auto
+    /// operator""_x()` or `template<typename CharT, CharT... Cs> ...`) for the characters of a
+    /// literal. Returns None when no such template is declared (so the pointer/length UDL path
+    /// applies instead).
+    fn valpack_udl_mangled(&mut self, fname: &str, bytes: &[u8], depth: usize) -> Option<String> {
+        let cand = self.meta_funcs.iter().find(|mf| mf.func.name == fname && mf.params.iter().any(|tp| tp.pack && (tp.kind != TPKind::Type || tp.dtype.as_deref() == Some("char")))).cloned()?;
+        let mut targs: Vec<TArg> = Vec::new();
+        for tp in &cand.params {
+            if tp.pack && tp.kind != TPKind::Type {
+                for &b in bytes { targs.push(TArg::Val(b as i64)); }
+            } else if tp.kind == TPKind::Type && tp.pack {
+                for &b in bytes { targs.push(TArg::Type(alloc::format!("{}", b as char))); }
+            } else if tp.kind == TPKind::Type {
+                targs.push(TArg::Type(String::from("char")));
+            }
+        }
+        let (m, _) = self.instantiate_meta_func_by_targs(fname, Some(&targs), 0, &[], depth)?;
+        Some(m)
+    }
+
+    fn instantiate_valpack_udl(&mut self, fname: &str, bytes: &[u8], depth: usize) -> Option<Expr> {
+        let m = self.valpack_udl_mangled(fname, bytes, depth)?;
+        Some(Expr::Call(m, Vec::new()))
+    }
+
     fn rewrite_expr(&mut self, e: Expr, env: &MetaEnv, depth: usize) -> Option<Expr> {
         if depth > 384 { return None; }
         // `sizeof(...)` is a compile-time constant regardless of template context.
@@ -8108,19 +8217,38 @@ impl P {
                     let suffix = n.strip_prefix("__udls_").unwrap_or("").to_string();
                     let mut av = Vec::new();
                     for a in args { av.push(rw(self, a)?); }
+                    let call = alloc::format!("operator\"\"{}{}", if suffix.starts_with('_') { "" } else { "_" }, suffix);
+                    // C++11 char-template literal operator (`template<char... Cs> auto operator""_x()` /
+                    // `template<typename CharT, CharT... Cs> ...`): the literal's characters become
+                    // template arguments. The parser appends the literal length as a second
+                    // argument, so match on the leading string when present.
+                    if let Some(Expr::Str(st)) = av.first() {
+                        if let Some(inst) = self.instantiate_valpack_udl(&call, st.as_bytes(), depth + 1) {
+                            return Some(inst);
+                        }
+                    }
                     // The string-literal argument is passed by pointer in C++; the demo runtime
                     // passes the string value. Append the literal's length for the `size_t` param.
                     if av.len() == 1 {
                         let len = if let Expr::Str(st) = &av[0] { st.len() as i64 } else { 0 };
                         av.push(Expr::Int(len));
                     }
-                    let call = alloc::format!("operator\"\"{}{}", if suffix.starts_with('_') { "" } else { "_" }, suffix);
                     return Some(Expr::Call(call, av));
                 }
                 if let Some(suffix) = n.strip_prefix("__udl_") {
                     let call = alloc::format!("operator\"\"{}{}", if suffix.starts_with('_') { "" } else { "_" }, suffix);
                     let mut av = Vec::new();
                     for a in args { av.push(rw(self, a)?); }
+                    // Numeric literal with a char/val-pack template literal operator
+                    // (`template<char... Cs> auto operator""_digits()`): pass the literal's
+                    // decimal characters as template arguments.
+                    if av.len() == 1 {
+                        if let Expr::Int(num) = &av[0] {
+                            if let Some(inst) = self.instantiate_valpack_udl(&call, alloc::format!("{}", num).as_bytes(), depth + 1) {
+                                return Some(inst);
+                            }
+                        }
+                    }
                     return Some(Expr::Call(call, av));
                 }
                 match n.as_str() {
@@ -8228,6 +8356,21 @@ impl P {
                 // Deduced call to a value/constexpr function template (no explicit `<...>`):
                 // `f(1)` picks the candidate whose SFINAE return type resolves and whose value
                 // parameters match the argument values.
+                // Literal operator template (`template<char... Cs> operator""_digits()`) called
+                // as an ordinary function `operator""_digits(12345)`: derive the char pack from
+                // the literal argument.
+                if n.starts_with("operator\"\"") && !o.is_empty() && o.len() <= 2 {
+                    let lit: Option<Vec<u8>> = match &o[0] {
+                        Expr::Int(num) => Some(alloc::format!("{}", num).into_bytes()),
+                        Expr::Str(st) => Some(st.as_bytes().to_vec()),
+                        _ => None,
+                    };
+                    if let Some(bytes) = lit {
+                        if let Some(inst) = self.instantiate_valpack_udl(&n, &bytes, depth + 1) {
+                            return Some(inst);
+                        }
+                    }
+                }
                 let is_meta_fn = self.meta_funcs.iter().any(|mf| mf.func.name == n)
                     || self.meta_func_specs.iter().any(|(b, _, _, _)| b == &n);
                 if is_meta_fn && !self.concrete_funcs.contains(&n)
@@ -8452,6 +8595,18 @@ mod tests {
         }
     }
 }
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
