@@ -27,7 +27,7 @@
 //!     declarations (`export module`/`module`/`import`/`export { ... }`/`export namespace`);
 //!     pointer/reference semantics (`&x`, `*p`, `int& r = x`, `new`/`delete`, pointer arithmetic,
 //!     `->`, pointer/reference parameters) and constexpr evaluation of local arrays/pointer writes;
-//!     concept conjunction/disjunction, leading/trailing `requires` clauses and constraint subsumption;\n//!     heap structs (`new T()`), linked native structures (`Node* next`), `new int[n]`/`new T[n]`,\n//!     pointer arithmetic (`p + k`, `*(q - 1)`, writes through `*q`; pointer reassignment `q = q + k` / `q++` loops and effective-address pointer comparisons; pointer returns from constexpr functions) in both runtime and `constexpr`\n//!     evaluation (`static_assert`), `constexpr` constructors and C++11 brace initialization (`new P{3, 4}`, `P p{3, 4}`), user-defined numeric and string literal operators (`operator""_k` such as `5_k`; `operator""_len(const char*, size_t)` such as `"hello"_len`; char-template literal operators `template<char... Cs> operator""_x()` / `template<typename CharT, CharT... Cs> ...` receiving the literal's characters as a non-type template pack, in runtime and `constexpr`/`static_assert`), overloaded operators (free-function and member `operator+`/`operator==`/`operator<<`, chained and constexpr) and operator function templates (`template<typename T> T operator+(T, T)`, implicit instantiation per operand struct and explicit specialization `operator+<V>`), fold concepts over parameter packs (`concept AllNum = (Num<T> && ...)` / `template<AllNum... T>`), and `consteval` constant contexts; single-TU
+//!     concept conjunction/disjunction, leading/trailing `requires` clauses and constraint subsumption;\n//!     heap structs (`new T()`), linked native structures (`Node* next`), `new int[n]`/`new T[n]`,\n//!     pointer arithmetic (`p + k`, `*(q - 1)`, writes through `*q`; pointer reassignment `q = q + k` / `q++` loops and effective-address pointer comparisons; pointer returns from constexpr functions) in both runtime and `constexpr`\n//!     evaluation (`static_assert`), `constexpr` constructors and C++11 brace initialization (`new P{3, 4}`, `P p{3, 4}`), user-defined numeric and string literal operators (`operator""_k` such as `5_k`; `operator""_len(const char*, size_t)` such as `"hello"_len`; char-template literal operators `template<char... Cs> operator""_x()` / `template<typename CharT, CharT... Cs> ...` receiving the literal's characters as a non-type template pack, in runtime and `constexpr`/`static_assert`), overloaded operators (free-function and member `operator+`/`operator==`/`operator<<`, chained and constexpr) and operator function templates (`template<typename T> T operator+(T, T)` and class-template operands `template<typename T> Box<T> operator+(Box<T>, Box<T>)`, member operator templates on generic classes, implicit instantiation per operand class type and explicit specialization `operator+<V>`; built-in operand types keep built-in operators), fold concepts over parameter packs (`concept AllNum = (Num<T> && ...)` / `template<AllNum... T>`), and `consteval` constant contexts; single-TU
 //!     separate-compilation constructs: function/template prototypes merged with definitions,
 //!     `export module`/`export` declarations, out-of-line member definitions (`int Box::get()`),
 //!     header-unit `import "..."` lines, and ambiguous unrelated-constraint rejection; multi-file
@@ -853,8 +853,14 @@ fn apply_operator_overloads(ast: &mut Ast) {
     fn expr_ty(e: &Expr, vars: &BTreeMap<String, String>, op_ret: &BTreeMap<String, String>) -> Option<String> {
         match e {
             Expr::Var(v) => vars.get(v).cloned(),
+            Expr::Int(_) => Some(String::from("int")),
+            Expr::Float(_) => Some(String::from("double")),
+            Expr::Str(_) => Some(String::from("string")),
+            Expr::Bool(_) => Some(String::from("bool")),
             Expr::Call(n, _) if n.starts_with("__new_") => Some(n["__new_".len()..].to_string()),
             Expr::Call(n, _) if n.starts_with("__heap_new_") => Some(n["__heap_new_".len()..].to_string()),
+            Expr::Call(n, _) if n == "__cast_int" => Some(String::from("int")),
+            Expr::Call(n, _) if n == "__i2f" => Some(String::from("double")),
             Expr::Call(n, _) => op_ret.get(n).cloned(),
             Expr::Neg(a) | Expr::Not(a) => expr_ty(a, vars, op_ret),
             _ => None,
@@ -872,7 +878,10 @@ fn apply_operator_overloads(ast: &mut Ast) {
                     let lt = expr_ty(a, vars, op_ret);
                     // A member operator's right operand is the partner struct (same type as the
                     // receiver); a mixed free operator (`V * int`) still resolves by left type.
-                    let has_member = lt.as_ref().map(|t| member_ops.get(t).map(|s| s.contains(sym)).unwrap_or(false)).unwrap_or(false);
+                    let has_member = lt.as_ref().map(|t| {
+                        member_ops.get(t).map(|s| s.contains(sym)).unwrap_or(false)
+                            || member_ops.get(t.split('<').next().unwrap_or(t)).map(|s| s.contains(sym)).unwrap_or(false)
+                    }).unwrap_or(false);
                     let free = free_ops.get(&(sym.to_string(), 2)).cloned();
                     let spec = lt.as_ref().and_then(|t| free_op_specs.get(&(sym.to_string(), t.clone())).cloned());
                     let tmpl = free_op_templates.get(&(sym.to_string(), 2)).cloned();
@@ -883,21 +892,32 @@ fn apply_operator_overloads(ast: &mut Ast) {
                         return;
                     }
                     if let (Some(t), Some(tmpl)) = (lt.clone(), tmpl) {
-                        if struct_names.contains(&t) {
+                        let base_t = t.split('<').next().unwrap_or(&t).to_string();
+                        // C++ requires an operand of class/enum type to overload an operator;
+                        // built-in `int + int` keeps the builtin operator, so only struct types
+                        // (including class-template instances `Box<int>`) instantiate the template.
+                        if struct_names.contains(&t) || struct_names.contains(&base_t) {
                             // Instantiate the operator function template for the operand type `t`
-                            // (C++ implicit instantiation of an operator template).
-                            let mangled = alloc::format!("operator{}__{}", sym, t);
+                            // (C++ implicit instantiation of an operator template). For a class
+                            // template operand `Box<int>` the template parameter is the class
+                            // argument (`int`) when the declared types are `Box<T>`.
+                            let arg_t = match (t.split_once('<'), t.strip_suffix('>')) {
+                                (Some((_, inner)), _) => inner.trim().to_string(),
+                                _ => t.clone(),
+                            };
+                            let subst_t = if tmpl.tparams.len() == 1 && t.contains('<') { arg_t } else { t.clone() };
+                            let mangled = alloc::format!("operator{}__{}", sym, t.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect::<String>());
                             if let Some(existing) = free_op_specs.get(&(sym.to_string(), t.clone())).cloned() {
                                 let aa = (**a).clone();
                                 let bb = (**b).clone();
                                 *e = Expr::Call(existing, alloc::vec![aa, bb]);
                                 return;
                             }
-                            let inst = instantiate_op_template(&tmpl, &t, &mangled);
+                            let inst = instantiate_op_template(&tmpl, &subst_t, &mangled);
                             free_op_specs.insert((sym.to_string(), t.clone()), mangled.clone());
                             // Register the instantiated operator's return type so chained expressions
                             // like `(a + b) + b` resolve on the second operator application.
-                            if let Some(rt) = ret_struct(&inst.body).filter(|rt| struct_names.contains(rt)) {
+                            if let Some(rt) = ret_struct(&inst.body).filter(|rt| struct_names.contains(rt) || struct_names.contains(rt.split('<').next().unwrap_or(rt))) {
                                 op_ret.insert(mangled.clone(), rt);
                             }
                             global_insts.push(inst);
@@ -1012,6 +1032,21 @@ fn instantiate_op_template(tmpl: &Func, t: &str, mangled: &str) -> Func {
         }
     }
     for st in f.body.iter_mut() { sub_s(st, &tps, t); }
+    // Concrete parameter / return types for primitive template arguments (`T` = int/double/
+    // string/bool) so the instantiated call uses the right value representation.
+    let ty = match t {
+        "string" => Some(Ty::Str),
+        "double" => Some(Ty::F64),
+        "bool" => Some(Ty::Bool),
+        "int" => Some(Ty::I64),
+        _ => None,
+    };
+    if let Some(ty) = ty {
+        for (_, pt) in f.params.iter_mut() {
+            if tps.iter().any(|_| true) { *pt = ty; }
+        }
+        f.ret = ty;
+    }
     f
 }
 
@@ -3703,6 +3738,16 @@ impl P {
             return self.parse_meta_func_body(params, is_spec, meta_base || concept_body);
         }
         let ret = self.ty()?;
+        // Templated return type (`Box<T> operator+`, `Box<int> make()`): consume the template
+        // argument list so the declared name follows.
+        if self.at_op("<") {
+            let mut d = 0i32;
+            while !matches!(self.peek(), Tk::Eof) {
+                if self.at_op("<") { d += 1; }
+                else if self.at_op(">") { d -= 1; if d == 0 { self.i += 1; break; } }
+                self.i += 1;
+            }
+        }
         let mut name = self.ident()?;
         // Overloaded / literal operator function templates: `template<typename T> T operator+(...)`,
         // `template<typename T> U operator""_x(...)`.
@@ -3819,6 +3864,15 @@ impl P {
             // Multi-word parameter types (`long long x`, `unsigned int x`).
             while matches!(self.peek(), Tk::Id(w) if matches!(w.as_str(), "long" | "int" | "double" | "char" | "short" | "unsigned" | "signed")) {
                 self.i += 1;
+            }
+            // Templated parameter types (`Box<T> a`, `vector<int> v`): skip the type-argument list.
+            if self.at_op("<") {
+                let mut d = 0i32;
+                while !matches!(self.peek(), Tk::Eof) {
+                    if self.at_op("<") { d += 1; }
+                    else if self.at_op(">") { d -= 1; if d == 0 { self.i += 1; break; } }
+                    self.i += 1;
+                }
             }
             // C array parameter suffix: `int xs[]` (also `int xs[N]`) — a list reference.
             let mut t = t;
@@ -4495,6 +4549,13 @@ impl P {
             let tname = if targs.is_empty() { base_tname } else { alloc::format!("{}<{}>", base_tname, targs.join(",")) };
             if matches!(self.peek(), Tk::Id(_)) {
                 let vname = self.ident()?;
+                if self.at_op("=") {
+                    // Copy/direct initialization `Box<int> c = a + b;`: keep the initializer.
+                    self.i += 1;
+                    let e = self.expr()?;
+                    self.eat_op(";")?;
+                    return Ok(Stmt::Let(vname, None, e));
+                }
                 let args = if self.at_op("(") {
                     self.i += 1;
                     let mut a = Vec::new();
@@ -8595,6 +8656,11 @@ mod tests {
         }
     }
 }
+
+
+
+
+
 
 
 
